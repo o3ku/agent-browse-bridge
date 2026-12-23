@@ -377,8 +377,13 @@ impl ExtRegistry {
                         conn.claim_tab.lock().remove(&family);
                     }
                 } else if change == "closed" {
-                    conn.claims.lock().remove(&family);
-                    conn.claim_tab.lock().remove(&family);
+                    // The extension also reports `closed` when a claim is switched to another tab: only drop our
+                    // bookkeeping when the closed tab is the one we believe claimed (PR #5 dropClaim).
+                    let tab_id = params.get("tabId").and_then(|x| x.as_i64());
+                    if tab_id.is_none() || conn.claim_tab.lock().get(&family) == tab_id.as_ref() {
+                        conn.claims.lock().remove(&family);
+                        conn.claim_tab.lock().remove(&family);
+                    }
                 }
                 if let Some(bus) = &self.bus {
                     if let Some(site) = self.site_key_for(&conn.browser_id, &family) { bus.page_event(&site, if change == "navigated" { "navigated" } else { "activity" }); }
@@ -815,6 +820,14 @@ mod ws_tests {
         let (kind, ev) = rx.recv().await.unwrap();
         assert_eq!(kind, "page"); assert_eq!(ev["site"], "muse"); assert_eq!(ev["kind"], "navigated");
         assert_eq!(reg.status_json()["browsers"][0]["claims"]["muse"], "https://muse.ai/thread/def");
+        // A `closed` for some other tab (the previous page of a claim switch) leaves the current claim alone;
+        // one for the claimed tab clears it.
+        ext.send(json!({ "event": "tab", "params": { "site": "muse", "tabId": 99, "change": "closed", "url": "https://muse.ai/thread/old" } })).await;
+        assert_eq!(reg.status_json()["browsers"][0]["claims"]["muse"], "https://muse.ai/thread/def");
+        ext.send(json!({ "event": "tab", "params": { "site": "muse", "tabId": 7, "change": "closed", "url": "https://muse.ai/thread/def" } })).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        *reg.status_cache.lock() = None; // the console polls every 2 s; events do not bust the cache
+        assert!(reg.status_json()["browsers"][0]["claims"].get("muse").is_none());
         // Error frames map to ExtError codes; a late answer to a timed-out call is dropped, not a panic.
         let h = call(&reg, "navigate", json!({ "url": "https://muse.ai/thread/zzz" }), Duration::from_secs(5));
         let (id, _) = ext.expect_request("navigate").await;
