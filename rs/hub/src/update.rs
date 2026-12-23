@@ -217,7 +217,7 @@ fn extract_exe(zip: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl Updater {
-    /// Entries under `page/` and `public/` from the zip, written to `<exe>.assets/` (same relative paths).
+    /// Entries under `page/`, `public/` and `extension/` from the zip, written to `<exe>.assets/` (same relative paths).
     /// Returns how many files were staged. Never touches config.yaml (it is not in the zip).
     fn stage_assets(&self, zip: &[u8]) -> Result<usize> {
         let cursor = std::io::Cursor::new(zip);
@@ -231,7 +231,8 @@ impl Updater {
             // PowerShell's Compress-Archive (the CI packer) writes entry names with BACKSLASHES; Python normalises
             // them, the Rust zip crate does not — "page/" never matched and no asset was ever staged.
             let norm = name.replace('\\', "/");
-            let rel = if norm.starts_with("page/") || norm.starts_with("public/") { norm } else { continue };
+            // page/, public/ and the dedicated extension (issue #4) travel with the exe; config.yaml never does.
+            let rel = if norm.starts_with("page/") || norm.starts_with("public/") || norm.starts_with("extension/") { norm } else { continue };
             if rel.contains("..") || rel.ends_with('/') { continue; }
             let out = dir.join(&rel);
             if let Some(p) = out.parent() { std::fs::create_dir_all(p)?; }
