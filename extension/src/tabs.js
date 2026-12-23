@@ -12,6 +12,7 @@
 //   executeScript(tabId, expression) -> {value, via} (MAIN world, promise
 //     awaited; page errors throw ExtError('eval_error') with .via)
 //   waitNavigation(tabId, timeoutMs) -> committed url | null (soft timeout)
+//   injectObserver(tabId) / stopObserver(tabId) // page-event observer (§5)
 //   sessionGet(key) / sessionSet(key, value)   // chrome.storage.session
 //   debuggerAttach(tabId) / debuggerDetach(tabId)
 //   debuggerSend(tabId, method, params) -> CDP result (debugger.js)
@@ -21,6 +22,7 @@ import { DebuggerSessions } from './debugger.js';
 
 const TABS_THROTTLE_MS = 500;
 const NAV_SOFT_TIMEOUT_MS = 5_000;
+const PAGE_KINDS = new Set(['transcript', 'activity', 'navigated']);
 
 export class TabManager {
   constructor(adapter, opts = {}) {
@@ -35,6 +37,7 @@ export class TabManager {
     this.lastTabsJson = null;
     this.tabsTimer = null;
     this.recentNav = new Map(); // tabId -> {url, at} dedupe onUpdated/onCommitted
+    this.observerTabs = new Map(); // tabId -> url last injected (stage 4, §5)
     this.debugger = new DebuggerSessions(adapter, {
       sendEvent: this.sendEvent,
       log: this.log,
@@ -120,6 +123,77 @@ export class TabManager {
     return this.claims.get(site) ?? null;
   }
 
+  // ---- page-event observer (protocol §5, stage 4) ----
+  // Injected into the claim tab only. Best effort throughout: the observer
+  // is a hint path, hub polling calibrates, so an injection failure (tab
+  // still loading, discarded, off-site) is logged, never fails the claim,
+  // and the next document commit retries. Non-forced calls skip a tab
+  // already injected at the same URL (hub re-issues claim after every tabs
+  // event); a document commit forces re-injection because the document —
+  // and the observer with it — was replaced even when the URL is unchanged
+  // (reload). After an SW restart the map is empty, so the re-claim
+  // re-injects and the in-page guard dedupes.
+  async ensureObserver(tabId, url, { force = false } = {}) {
+    if (!force && url && this.observerTabs.get(tabId) === url) return true;
+    try {
+      await this.adapter.injectObserver(tabId);
+    } catch (e) {
+      this.log(`观察器注入失败 tab ${tabId}：${e.message}`);
+      return false;
+    }
+    if (url) this.observerTabs.set(tabId, url);
+    return true;
+  }
+
+  async stopObserver(tabId) {
+    this.observerTabs.delete(tabId);
+    try {
+      await this.adapter.stopObserver(tabId);
+    } catch {
+      // No bridge listening: document already replaced or tab gone, which
+      // means the observer is gone too.
+    }
+  }
+
+  // Bridge -> SW page event (background glue passes the authoritative
+  // sender tab id). Only the current claim tab may emit, site is the
+  // family name of that claim (protocol §5); anything else — a tab whose
+  // claim just ended, a forged kind — is dropped. When the hub connection
+  // is down sendEvent returns false and the event is dropped, not queued.
+  async onPageEvent(tabId, kind) {
+    if (!PAGE_KINDS.has(kind)) return false;
+    await this.loadState();
+    for (const [site, id] of this.claims) {
+      if (id !== tabId) continue;
+      if (kind === 'navigated') {
+        // The observer reports SPA pathname changes; the same navigation
+        // already went out as a `tab` navigated event (onHistoryState-
+        // Updated), which the hub turns into page_event("navigated").
+        // Drop the duplicate; only a navigation webNavigation somehow
+        // missed reaches the hub through here.
+        const recent = this.recentNav.get(tabId);
+        if (recent && Date.now() - recent.at < 1000) return false;
+      }
+      return this.sendEvent('page', { site, kind });
+    }
+    return false;
+  }
+
+  // webNavigation.onCommitted (background glue): a new document replaced
+  // the old one, so report the navigation and re-inject the observer into
+  // the claim tab. Kept separate from onTabNavigated's dedupe: onUpdated
+  // may report the URL before commit, and injecting then would land in
+  // the dying document.
+  async onDocumentCommitted(tabId, url) {
+    await this.onTabNavigated(tabId, url);
+    await this.loadState();
+    for (const [site, id] of this.claims) {
+      if (id === tabId && siteForUrl(url) === site) {
+        await this.ensureObserver(tabId, url, { force: true });
+      }
+    }
+  }
+
   async requireClaimedTab(site) {
     requireSite(site);
     await this.loadState();
@@ -139,8 +213,11 @@ export class TabManager {
   // with the last marked URL. Used by close/close_tab/open-fresh, claim
   // switching, off-site navigation and vanished claim tabs alike.
   async dropClaim(site, tabId, { close = false, emitClosed = true, detachReason = 'release' } = {}) {
-    // Ending a claim ends its debugger session too (refs die with it, §6).
+    // Ending a claim ends its debugger session too (refs die with it, §6),
+    // and stops the page observer unless the tab itself is closing (§5).
     await this.debugger.detachSite(site, detachReason);
+    if (!close) await this.stopObserver(tabId);
+    else this.observerTabs.delete(tabId);
     await this.loadState();
     const lastUrl = this.marks[String(tabId)]?.url || '';
     if (this.claims.get(site) === tabId) {
@@ -196,6 +273,7 @@ export class TabManager {
   // Called by the adapter glue for tab lifecycle changes. Returns nothing;
   // claim-tab close/navigation also emits the `tab` event (§5).
   async onTabRemoved(tabId) {
+    this.observerTabs.delete(tabId);
     await this.loadState();
     let wasClaim = false;
     for (const [site, id] of [...this.claims]) {
@@ -252,7 +330,10 @@ export class TabManager {
     const previous = this.claims.get(site);
     if (previous === tabId) {
       // Idempotent no-op (protocol §3): hub re-issues claim after every tabs
-      // event; do not re-mark or flap autoDiscardable.
+      // event; do not re-mark or flap autoDiscardable. Still ensure the
+      // observer: after an SW restart this re-claim is what restores it
+      // (skipped when already injected at this URL).
+      await this.ensureObserver(tabId, tab.url);
       return { site, tabId };
     }
     if (previous != null) await this.dropClaim(site, previous);
@@ -260,6 +341,7 @@ export class TabManager {
     await this.saveClaims();
     await this.mark(tabId, site, tab.url);
     await this.setAutoDiscardable(tabId, false);
+    await this.ensureObserver(tabId, tab.url);
     this.scheduleTabs();
     return { site, tabId };
   }
@@ -286,6 +368,7 @@ export class TabManager {
     if (existingId != null && !fresh) {
       const existing = await this.adapter.getTab(existingId);
       if (existing && siteForUrl(existing.url) === site) {
+        await this.ensureObserver(existingId, existing.url);
         if (restoreWindow) await this.adapter.restoreWindow(existing.windowId);
         return { tabId: existingId };
       }
@@ -310,6 +393,9 @@ export class TabManager {
     await this.saveClaims();
     await this.mark(tab.id, site, url);
     await this.setAutoDiscardable(tab.id, false);
+    // Best effort: a fresh tab may not have committed yet, in which case
+    // onDocumentCommitted injects once the document lands.
+    await this.ensureObserver(tab.id, url);
     if (restoreWindow) await this.adapter.restoreWindow(tab.windowId);
     this.scheduleTabs();
     return { tabId: tab.id };
@@ -428,10 +514,16 @@ export class TabManager {
   }
 
   async status() {
+    await this.loadState();
     return {
       tabs: await this.tabsPayload(),
       attachedSites: this.debugger.attachedSites(),
       evalVia: { ...this.evalVia }, // last eval path per site (§4)
+      // Sites whose claim tab the observer was last injected into (§5);
+      // diagnostics only, injection is best effort.
+      observerSites: [...this.claims]
+        .filter(([, tabId]) => this.observerTabs.has(tabId))
+        .map(([site]) => site),
     };
   }
 

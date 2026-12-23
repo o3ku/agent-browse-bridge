@@ -77,7 +77,10 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
 });
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId === 0) {
-    tabs.onTabNavigated(details.tabId, details.url).catch((e) => log(e.message));
+    // Document replaced: report navigation + re-inject the page observer
+    // into the claim tab (protocol §5, stage 4). This listener also wakes
+    // the SW, so injection does not depend on the hub connection being up.
+    tabs.onDocumentCommitted(details.tabId, details.url).catch((e) => log(e.message));
   }
 });
 
@@ -101,8 +104,19 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
-// Options page status + manual reconnect.
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+// Page-event bridge (ISOLATED world, claim tab only) + options page.
+// The sender tab id is authoritative; TabManager re-checks it against the
+// current claims and drops the event when the hub is disconnected —
+// never queued (protocol §5). Deliberately no ensureConnected here:
+// page events can arrive in bursts and must not defeat the unauthorized
+// slow-retry cadence; alarms/backoff own reconnect.
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'ab-page-event') {
+    if (sender.tab?.id != null) {
+      tabs.onPageEvent(sender.tab.id, message.kind).catch((e) => log(e.message));
+    }
+    return false;
+  }
   if (message?.type === 'getStatus') {
     sendResponse(connection.status());
     return false;

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Mock hub + protocol consistency tests (issue #4 stages 1-3).
+// Mock hub + protocol consistency tests (issue #4 stages 1-4).
 //
 // The extension core (src/connection.js, src/tabs.js) is transport- and
 // chrome-agnostic, so this file drives it under node with:
@@ -13,6 +13,8 @@
 // Run: node extension/test/mock-hub.mjs   (exit 1 on any failure)
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { HubConnection } from '../src/connection.js';
 import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tabs.js';
 import { createChromeAdapter } from '../src/chrome-adapter.js';
@@ -193,6 +195,10 @@ class FakeAdapter {
     this.nextId = Math.max(0, ...this.tabs.keys()) + 1;
     this.session = {};
     this.updateCalls = [];
+    // Page-event observer injection (stage 4).
+    this.injectCalls = []; // tabIds, in order
+    this.stopCalls = [];
+    this.injectError = null;
     // Fake chrome.debugger state (stage 3).
     this.dbgAttached = new Set();
     this.dbgCalls = []; // [method, params]
@@ -252,6 +258,14 @@ class FakeAdapter {
     }
   }
   async restoreWindow() {}
+  async injectObserver(tabId) {
+    this.injectCalls.push(tabId);
+    if (this.injectError) throw this.injectError;
+  }
+  async stopObserver(tabId) {
+    this.stopCalls.push(tabId);
+    if (this.stopError) throw this.stopError;
+  }
   async executeScript(tabId, expression) {
     this.evalCalls.push([tabId, expression]);
     return { value: await this.evalImpl(tabId, expression), via: this.evalVia || 'direct' };
@@ -1313,6 +1327,358 @@ await test('debugger_busy, external detach, release/navigation/tab-gone reasons'
   connection.stop();
 });
 
+// ---- stage 4: page-event observer (protocol §5) ----
+
+// Run the real injected classic scripts under node:vm with a fake DOM /
+// chrome surface, so the shipped files are what gets tested.
+function loadPageScript(file, sandbox) {
+  const code = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+  vm.runInNewContext(code, sandbox, { filename: file });
+}
+
+function fakeWindow(origin, pathname) {
+  const listeners = new Map();
+  const win = {
+    location: { origin, pathname },
+    posts: [],
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    postMessage(data, targetOrigin) { win.posts.push([data, targetOrigin]); },
+    dispatch(type, event) { for (const fn of [...(listeners.get(type) || [])]) fn(event); },
+    listenerCount(type) { return listeners.get(type)?.size || 0; },
+  };
+  return win;
+}
+
+function makeObserverPage(timers) {
+  const page = {
+    messages: [{ id: 'm1', text: 'hello' }],
+    buttons: [{ label: 'Send', disabled: false }],
+    typing: false,
+    read: false,
+    askButtons: null, // null: no ask row; else [{label, disabled}]
+  };
+  const el = (attrs, text, extra = {}) => ({
+    textContent: text,
+    disabled: !!extra.disabled,
+    getAttribute: (name) => attrs[name] ?? null,
+    querySelectorAll: (sel) => (sel === 'button' ? (extra.buttons || []) : []),
+  });
+  const buttonEl = (b) => el({ 'aria-label': b.label }, b.label, { disabled: b.disabled });
+  const document = {
+    documentElement: {},
+    addEventListener() {},
+    querySelector(sel) {
+      return sel.includes('typing-indicator') && page.typing ? el({}, '') : null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('data-message-id')) {
+        return page.messages.map((m) => el({ 'data-message-id': m.id }, m.text));
+      }
+      if (sel.includes('data-bubble-id')) return [];
+      if (sel === 'button') return page.buttons.map(buttonEl);
+      if (sel.includes('[role="status"]')) return page.read ? [el({}, 'Read')] : [];
+      if (sel.includes('data-entry-kind')) {
+        return page.askButtons
+          ? [el({}, '', { buttons: page.askButtons.map(buttonEl) })]
+          : [];
+      }
+      return [];
+    },
+  };
+  const win = fakeWindow('https://muse.ai', '/thread/1');
+  let mutationCb = null;
+  class FakeMutationObserver {
+    constructor(cb) { mutationCb = cb; }
+    observe() {}
+    disconnect() { mutationCb = null; }
+  }
+  const sandbox = {
+    window: win,
+    document,
+    location: win.location,
+    MutationObserver: FakeMutationObserver,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  };
+  return {
+    page,
+    win,
+    install: () => loadPageScript('page-observer.js', sandbox),
+    mutate: () => mutationCb?.(),
+    kinds: () => win.posts.map(([data]) => data.kind),
+    stop: () => win.dispatch('message', {
+      source: win, origin: 'https://muse.ai', data: { __abPageObserverStop: 1 },
+    }),
+  };
+}
+
+await test('observer: fingerprint gate, 200ms coalescing, kind判定, stop/reinstall', async () => {
+  const timers = new FakeTimers();
+  const { page, win, install, mutate, kinds, stop } = makeObserverPage(timers);
+  install();
+
+  // No fingerprint change -> no event, however many mutations.
+  mutate(); mutate();
+  await timers.advance(200);
+  assert.deepEqual(kinds(), []);
+
+  // Streaming growth + a new row inside one window coalesce into a
+  // single transcript event at the trailing edge.
+  page.messages[0].text = 'hello world, streaming';
+  mutate();
+  await timers.advance(100);
+  page.messages.push({ id: 'm2', text: 'next' });
+  mutate(); mutate();
+  await timers.advance(99);
+  assert.deepEqual(kinds(), [], 'nothing before the 200ms window closes');
+  await timers.advance(1);
+  assert.deepEqual(kinds(), ['transcript']);
+  // (field-wise: vm-realm objects fail deepStrictEqual prototype checks)
+  assert.equal(win.posts[0][0].__abPageEvent, 1);
+  assert.equal(win.posts[0][1], 'https://muse.ai');
+
+  // Activity markers: typing chip, then stop button replacing it.
+  page.typing = true;
+  mutate();
+  await timers.advance(200);
+  page.typing = false;
+  page.buttons = [{ label: 'Stop generating', disabled: false }];
+  mutate();
+  await timers.advance(200);
+  assert.deepEqual(kinds(), ['transcript', 'activity', 'activity']);
+
+  // Ask row with an enabled button -> activity; answered (disabled) -> activity.
+  page.buttons = [{ label: 'Send', disabled: false }];
+  page.askButtons = [{ label: 'Allow', disabled: false }];
+  mutate();
+  await timers.advance(200);
+  page.askButtons = [{ label: 'Allow', disabled: true }];
+  mutate();
+  await timers.advance(200);
+  // Read status -> activity.
+  page.askButtons = null;
+  page.read = true;
+  mutate();
+  await timers.advance(200);
+  assert.deepEqual(kinds().slice(3), ['activity', 'activity', 'activity']);
+
+  // Pathname change wins over a simultaneous transcript change.
+  win.location.pathname = '/thread/2';
+  page.messages = [{ id: 'm9', text: 'other thread' }];
+  mutate();
+  await timers.advance(200);
+  assert.equal(kinds().at(-1), 'navigated');
+
+  // Repeat injection into the same document is a no-op (one observer).
+  install();
+  page.messages[0].text = 'other thread, longer';
+  mutate();
+  await timers.advance(200);
+  assert.equal(kinds().filter((k) => k === 'transcript').length, 2);
+
+  // Stop disconnects; a later re-claim reinstalls with a fresh baseline.
+  stop();
+  page.messages[0].text = 'changed while stopped';
+  mutate();
+  await timers.advance(200);
+  assert.equal(kinds().filter((k) => k === 'transcript').length, 2, 'stopped observer stays silent');
+  install();
+  mutate();
+  await timers.advance(200);
+  assert.equal(kinds().filter((k) => k === 'transcript').length, 2, 'reinstall baseline: no spurious event');
+  page.messages.push({ id: 'm10', text: 'after reinstall' });
+  mutate();
+  await timers.advance(200);
+  assert.equal(kinds().at(-1), 'transcript');
+});
+
+await test('bridge: forward valid, drop forged, stop/reinstall, offline drop', async () => {
+  const win = fakeWindow('https://hark.com', '/chat');
+  const sent = [];
+  let runtimeListener = null;
+  let sendImpl = async (msg) => { sent.push(msg); };
+  const sandbox = {
+    window: win,
+    location: win.location,
+    chrome: {
+      runtime: {
+        sendMessage: (msg) => sendImpl(msg),
+        onMessage: {
+          addListener: (fn) => { runtimeListener = fn; },
+          removeListener: (fn) => { if (runtimeListener === fn) runtimeListener = null; },
+        },
+      },
+    },
+  };
+  const install = () => loadPageScript('page-bridge.js', sandbox);
+  const post = (data, overrides = {}) => win.dispatch('message', {
+    source: win, origin: 'https://hark.com', data, ...overrides,
+  });
+  install();
+  post({ __abPageEvent: 1, kind: 'transcript' });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, 'ab-page-event');
+  assert.equal(sent[0].kind, 'transcript');
+
+  // Forged / junk posts are dropped here, before the SW.
+  post({ __abPageEvent: 1, kind: 'activity' }, { origin: 'https://evil.example' });
+  post({ __abPageEvent: 1, kind: 'activity' }, { source: {} });
+  post({ __abPageEvent: 1, kind: 'bogus' });
+  post({ kind: 'activity' });
+  post(null);
+  assert.equal(sent.length, 1);
+
+  // Repeat injection does not double-forward.
+  install();
+  post({ __abPageEvent: 1, kind: 'activity' });
+  assert.equal(sent.length, 2);
+
+  // SW offline: rejection swallowed, event dropped not queued.
+  sendImpl = async () => { throw new Error('no SW'); };
+  post({ __abPageEvent: 1, kind: 'activity' });
+  await flush();
+  sendImpl = async (msg) => { sent.push(msg); };
+  post({ __abPageEvent: 1, kind: 'activity' });
+  assert.equal(sent.length, 3, 'only the post-recovery event arrives');
+
+  // Stop: forwarded to the MAIN observer, bridge goes silent, reinstall works.
+  runtimeListener({ type: 'ab-observer-stop' });
+  assert.equal(win.posts.at(-1)[0].__abPageObserverStop, 1);
+  assert.equal(win.posts.at(-1)[1], 'https://hark.com');
+  post({ __abPageEvent: 1, kind: 'transcript' });
+  assert.equal(sent.length, 3);
+  install();
+  post({ __abPageEvent: 1, kind: 'transcript' });
+  assert.equal(sent.length, 4);
+
+  // Extension context invalidated (sendMessage throws): bridge self-stops.
+  sendImpl = () => { throw new Error('Extension context invalidated'); };
+  post({ __abPageEvent: 1, kind: 'transcript' });
+  sendImpl = async (msg) => { sent.push(msg); };
+  post({ __abPageEvent: 1, kind: 'transcript' });
+  assert.equal(sent.length, 4, 'self-stopped bridge stays silent');
+});
+
+await test('observer lifecycle: claim-only inject, commit re-inject, switch/release stop', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([
+    { id: 71, url: 'https://muse.ai/thread/a' },
+    { id: 72, url: 'https://muse.ai/thread/b' },
+    { id: 73, url: 'https://hark.com/chat' },
+  ]);
+  const events = [];
+  const tabs = new TabManager(adapter, {
+    sendEvent: (event, params) => { events.push({ event, params }); return true; },
+    timers,
+  });
+  const pageEvents = () => events.filter((e) => e.event === 'page').map((e) => e.params);
+
+  await tabs.claim({ site: 'muse', tabId: 71 });
+  assert.deepEqual(adapter.injectCalls, [71], 'only the claim tab is injected');
+  await tabs.claim({ site: 'muse', tabId: 71 }); // hub re-claim after tabs event
+  assert.deepEqual(adapter.injectCalls, [71], 'idempotent claim does not re-inject same URL');
+  assert.deepEqual((await tabs.status()).observerSites, ['muse']);
+
+  // Claim gating + kind whitelist at the SW.
+  assert.equal(await tabs.onPageEvent(72, 'transcript'), false, 'non-claim tab dropped');
+  assert.equal(await tabs.onPageEvent(71, 'bogus'), false);
+  assert.equal(await tabs.onPageEvent(71, 'transcript'), true);
+  assert.deepEqual(pageEvents(), [{ site: 'muse', kind: 'transcript' }]);
+
+  // Document commit (even same URL: reload) forces re-injection; the
+  // observer's duplicate navigated right after is deduped against the
+  // tab navigated event the hub already turned into a page_event.
+  await tabs.onDocumentCommitted(71, 'https://muse.ai/thread/a');
+  assert.deepEqual(adapter.injectCalls, [71, 71]);
+  assert.equal(await tabs.onPageEvent(71, 'navigated'), false, 'navigated deduped vs tab event');
+
+  // SPA navigation: observer survives, no re-injection.
+  await tabs.onTabNavigated(71, 'https://muse.ai/thread/a2');
+  assert.deepEqual(adapter.injectCalls, [71, 71]);
+
+  // Claim switch stops the old tab's observer; its late events drop.
+  await tabs.claim({ site: 'muse', tabId: 72 });
+  assert.deepEqual(adapter.stopCalls, [71]);
+  assert.deepEqual(adapter.injectCalls, [71, 71, 72]);
+  assert.equal(await tabs.onPageEvent(71, 'transcript'), false);
+  assert.equal(await tabs.onPageEvent(72, 'activity'), true);
+  assert.deepEqual(pageEvents().at(-1), { site: 'muse', kind: 'activity' });
+
+  // Release stops the observer too.
+  await tabs.release({ site: 'muse' });
+  assert.deepEqual(adapter.stopCalls, [71, 72]);
+  assert.deepEqual((await tabs.status()).observerSites, []);
+
+  // Injection failure never fails the claim; the next re-claim retries.
+  adapter.injectError = new Error('tab still loading');
+  await tabs.claim({ site: 'hark', tabId: 73 });
+  assert.deepEqual((await tabs.status()).observerSites, []);
+  adapter.injectError = null;
+  await tabs.claim({ site: 'hark', tabId: 73 });
+  assert.deepEqual((await tabs.status()).observerSites, ['hark']);
+  assert.equal(await tabs.onPageEvent(73, 'navigated'), true,
+    'navigated with no recent tab event passes through');
+  assert.deepEqual(pageEvents().at(-1), { site: 'hark', kind: 'navigated' });
+});
+
+await test('page events dropped while hub disconnected, never queued', async () => {
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
+  const adapter = new FakeAdapter([{ id: 81, url: 'https://muse.ai/thread/a' }]);
+  const { tabs, connection } = makeExtension({
+    hub, adapter, timers,
+    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' },
+  });
+  await connection.ensureConnected();
+  await flush();
+  await hub.request('vivaldi-dell', 'claim', { site: 'muse', tabId: 81 });
+  assert.equal(await tabs.onPageEvent(81, 'transcript'), true);
+  await flush();
+  assert.deepEqual(hub.eventsNamed('page').map((e) => e.params),
+    [{ site: 'muse', kind: 'transcript' }]);
+
+  hub.drop('vivaldi-dell');
+  await flush();
+  assert.equal(connection.state, 'waiting');
+  assert.equal(await tabs.onPageEvent(81, 'activity'), false, 'offline: dropped');
+  await timers.advance(1000); // backoff reconnect
+  await flush();
+  assert.equal(connection.state, 'connected');
+  assert.equal(hub.eventsNamed('page').length, 1, 'offline event was not queued');
+  assert.equal(await tabs.onPageEvent(81, 'activity'), true);
+  await flush();
+  assert.equal(hub.eventsNamed('page').length, 2);
+  connection.stop();
+});
+
+await test('chrome adapter: observer injection order/worlds, stop message', async () => {
+  const scriptCalls = [];
+  const messageCalls = [];
+  globalThis.chrome = {
+    scripting: {
+      executeScript: async (opts) => { scriptCalls.push(opts); return [{ result: null }]; },
+    },
+    tabs: {
+      sendMessage: async (tabId, msg) => { messageCalls.push([tabId, msg]); },
+    },
+  };
+  try {
+    const adapter = createChromeAdapter();
+    await adapter.injectObserver(7);
+    assert.deepEqual(scriptCalls, [
+      { target: { tabId: 7 }, world: 'ISOLATED', files: ['src/page-bridge.js'] },
+      { target: { tabId: 7 }, world: 'MAIN', files: ['src/page-observer.js'] },
+    ], 'bridge first, then MAIN observer');
+    await adapter.stopObserver(7);
+    assert.deepEqual(messageCalls, [[7, { type: 'ab-observer-stop' }]]);
+  } finally {
+    delete globalThis.chrome;
+  }
+});
 
 await test('PR #7 review: detach race, attaching detach, reconcile, markers', async () => {
   const { timers, adapter, req, attachEvents, tabs, connection } = await makeStage3();

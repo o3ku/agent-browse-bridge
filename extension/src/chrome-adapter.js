@@ -154,6 +154,31 @@ export function createChromeAdapter() {
         chrome.webNavigation.onHistoryStateUpdated.addListener(onHistory);
       });
     },
+    // Page-event observer (protocol §5, stage 4): programmatic injection
+    // into the claim tab only — no manifest content script, so non-claim
+    // muse/hark tabs never run it. Bridge (ISOLATED) first so no observer
+    // post is lost between the two injections; both files guard against
+    // repeat injection into the same document. Failures (tab still
+    // loading, discarded, navigated off-site) reject for tabs.js to log;
+    // the next document commit retries.
+    async injectObserver(tabId) {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'ISOLATED',
+        files: ['src/page-bridge.js'],
+      });
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        files: ['src/page-observer.js'],
+      });
+    },
+    // Ask the bridge to stop itself and the MAIN observer (claim ended).
+    // Rejects when no bridge is listening (document already replaced);
+    // tabs.js treats that as already-stopped.
+    async stopObserver(tabId) {
+      await chrome.tabs.sendMessage(tabId, { type: 'ab-observer-stop' });
+    },
     // chrome.debugger (protocol §6): attach is on-demand only, driven by
     // debugger.js; the adapter just forwards. sendCommand resolves with
     // the CDP result object and rejects with the protocol error message.

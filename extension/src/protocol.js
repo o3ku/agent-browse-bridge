@@ -3,7 +3,7 @@
 // (extension/test/mock-hub.mjs).
 
 export const PROTO_VERSION = 1;
-export const EXT_VERSION = '0.2.0';
+export const EXT_VERSION = '0.3.0';
 export const DEFAULT_HUB_URL = 'ws://127.0.0.1:3220/api/ext';
 
 // Frame caps are asymmetric (protocol §1): hub -> extension carries only
