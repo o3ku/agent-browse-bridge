@@ -494,7 +494,13 @@ impl Browse {
             other => other,
         };
         match r {
-            Ok(v) => { self.trace(name, t0, true, None); if !tab.is_empty() { self.stuck_since.lock().remove(&tab); } Ok(v) }
+            Ok(v) => {
+                self.trace(name, t0, true, None);
+                if !tab.is_empty() { self.stuck_since.lock().remove(&tab); }
+                // `Browse::snapshot()` reads the outline as a string; the protocol wraps it as {outline}.
+                if method == "snapshot" { if let Some(o) = v.get("outline") { return Ok(o.clone()); } }
+                Ok(v)
+            }
             Err(e) => { let be = e.to_browse(name); self.trace(name, t0, false, Some(&be.message)); Err(anyhow!("{}", be)) }
         }
     }
@@ -527,6 +533,17 @@ async fn ext_send(ext: &Arc<crate::ext::ExtRegistry>, on_tab: Option<i64>, brows
     }
 }
 
+/// The relay addressed click/press/fill by `ref` or `selector`; the protocol wants them as explicit,
+/// exclusive fields (§4). Anything that is not a ref-shaped string is a selector.
+fn target_args(args: &Value) -> Value {
+    // Browse::click/press/fill_submit* already chose the key by `is_ref`; pass that choice through.
+    match (args.get("ref").and_then(|v| v.as_str()), args.get("selector").and_then(|v| v.as_str())) {
+        (Some(r), _) => json!({ "ref": r }),
+        (_, Some(sel)) => json!({ "selector": sel }),
+        _ => json!({}),
+    }
+}
+
 /// Relay tool call -> protocol method (docs/ext-protocol.md §4). `Ok(None)` = answer from the hub's own
 /// registry state (status / tabs list). Stage-3 primitives are a clear error until the extension grows them.
 fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static str, Value, bool)>, BrowseError> {
@@ -536,6 +553,12 @@ fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static
         "navigate" if args.get("reload").and_then(|r| r.as_bool()).unwrap_or(false) => ("reload", json!({}), true),
         "navigate" => ("navigate", json!({ "url": s("url") }), true),
         "prune" => ("prune", json!({}), true),
+        // Stage 3 (real input): explicit ref | selector, both trusted clicks (protocol §4).
+        "snapshot" => ("snapshot", json!({ "maxItems": args.get("maxItems").cloned().unwrap_or(json!(200)), "within": args.get("within") }), true),
+        "click" => ("click", target_args(args), false),
+        "press" => ("press", { let mut p = target_args(args); p["key"] = json!(s("key")); p }, false),
+        "fill" => ("fill", { let mut p = target_args(args); p["value"] = json!(s("value")); p["submit"] = json!(args.get("submit").and_then(|b| b.as_bool()).unwrap_or(false)); p["force"] = json!(args.get("force").and_then(|b| b.as_bool()).unwrap_or(false)); p }, false),
+        "upload" => ("upload", json!({ "files": args.get("files").cloned().unwrap_or(json!([])), "selector": args.get("selector").cloned().unwrap_or(json!("input[type=file]")) }), false),
         "tabs" => match s("action").as_str() {
             "new" => ("open", json!({ "url": s("url"), "active": false }), true),
             "close" => match args.get("tab").and_then(|t| t.as_i64()) {
@@ -545,7 +568,6 @@ fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static
             _ => return Ok(None),
         },
         "status" => return Ok(None),
-        "snapshot" | "click" | "press" | "fill" | "upload" => return Err(BrowseError::msg(name, "专用扩展阶段 3（真实输入）尚未实现：需要更新的 extension/")),
         other => return Err(BrowseError::msg(other, "unknown tool for the extension driver")),
     }))
 }
@@ -565,7 +587,18 @@ mod ext_request_tests {
         assert_eq!(ext_request("tabs", &json!({"action":"close","tab":"muse"})).unwrap().unwrap().0, "close");
         assert!(ext_request("tabs", &json!({"action":"list"})).unwrap().is_none());
         assert!(ext_request("status", &json!({})).unwrap().is_none());
-        assert!(ext_request("click", &json!({"tab":"muse","ref":"e1"})).is_err());
+        let (m, p, idem) = ext_request("click", &json!({"tab":"muse","ref":"e1"})).unwrap().unwrap();
+        assert_eq!((m, idem, p.clone()), ("click", false, json!({ "ref": "e1" })));
+        let (m, p, _) = ext_request("click", &json!({"tab":"muse","selector":"[data-ab-new=\"1\"]"})).unwrap().unwrap();
+        assert_eq!((m, p.clone()), ("click", json!({ "selector": "[data-ab-new=\"1\"]" })));
+        let (_, p, _) = ext_request("press", &json!({"tab":"muse","selector":"body","key":"Escape"})).unwrap().unwrap();
+        assert_eq!(p, json!({ "selector": "body", "key": "Escape" }));
+        let (_, p, idem) = ext_request("fill", &json!({"tab":"muse","selector":"textarea","value":"hi","submit":true,"force":true})).unwrap().unwrap();
+        assert_eq!((p, idem), (json!({ "selector": "textarea", "value": "hi", "submit": true, "force": true }), false));
+        let (_, p, _) = ext_request("snapshot", &json!({"tab":"muse","maxItems":200})).unwrap().unwrap();
+        assert_eq!(p, json!({ "maxItems": 200, "within": null }));
+        let (_, p, _) = ext_request("upload", &json!({"tab":"muse","files":["C:/tmp/a.pdf"],"selector":"input[type=file]"})).unwrap().unwrap();
+        assert_eq!(p, json!({ "files": ["C:/tmp/a.pdf"], "selector": "input[type=file]" }));
         assert!(ext_request("bogus", &json!({})).is_err());
     }
 }

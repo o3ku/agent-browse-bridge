@@ -156,7 +156,7 @@ impl MuseAdapter {
 
     fn side_chat_ref(&self, outline: &str, name: &str) -> Option<String> {
         let (base, index, _) = self.name_parts(name);
-        static BTN: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"^\s*- button "([^"]+)"(?: \[[^\]]*\])? \[ref=(e\d+)[^\]]*\]"#).unwrap());
+        static BTN: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"^\s*- button "([^"]+)"(?: \[[^\]]*\])* \[ref=(e\d+)[^\]]*\]"#).unwrap());
         let mut k = 0usize;
         for line in outline.lines() {
             if let Some(c) = BTN.captures(line) {
@@ -679,7 +679,7 @@ impl SiteAdapter for MuseAdapter {
         let o = self.ctx.browse.snapshot(&self.ctx.tab_id).await?;
         let mut r = None;
         for line in o.lines() {
-            static B: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"^\s*- button "([^"]+)"(?: \[[^\]]*\])? \[ref=(e\d+)"#).unwrap());
+            static B: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"^\s*- button "([^"]+)"(?: \[[^\]]*\])* \[ref=(e\d+)"#).unwrap());
             if let Some(c) = B.captures(line) { if c[1].trim() == label { r = Some(c[2].to_string()); break; } }
         }
         let Some(r) = r else { bail!("muse: 页面上找不到「{label}」按钮") };

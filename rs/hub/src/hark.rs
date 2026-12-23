@@ -489,7 +489,7 @@ impl SiteAdapter for HarkAdapter {
             let js = format!(r#"(() => {{ const row = document.querySelector('[data-message-id={mid}]'); if (!row) return true; const b = [...row.querySelectorAll('button')].find((x) => {{ const l = (x.getAttribute('aria-label') || x.textContent || '').trim().toLowerCase(); return l === {want} || l.startsWith({want}); }}); return !b || b.disabled; }})()"#, mid = json!(message_id), want = json!(want));
             Ok(self.ctx.browse.eval(&self.ctx.tab_id, &js).await.map(|v| v.as_bool().unwrap_or(false)).unwrap_or(false))
         };
-        static BTN: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"^\s*- button "([^"]+)"(?: \[[^\]]*\])? \[ref=(e\d+)"#).unwrap());
+        static BTN: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"^\s*- button "([^"]+)"(?: \[[^\]]*\])* \[ref=(e\d+)"#).unwrap());
         let find = |o: &str| -> Option<String> { o.lines().find_map(|l| BTN.captures(l).filter(|c| c[1].trim().to_lowercase().starts_with(&want)).map(|c| c[2].to_string())) };
         let o = self.ctx.browse.snapshot(&self.ctx.tab_id).await?;
         let mut r = find(&o);
