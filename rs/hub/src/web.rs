@@ -36,6 +36,8 @@ pub struct WebDeps {
     pub updater: Arc<crate::update::Updater>,
     pub fed: Arc<Federate>,
     pub ext: Arc<ext::ExtRegistry>,
+    /// The port actually listened on (env override included); pairing links and config reloads use it.
+    pub port: Arc<Mutex<u16>>,
 }
 
 pub async fn serve(deps: Arc<WebDeps>, addr: SocketAddr, log: Arc<dyn Fn(String) + Send + Sync>) -> Result<()> {
@@ -85,7 +87,10 @@ fn console_only_route(method: &Method, path: &str) -> bool {
     matches!((method.as_str(), path),
         ("GET", "/api/config") | ("PUT", "/api/config")
         | ("POST", "/api/restart") | ("POST", "/api/update")
-        | ("GET", "/api/fed/peers"))
+        | ("GET", "/api/fed/peers")
+        // Dedicated extension: pairing tokens + links. (The /api/ext WebSocket upgrade is matched earlier and
+        // authenticates by Origin + first-frame token, never by bearer.)
+        | ("GET", "/api/ext") | ("POST", "/api/ext/tokens") | ("POST", "/api/ext/tokens/revoke"))
         || path.starts_with("/api/fed/access-keys") || path.starts_with("/api/fed/remotes")
 }
 
@@ -283,7 +288,9 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Resp
             });
         }
         if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
-        if method == Method::GET && path == "/api/ext" { return Ok(jresp(StatusCode::OK, deps.ext.status_json())); }
+        // Tokens with links live only here (console token): /api/status, which a directed remote key may read,
+        // gets the token-free status_json (review of PR #6, must-fix 1).
+        if method == Method::GET && path == "/api/ext" { return Ok(jresp(StatusCode::OK, deps.ext.console_json())); }
         let body = match read_body(req).await { Ok(b) => serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null), Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
         if method == Method::POST && path == "/api/ext/tokens" {
             let label = body["label"].as_str().unwrap_or("").trim().to_string();
@@ -293,7 +300,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Resp
             });
         }
         if method == Method::POST && path == "/api/ext/tokens/revoke" {
-            return Ok(match deps.ext.revoke_token(body["id"].as_str().unwrap_or("")) {
+            return Ok(match deps.ext.revoke_token(body["id"].as_str().unwrap_or("")).await {
                 Ok(true) => jresp(StatusCode::OK, json!({ "ok": true })),
                 Ok(false) => eresp(StatusCode::NOT_FOUND, "no such token"),
                 Err(e) => eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -441,7 +448,10 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Resp
         if let Err(e) = std::fs::write(&deps.cfg_path, yaml) { return Ok(eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())); }
         // Keep directed-access state in sync with what was just saved (the form round-trips the
         // masked sections; restore above put the real keys back, so this is a no-op normally).
-        if let Ok(cfg) = serde_json::from_value::<Config>(v.clone()) { deps.fed.init_remote(&cfg, deps.cfg_path.clone()); deps.ext.init(&cfg, deps.cfg_path.clone()); }
+        if let Ok(cfg) = serde_json::from_value::<Config>(v.clone()) {
+            deps.fed.init_remote(&cfg, deps.cfg_path.clone());
+            deps.ext.init(&cfg, deps.cfg_path.clone(), *deps.port.lock(), if cfg.driver_is_extension() { "extension" } else { "browse" });
+        }
         return Ok(jresp(StatusCode::OK, json!({ "ok": true, "path": deps.cfg_path })));
     }
     if method == Method::POST && path == "/api/channels/reload" {
@@ -1526,7 +1536,8 @@ mod remote_status_tests {
                           (Method::GET, "/api/fed/peers"),
                           (Method::POST, "/api/fed/access-keys"), (Method::POST, "/api/fed/access-keys/revoke"),
                           (Method::POST, "/api/fed/access-keys/rotate"), (Method::POST, "/api/fed/remotes"),
-                          (Method::POST, "/api/fed/remotes/addr"), (Method::POST, "/api/fed/remotes/remove")] {
+                          (Method::POST, "/api/fed/remotes/addr"), (Method::POST, "/api/fed/remotes/remove"),
+                          (Method::GET, "/api/ext"), (Method::POST, "/api/ext/tokens"), (Method::POST, "/api/ext/tokens/revoke")] {
             assert!(console_only_route(&m, path), "{m} {path} must be console-only");
         }
         // The grant: session surface + federation status/events/restricted update.

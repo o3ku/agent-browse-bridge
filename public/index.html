@@ -2334,13 +2334,15 @@
     // knows the suffixes it was handed, so show the hub's own list when it is available.
     return (status?.relay?.browsers || []).map((b) => (typeof b === 'string' ? b : b.id)).filter(Boolean);
   }
+  // Pairing links carry the token: the DOM shows a mask, the full link is only ever copied.
+  function maskLink(link) { return link.length > 36 ? link.slice(0, link.indexOf('#pair=') + 8) + '…' + link.slice(-4) : link; }
   function renderExt() {
     const box = $('#extBrowsers'); if (!box) return;
     const browsers = extInfo?.browsers || [];
     const rows = browsers.length ? browsers.map((b) => `<div class="linkrow"><span class="dot ${b.connected ? 'ok' : 'err'}"></span><b class="mono">${esc(b.id)}</b><span class="hint">${b.connected ? `扩展 ${esc(b.extVersion || '?')} · 协议 ${esc(String(b.protoVersion ?? '?'))} · ${ago(b.sinceSec || 0)}` : '未连接'} · 站点 ${esc((b.sites || []).join(', ') || '-')}${b.connected ? ` · ${Object.keys(b.claims || {}).length} 个 claim` : ''}</span></div>`).join('') : '<p class="hint">还没有配置站点使用扩展（<code>tabs:</code> 里的站点需要 <code>defaultBrowser</code> 或 <code>@浏览器</code> 后缀）</p>';
     setHtml(box, rows + `<p class="hint">期望 Origin <code>${esc(extInfo?.expectedOrigin || '')}</code>${status?.relay?.driver === 'extension' ? '' : ' · 当前 <code>driver:</code> 不是 extension，页面调用仍走 Browse relay'}</p>`);
     const toks = extInfo?.tokens || [];
-    setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser ? '已绑定 ' + esc(k.browser) : '未使用'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><code title="${esc(k.link)}">${esc(k.link)}</code><button class="ghost sm" data-copyext="${esc(k.id)}">复制链接</button><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">还没有配对令牌</p>');
+    setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser ? '已绑定 ' + esc(k.browser) : '未使用'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><code title="链接含配对密钥，点「复制链接」取完整内容">${esc(maskLink(k.link))}</code><button class="ghost sm" data-copyext="${esc(k.id)}">复制链接</button><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">还没有配对令牌</p>');
     $('#extTokens').querySelectorAll('[data-copyext]').forEach((b) => b.onclick = async () => { const k = toks.find((x) => x.id === b.dataset.copyext); const ok = k && await copyText(k.link); toast(ok ? '配对链接已复制，到扩展选项页粘贴' : '复制失败', ok ? undefined : 'error'); });
     $('#extTokens').querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
   }

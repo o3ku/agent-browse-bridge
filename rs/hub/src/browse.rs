@@ -431,8 +431,8 @@ impl Browse {
 
     /// Relay / extension / browsers state for the console's status card.
     pub async fn status(&self) -> Value {
-        if let Some((at, v)) = self.status_cache.lock().as_ref() {
         if let Some(ext) = &self.ext { return ext.status_json(); }
+        if let Some((at, v)) = self.status_cache.lock().as_ref() {
             if at.elapsed() < Duration::from_secs(5) { return v.clone(); }
         }
         let v = self.call("status", json!({}), 15_000).await.unwrap_or(Value::Null);
@@ -454,33 +454,43 @@ impl Browse {
     /// idempotent method re-run the claim allocation once before giving up.
     async fn ext_call(&self, ext: &Arc<crate::ext::ExtRegistry>, name: &str, args: Value, timeout_ms: u64, touch: bool) -> Result<Value> {
         let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(timeout_ms);
         let tab = args.get("tab").and_then(|t| t.as_str()).unwrap_or("").to_string();
         if touch && !tab.is_empty() { self.last_call.lock().insert(tab.clone(), Instant::now()); }
-        let (method, params, idempotent) = match ext_request(name, &args) {
+        let (method, params, mut idempotent) = match ext_request(name, &args) {
             Ok(Some(x)) => x,
             Ok(None) => return Ok(ext.status_json()),
             Err(e) => { self.trace(name, t0, false, Some(&e.message)); return Err(anyhow!("{}", e)); }
         };
+        // Protocol §7: an eval's idempotency is the call site's to declare. The hub's own heartbeat probe is the
+        // read-only eval (touch = false); every other eval may carry side effects and is never repeated.
+        if method == "eval" { idempotent = !touch; }
         let family = crate::types::family_of(&tab).to_string();
-        let browser = args.get("browser").and_then(|b| b.as_str()).map(String::from)
-            .or_else(|| self.tab_browser.lock().get(&tab).cloned())
-            .or_else(|| ext.browser_for(&family))
-            .unwrap_or_default();
+        // `close_tab` is addressed by tab id (console "close leftover page"): no family routing, no waiting.
+        let on_tab = (method == "close_tab").then(|| args.get("tab").and_then(|t| t.as_i64()).filter(|n| *n > 0)).flatten();
+        let browser = match on_tab {
+            Some(_) => String::new(),
+            None => args.get("browser").and_then(|b| b.as_str()).map(String::from)
+                .or_else(|| self.tab_browser.lock().get(&tab).cloned())
+                .or_else(|| ext.browser_for(&family))
+                .unwrap_or_default(),
+        };
         let chain = self.chain(&tab);
         let _permit = chain.lock().await;
-        let timeout = Duration::from_millis(timeout_ms);
-        let r = ext.call(&browser, &family, method, params.clone(), timeout).await;
+        let r = ext_send(ext, on_tab, &browser, &family, method, &params, deadline).await;
         let r = match r {
-            Err(e) if e.code == "not_connected" => {
-                // Bounded by the caller's own deadline: an 8 s heartbeat ping must not sit 30 s in the wait.
-                let _ = ext.wait_connected(timeout.min(Duration::from_secs(30))).await;
-                ext.call(&browser, &family, method, params.clone(), timeout).await
+            // Never written (no connection for that browser): wait for the driver within the SAME budget, once.
+            Err(e) if e.code == "not_connected" && !e.sent && on_tab.is_none() => {
+                let _ = ext.wait_connected(deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30))).await;
+                if Instant::now() >= deadline { Err(e) } else { ext_send(ext, on_tab, &browser, &family, method, &params, deadline).await }
             }
-            Err(e) if idempotent && matches!(e.code.as_str(), "not_claimed" | "tab_gone") => {
+            Err(e) if idempotent && matches!(e.code.as_str(), "not_claimed" | "tab_gone") && on_tab.is_none() => {
                 ext.reallocate(&browser);
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                ext.call(&browser, &family, method, params.clone(), timeout).await
+                let nap = (deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(300));
+                tokio::time::sleep(nap).await;
+                if Instant::now() >= deadline { Err(e) } else { ext_send(ext, on_tab, &browser, &family, method, &params, deadline).await }
             }
+            // Written and then lost (supersede/revoke/liveness): the outcome is unknown — never repeated (§7).
             other => other,
         };
         match r {
@@ -507,6 +517,14 @@ fn summarize_args(name: &str, args: &Value) -> String {
 
 fn dirs_home() -> std::path::PathBuf {
     std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(std::path::PathBuf::from).unwrap_or_default()
+}
+
+/// One extension request from the driver: by tab id (`close_tab`) or by the (browser, family) owning the tab.
+async fn ext_send(ext: &Arc<crate::ext::ExtRegistry>, on_tab: Option<i64>, browser: &str, family: &str, method: &'static str, params: &Value, deadline: Instant) -> std::result::Result<Value, crate::ext::ExtError> {
+    match on_tab {
+        Some(tab_id) => ext.call_on_tab(tab_id, method, params.clone(), deadline).await,
+        None => ext.call(browser, family, method, params.clone(), deadline).await,
+    }
 }
 
 /// Relay tool call -> protocol method (docs/ext-protocol.md §4). `Ok(None)` = answer from the hub's own
