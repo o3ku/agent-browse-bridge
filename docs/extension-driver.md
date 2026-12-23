@@ -4,7 +4,7 @@
 
 ## 0. 结论
 
-**可行，且是当前约束下最合理的路线。** 它保留 Browse 模式的核心价值——直接用日常浏览器里已登录的 muse/hark 标签页，不建新 profile、不开调试端口、没有账号隐式签入问题——同时去掉 relay 这一跳，以及第三方扩展的配对流程、标签页归属歧义、孤儿页、relay 自停等一堆已知痛点。hub 侧 ≈ 1–1.5k 行 Rust，扩展 ≈ 1–1.3k 行 JS，可与 Browse 模式并存（`driver: extension`）分阶段切换。Helium 当前为 Chromium 159，所需的 MV3 能力全部可用。
+**可行，且是当前约束下最合理的路线。** 它保留 Browse 模式的核心价值——直接用日常浏览器里已登录的 muse/hark 标签页，不建新 profile、不开调试端口、没有账号隐式签入问题——同时去掉 relay 这一跳，以及第三方扩展的配对流程、标签页归属歧义、孤儿页、relay 自停等一堆已知痛点。hub 侧 ≈ 1–1.5k 行 Rust，扩展 ≈ 1–1.3k 行 JS，可与 Browse 模式并存（`driver: extension`）分阶段切换。主支持 Edge + Vivaldi（April 2026-12-23 定），所需的 MV3 能力全部可用；协议规格见 [ext-protocol.md](ext-protocol.md)。
 
 ## 1. 目标 / 非目标
 
@@ -21,7 +21,7 @@
 ## 2. 架构
 
 ```
-hub (Rust)                                 browser（Edge / Helium / Chrome）
+hub (Rust)                                 browser（Edge / Vivaldi）
 ┌────────────────────────────┐            ┌──────────────────────────────────┐
 │ /api/*  控制台 + federation│            │ agent-bridge 扩展（MV3）          │
 │ /api/ext  WebSocket 服务端 │◄───────────┼─ service worker：WebSocket 客户端 │
@@ -33,8 +33,8 @@ hub (Rust)                                 browser（Edge / Helium / Chrome）
 └────────────────────────────┘            └──────────────────────────────────┘
 ```
 
-- **连接方向**：扩展 → hub（扩展不能监听 TCP）。hub 在控制台同一端口开 `/api/ext`，用独立的**扩展令牌**鉴权（不是控制台 token；控制台显示一次性配对码，扩展 options 页填入，存 `chrome.storage.local`，可吊销——复用远程访问密钥那套 UX）。
-- **协议**：每帧一个 JSON：请求 `{id, method, params}`、响应 `{id, ok, result|error}`、事件 `{event, params}`（hub→扩展也有事件，如 `claim`/`release`）。每个浏览器一条连接；每标签页的串行化（tab chain）仍在 hub 侧，与现在一致。
+- **连接方向**：扩展 → hub（扩展不能监听 TCP）。hub 在控制台同一端口开 `/api/ext`，用独立的**扩展令牌**鉴权（不是控制台 token；控制台生成配对链接（长期密钥，不做 6 位一次性码，见 ext-protocol.md §0），扩展 options 页粘贴，存 `chrome.storage.local`，可吊销——复用远程访问密钥那套 UX）。
+- **协议**：每帧一个 JSON：请求 `{id, method, params}`、响应 `{id, ok, result|error}`、事件 `{event, params}`（`claim`/`release` 是 hub→扩展的请求；hub→扩展事件只有 `ping`）。每个浏览器一条连接；每标签页的串行化（tab chain）仍在 hub 侧，与现在一致。
 - **保活**：MV3 service worker 空闲 30 s 会被杀，但 **WebSocket 收发会重置计时**（Chrome 116+）。hub 每 20 s 发 ping；断线后 SW 指数退避重连，`chrome.alarms` 作兜底唤醒。连接断开期间 hub 把该浏览器标为 offline，`ensure_tab` 等重连。
 
 ## 3. 原语映射（CDP driver 的代码大部分能搬）
@@ -46,18 +46,18 @@ hub (Rust)                                 browser（Edge / Helium / Chrome）
 | `tabs new` / 认领 | relay `tabs new`（只按 id，跨浏览器歧义的根源） | 扩展上报 `{browser, tabs[]}`，hub 按（浏览器, 站点）分配 claim；tab id 是真实的 `chrome.tabs` id，天然按连接隔离 |
 | `snapshot`（AX outline + ref） | relay `snapshot` | `chrome.debugger` → `Accessibility.getFullAXTree`，复用 cdp.rs 的 `ax_outline()`（格式与 relay 一致，`ref_of` 不变） |
 | `click(ref)`（可信点击） | relay `click` | `DOM.scrollIntoViewIfNeeded` + `DOM.getBoxModel` + 视口校验 + `Input.dispatchMouseEvent`，DOM click 兜底（搬 `click_backend`） |
-| `click(selector)` | relay | `scripting` DOM click |
+| `click(selector)` | relay | 与 ref 一样是**可信点击**（selector 先解析为 backendDOMNodeId），DOM click 只作兜底 |
 | `press` / `fill` | relay | `Input.dispatchKeyEvent` / `Input.insertText`（React 受控 composer 友好） |
 | `upload` | relay `upload` | `DOM.setFileInputFiles` + 点附件按钮兜底（同 now） |
 | 页面事件 | 无（轮询） | content script（MAIN world，`registerContentScripts` 跨导航持久）装观察器（复用 `OBSERVER_JS` 的指纹门控 + 节流）→ `chrome.runtime.sendMessage` → SW → WS `event: page` → hub `bus.page_event` → SSE / fed/events（v0.3.65 保留了这套管线） |
 | `download` | 页内 `download.js` | 同一段页内脚本，经 `scripting` 注入 |
-| `status` | relay status | SW 上报 `{browser, version, tabs, attached[]}` |
+| `status` | relay status | SW 上报 `{browserId, extVersion, tabs, attachedSites}` |
 
 **调试器挂载策略**：只在需要时 attach（AX 快照、真实输入、上传），eval/观察器/导航走 `scripting`/`tabs`。被动路径既没有「正在调试此浏览器」提示条，也没有 `Runtime.enable` 的可探测副作用——**比 Browse 和 CDP 都更不易被风控识别**。
 
 ## 4. 标签页所有权（Browse 的老问题怎么解）
 
-- 配置不变：`tabs: { hark, muse, muse@helium }` + `defaultBrowser`。每个扩展连接声明自己的浏览器 id（`helium-dell`，由 options 页标签 + 主机名按现有 `browser_id_for` 规则拼出），`@后缀` 路由与今天一致——不再有「谁先认领 id 就归谁」。
+- 配置不变：`tabs: { hark, muse, muse@vivaldi }` + `defaultBrowser`。每个扩展连接声明自己的浏览器 id（`vivaldi-dell`，由 options 页标签 + 主机名按现有 `browser_id_for` 规则拼出），`@后缀` 路由与今天一致——不再有「谁先认领 id 就归谁」。
 - claim 流程：扩展按 URL 模式（`https://muse.ai/*`、`https://hark.com/*`）上报候选标签页 → hub 选一个（优先已有 claim，其次最近活跃）并下发 `claim{site, tabId}` → 扩展用 `chrome.storage.session` 打标记（会话恢复后按 URL 重新发现，不需要「用户手点工具栏按钮」那种接管步骤）。
 - `chrome.tabs.onRemoved / onUpdated` → hub 更新 claim；`prune_duplicates` 变成「关掉同一浏览器同一 host 的未认领标签页」——注意这次是**日常浏览器**，要像 Browse 路径一样只关带自己标记的（组名/`storage.session` 标记），不动用户手开的页。
 - 窗口最小化 / 0x0 布局：content script 量 `innerWidth/innerHeight`；hub 可让扩展 `chrome.windows.update({state:'normal'})` 或用 `Emulation.setDeviceMetricsOverride` 给虚拟视口——两种能力都有，不再需要 relay 侧的 `emulate` 补丁。
@@ -66,7 +66,7 @@ hub (Rust)                                 browser（Edge / Helium / Chrome）
 
 - **不开调试端口**：浏览器对 localhost 暴露面为零新增；能被驱动的只有扩展声明的能力，而且只经 hub 的 `/api/ext`，须持扩展令牌。
 - **权限最小化**：`storage`、`tabs`、`scripting`、`debugger`、`webNavigation`，`host_permissions` 只写 muse.ai / hark.com → 协议再通用也开不了别的站点。
-- **配对**：控制台显示 6 位一次性码（或二维码），options 页填 hub 地址 + 码；hub 为每个浏览器签发独立密钥，可单独吊销。信任边界 = 持有扩展令牌的本机进程能驱动 muse/hark 标签页——与今天的控制台 token 等价，严格小于 CDP 的「任何本机进程」。
+- **配对**：控制台生成配对链接（`rand_hex(32)` 长期密钥，不做 6 位一次性码），options 页粘贴；hub 为每个浏览器签发独立密钥，可单独吊销。信任边界 = 持有扩展令牌的本机进程能驱动 muse/hark 标签页——与今天的控制台 token 等价，严格小于 CDP 的「任何本机进程」。
 - `chrome.debugger` 的提示条只在 attach 期间出现（用户可见，页面不可见）。
 
 ## 6. 与 Browse 的取舍
@@ -85,16 +85,16 @@ hub (Rust)                                 browser（Edge / Helium / Chrome）
 | 4 事件 | content script 观察器 → `page` 事件（管线已在），链式轮询保留兜底 | ~200 行 |
 | 5 收尾 | 配对码 UI、`extension/` 打进 Release zip、load-unpacked / 商店安装文档、删 Browse | ~200 行 |
 
-合计约 3–5 个专注工作日。风险：MV3 SW 生命周期的边角（老 Chromium < 116 不行，Helium 159 没问题）；`chrome.debugger` 提示条的观感；Helium 对 load-unpacked / Web Store 的支持要实测。
+合计约 3–5 个专注工作日。风险：MV3 SW 生命周期的边角（老 Chromium < 116 不行）；`chrome.debugger` 提示条的观感；Vivaldi 的 SW 保活/debugger 提示条/load-unpacked 行为要实测。
 
 ## 8. 为什么不选别的
 
-- **Native messaging host**：hub 注册为原生消息宿主，扩展 `connectNative`，连 loopback 端口都不用开。但宿主进程由浏览器拉起、生命周期绑在浏览器上，Helium 支持不确定，多一层 stdio 转发才到 hub；收益只是「少一个 loopback 端口」。作为 WS 保活不稳时的备选。
+- **Native messaging host**：hub 注册为原生消息宿主，扩展 `connectNative`，连 loopback 端口都不用开。但宿主进程由浏览器拉起、生命周期绑在浏览器上，Vivaldi 支持不确定，多一层 stdio 转发才到 hub；收益只是「少一个 loopback 端口」。作为 WS 保活不稳时的备选。
 - **继续用 Browse**：现状，痛点都在。
 - **CDP**：已移除。
 
 ## 9. 待确认
 
-- Helium 对 MV3 load-unpacked / Chrome Web Store 安装的支持（实测一条命令即可）。
+- Vivaldi 对 MV3 load-unpacked、SW 保活、debugger 提示条的支持（实测）。
 - Browse 模式是保留为 `driver: browse` 还是直接替换。
-- 扩展分发：Chrome Web Store / Edge Add-ons 还是随 Release zip 让用户 load-unpacked。
+- 扩展分发：已定不走商店，随 Release zip load-unpacked（manifest 固定 `key`）。
