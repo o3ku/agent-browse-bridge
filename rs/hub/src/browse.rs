@@ -498,7 +498,12 @@ impl Browse {
                 self.trace(name, t0, true, None);
                 if !tab.is_empty() { self.stuck_since.lock().remove(&tab); }
                 // `Browse::snapshot()` reads the outline as a string; the protocol wraps it as {outline}.
-                if method == "snapshot" { if let Some(o) = v.get("outline") { return Ok(o.clone()); } }
+                if method == "snapshot" {
+                    return match v.get("outline") {
+                        Some(o) => Ok(o.clone()),
+                        None => Err(anyhow!("{}", BrowseError::msg(name, "snapshot: extension returned no outline"))),
+                    };
+                }
                 Ok(v)
             }
             Err(e) => { let be = e.to_browse(name); self.trace(name, t0, false, Some(&be.message)); Err(anyhow!("{}", be)) }
@@ -545,7 +550,8 @@ fn target_args(args: &Value) -> Value {
 }
 
 /// Relay tool call -> protocol method (docs/ext-protocol.md §4). `Ok(None)` = answer from the hub's own
-/// registry state (status / tabs list). Stage-3 primitives are a clear error until the extension grows them.
+/// registry state (status / tabs list). The stage-3 primitives map 1:1; a pre-stage-3 extension
+/// answers them with unknown_method, which the adapters surface as a clear driver error.
 fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static str, Value, bool)>, BrowseError> {
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     Ok(Some(match name {

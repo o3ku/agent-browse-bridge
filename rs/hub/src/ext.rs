@@ -128,6 +128,11 @@ enum Out {
     Close(u16, String),
 }
 
+enum SendRefused {
+    TooLarge,
+    Closed,
+}
+
 /// One live connection (= one browser). Every field is shared; clones are handles to the same socket.
 #[derive(Clone)]
 pub struct Conn {
@@ -151,10 +156,11 @@ pub struct Conn {
 
 impl Conn {
     fn send_out(&self, out: Out) -> bool { self.tx.send(out).is_ok() }
-    /// Err(()) when over the hub -> extension cap: the frame is dropped, not queued (§1).
-    fn send_text(&self, text: &str) -> Result<(), ()> {
-        if text.len() > MAX_TO_EXT_BYTES { return Err(()); }
-        if self.send_out(Out::Text(text.to_string())) { Ok(()) } else { Err(()) }
+    /// Err(TooLarge) when over the hub -> extension cap (dropped, not queued, §1); Err(Closed) when the
+    /// writer is gone (nothing was written).
+    fn send_text(&self, text: &str) -> Result<(), SendRefused> {
+        if text.len() > MAX_TO_EXT_BYTES { return Err(SendRefused::TooLarge); }
+        if self.send_out(Out::Text(text.to_string())) { Ok(()) } else { Err(SendRefused::Closed) }
     }
     pub fn close(&self, code: u16, reason: &str) -> bool { self.send_out(Out::Close(code, reason.to_string())) }
 
@@ -163,12 +169,24 @@ impl Conn {
     pub async fn call(&self, method: &str, params: Value, deadline: Instant) -> std::result::Result<Value, ExtError> {
         let cap = Instant::now() + Duration::from_millis(ext_cap_ms(method));
         let deadline = deadline.min(cap);
+        // Budget spent before the write (tab-chain queueing, waiting for the first `tabs`): the request is
+        // NOT sent — a non-idempotent method must not run after the caller gave up on it.
+        if Instant::now() >= deadline {
+            return Err(ExtError::new("timeout", format!("timed out after {} ms waiting for page", ext_cap_ms(method))));
+        }
         let id = format!("h-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id.clone(), tx);
-        if let Err(()) = self.send_text(&json!({ "id": id, "method": method, "params": params }).to_string()) {
-            self.pending.lock().remove(&id);
-            return Err(ExtError::new("too_large", format!("{method}: request frame exceeds the 1 MiB hub -> extension cap")));
+        match self.send_text(&json!({ "id": id, "method": method, "params": params }).to_string()) {
+            Ok(()) => {}
+            Err(SendRefused::TooLarge) => {
+                self.pending.lock().remove(&id);
+                return Err(ExtError::new("too_large", format!("{method}: request frame exceeds the 1 MiB hub -> extension cap")));
+            }
+            Err(SendRefused::Closed) => {
+                self.pending.lock().remove(&id);
+                return Err(ExtError::not_connected(&self.browser_id));
+            }
         }
         match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx).await {
             Ok(Ok(r)) => r,
@@ -301,13 +319,27 @@ impl ExtRegistry {
         t.browser = Some(browser.to_string());
         true
     }
+    /// Undo an in-memory binding made for a hello whose welcome never went out.
+    fn unbind_token_in_memory(&self, id: &str) -> bool {
+        let mut ts = self.tokens.lock();
+        let Some(t) = ts.iter_mut().find(|t| t.id == id) else { return false };
+        t.browser = None;
+        true
+    }
+
     /// Persist tokens into config.yaml's `extension:` section, preserving every other key. A file that does
     /// not parse is an error (never overwritten with a bare `extension:` section); writes are serialized and
     /// land through a temp file + rename so a crash mid-write leaves the previous file intact.
     fn persist(&self) -> Result<()> {
         let _g = self.persist_lock.lock();
         let path = self.cfg_path.lock().clone().ok_or_else(|| anyhow!("config path unknown"))?;
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        // Only a missing file counts as "empty"; a permission / IO / encoding error must never be taken for
+        // a blank config that then gets overwritten with a bare `extension:` section.
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(anyhow!("config.yaml 读取失败，拒绝改写（{e}）")),
+        };
         let mut root: serde_yaml::Value = if text.trim().is_empty() { serde_yaml::Value::Mapping(Default::default()) } else {
             serde_yaml::from_str(&text).map_err(|e| anyhow!("config.yaml 解析失败，拒绝改写（{e}）"))?
         };
@@ -332,9 +364,11 @@ impl ExtRegistry {
     pub fn conn(&self, browser: &str) -> Option<Arc<Conn>> { self.conns.lock().get(browser).cloned() }
     /// The browser whose connection lists or claims this tab id (for `close_tab`, which is addressed by tab).
     pub fn browser_for_tab(&self, tab_id: i64) -> Option<String> {
-        self.conns.lock().iter().find(|(_, c)| {
-            c.claim_tab.lock().values().any(|t| *t == tab_id) || c.tabs.lock().iter().any(|t| t.get("tabId").and_then(|x| x.as_i64()) == Some(tab_id))
-        }).map(|(b, _)| b.clone())
+        // Tab ids are only unique within one browser: a claimed tab wins over a mere listing.
+        let conns = self.conns.lock();
+        let claimed = conns.iter().find(|(_, c)| c.claim_tab.lock().values().any(|t| *t == tab_id));
+        let listed = conns.iter().find(|(_, c)| c.tabs.lock().iter().any(|t| t.get("tabId").and_then(|x| x.as_i64()) == Some(tab_id)));
+        claimed.or(listed).map(|(b, _)| b.clone())
     }
     /// The site key (config `tabs` key) for a (browser, family) pair — hub-side routing of events and logs.
     pub fn site_key_for(&self, browser: &str, family: &str) -> Option<String> {
@@ -424,7 +458,11 @@ impl ExtRegistry {
                     conn.claim_tab.lock().remove(&b.family);
                     let (c2, fam, cache) = (conn.clone(), b.family.clone(), self.status_cache.clone());
                     conn.spawn_call("open", json!({ "site": b.family, "url": home, "active": false }), self.log.clone(), move |r| match r {
-                        Ok(v) => { if let Some(id) = v.get("tabId").and_then(|x| x.as_i64()) { c2.claim_tab.lock().insert(fam, id); } }
+                        Ok(v) => {
+                            // Only if this open is still the family's claim (a newer claim/open may have won).
+                            let still_open = c2.claims.lock().get(&fam).is_some_and(|u| Some(u.as_str()) == family_home(&fam));
+                            if let (true, Some(id)) = (still_open, v.get("tabId").and_then(|x| x.as_i64())) { c2.claim_tab.lock().insert(fam, id); }
+                        }
                         Err(_) => rollback_claim(&c2, &fam, None, &cache),
                     });
                 }
@@ -443,6 +481,7 @@ impl ExtRegistry {
         match event {
             "pong" => {}
             "tabs" => {
+                *self.status_cache.lock() = None;
                 *conn.tabs.lock() = params.get("tabs").and_then(|t| t.as_array()).cloned().unwrap_or_default();
                 let live: Vec<i64> = conn.tabs.lock().iter().filter_map(|t| t.get("tabId").and_then(|x| x.as_i64())).collect();
                 conn.claim_tab.lock().retain(|_, id| live.contains(id));
@@ -472,6 +511,7 @@ impl ExtRegistry {
                 } else {
                     return;
                 }
+                *self.status_cache.lock() = None;
                 if let Some(bus) = &self.bus {
                     if let Some(site) = self.site_key_for(&conn.browser_id, family) { bus.page_event(&site, if change == "navigated" { "navigated" } else { "activity" }); }
                 }
@@ -578,7 +618,8 @@ fn pick_claim<'a>(cands: &[&'a Value], last_url: Option<&str>) -> Option<&'a Val
     if let Some(l) = last_url { if let Some(t) = cands.iter().find(|t| t.get("url").and_then(|u| u.as_str()) == Some(l)) { return Some(t); } }
     if let Some(t) = cands.iter().find(|t| t.get("marked").and_then(|m| m.as_bool()).unwrap_or(false)) { return Some(t); }
     let access = |t: &Value| t.get("lastAccessed").and_then(|x| x.as_f64()).unwrap_or(0.0);
-    cands.iter().copied().max_by(|a, b| access(a).partial_cmp(&access(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.get("active").and_then(|x| x.as_bool()).cmp(&a.get("active").and_then(|x| x.as_bool()))))
+    let active = |t: &Value| t.get("active").and_then(|x| x.as_bool()).unwrap_or(false);
+    cands.iter().copied().max_by(|a, b| access(a).partial_cmp(&access(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| active(a).cmp(&active(b))))
 }
 
 type Ws = hyper_tungstenite::HyperWebsocketStream;
@@ -600,6 +641,10 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture) {
         Ok(Some(Ok(Message::Text(t)))) => t.to_string(),
         _ => { let _ = ws.close(None).await; return; }
     };
+    if first.len() > 64 * 1024 {
+        let _ = refuse(&mut ws, "invalid_params", "hello frame too large", CLOSE_UNAUTHORIZED).await;
+        return;
+    }
     let (Some(id), Some(p)) = parse_hello(&first) else {
         let _ = refuse(&mut ws, "invalid_params", "first frame must be the x-0 hello", CLOSE_UNAUTHORIZED).await;
         return;
@@ -622,42 +667,16 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture) {
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
     // ---- validate + bind + supersede/duplicate + register, atomically ----
-    let conn = {
-        let _g = registry.register_lock.lock().await;
-        let Some(tok) = registry.find_token(token) else {
-            (registry.log)(format!("ext: 浏览器 {browser} 的令牌无效，拒绝"));
-            let _ = refuse(&mut ws, "unauthorized", "令牌无效或已吊销：请在 hub 控制台重新生成配对链接", CLOSE_UNAUTHORIZED).await;
-            return;
-        };
-        if let Some(b) = tok.browser.as_deref().filter(|b| *b != browser) {
-            (registry.log)(format!("ext: 令牌已绑定浏览器 {b}，{browser} 被拒绝"));
-            let _ = refuse(&mut ws, "unauthorized", "令牌已绑定另一个浏览器标签", CLOSE_UNAUTHORIZED).await;
+    // The lock guards bookkeeping only; the refusal write happens after it is released, so a hello whose
+    // socket never drains cannot hold the lock against other registrations or a revoke.
+    let verdict = admit_hello(&registry, &browser, token, &ext_version, proto, tx).await;
+    let (conn, newly_bound) = match verdict {
+        Ok(v) => v,
+        Err((code, message, close)) => {
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, refuse(&mut ws, code, &message, close)).await;
             return;
         }
-        match registry.conn(&browser) {
-            Some(old) if &*old.token_id == tok.id => {
-                (registry.log)(format!("ext: 浏览器 {browser} 重新连接，取代旧连接"));
-                registry.conns.lock().remove(&browser);
-                old.fail_all(ExtError::disconnected(&browser));
-                old.close(CLOSE_SUPERSEDED, "superseded");
-            }
-            Some(_) => {
-                (registry.log)(format!("ext: 浏览器 {browser} 已用另一把令牌连接，拒绝（duplicate_browser）"));
-                let _ = refuse(&mut ws, "duplicate_browser", "同一浏览器标签已被另一把令牌占用：请改选项页的浏览器标签", CLOSE_DUPLICATE).await;
-                return;
-            }
-            None => {}
-        }
-        let newly_bound = registry.bind_token_in_memory(&tok.id, &browser);
-        let conn = Arc::new(Conn {
-            browser_id: browser.clone().into(), token_id: tok.id.clone().into(), generation: registry.generation.fetch_add(1, Ordering::SeqCst), ext_version: ext_version.clone().into(), proto_version: proto, connected_at: Instant::now(),
-            tx, pending: Arc::default(), next_id: Arc::new(AtomicU64::new(1)),
-            tabs: Arc::default(), claims: Arc::default(), claim_tab: Arc::default(), attached: Arc::default(), tabs_seen: Arc::default(), last_rx: Arc::new(Mutex::new(Instant::now())),
-        });
-        registry.register(&conn);
-        (conn, newly_bound)
     };
-    let (conn, newly_bound) = conn;
     let my_sites: Vec<String> = registry.sites.lock().iter().filter(|s| s.browser == browser).map(|s| s.family.clone()).collect();
     let claims: Vec<Value> = registry.last_urls.lock().get(&browser).map(|m| m.iter().map(|(f, u)| json!({ "site": f, "url": u })).collect()).unwrap_or_default();
     let welcome = json!({ "id": id, "ok": true, "result": {
@@ -665,6 +684,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture) {
         "sites": my_sites, "claims": claims, "policy": { "debuggerIdleDetachMs": 8000, "heartbeatMs": 60000 } } });
     if ws.send(Message::text(welcome.to_string())).await.is_err() {
         registry.unregister(&conn);
+        if newly_bound { registry.unbind_token_in_memory(&conn.token_id); }
         return;
     }
     // §2.5: the binding is kept once the hello succeeded (welcome delivered), not before.
@@ -712,6 +732,45 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture) {
     registry.unregister(&conn);
 }
 
+/// Validate the hello's token, bind it to this browser, supersede a same-token connection or refuse a
+/// different token, and register the new connection — all under the registry lock. The refusal (code,
+/// message, close code) is returned, never written to the socket here.
+async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ext_version: &str, proto: u64, tx: tokio::sync::mpsc::UnboundedSender<Out>) -> std::result::Result<(Arc<Conn>, bool), (&'static str, String, u16)> {
+    let _g = registry.register_lock.lock().await;
+    let tok = match registry.find_token(token) {
+        Some(t) => t,
+        None => {
+            (registry.log)(format!("ext: 浏览器 {browser} 的令牌无效，拒绝"));
+            return Err(("unauthorized", "令牌无效或已吊销：请在 hub 控制台重新生成配对链接".to_string(), CLOSE_UNAUTHORIZED));
+        }
+    };
+    if let Some(b) = tok.browser.as_deref().filter(|b| *b != browser) {
+        (registry.log)(format!("ext: 令牌已绑定浏览器 {b}，{browser} 被拒绝"));
+        return Err(("unauthorized", "令牌已绑定另一个浏览器标签".to_string(), CLOSE_UNAUTHORIZED));
+    }
+    match registry.conn(browser) {
+        Some(old) if &*old.token_id == tok.id => {
+            (registry.log)(format!("ext: 浏览器 {browser} 重新连接，取代旧连接"));
+            registry.conns.lock().remove(browser);
+            old.fail_all(ExtError::disconnected(browser));
+            old.close(CLOSE_SUPERSEDED, "superseded");
+        }
+        Some(_) => {
+            (registry.log)(format!("ext: 浏览器 {browser} 已用另一把令牌连接，拒绝（duplicate_browser）"));
+            return Err(("duplicate_browser", "同一浏览器标签已被另一把令牌占用：请改选项页的浏览器标签".to_string(), CLOSE_DUPLICATE));
+        }
+        None => {}
+    }
+    let newly_bound = registry.bind_token_in_memory(&tok.id, browser);
+    let conn = Arc::new(Conn {
+        browser_id: browser.to_string().into(), token_id: tok.id.clone().into(), generation: registry.generation.fetch_add(1, Ordering::SeqCst), ext_version: ext_version.to_string().into(), proto_version: proto, connected_at: Instant::now(),
+        tx, pending: Arc::default(), next_id: Arc::new(AtomicU64::new(1)),
+        tabs: Arc::default(), claims: Arc::default(), claim_tab: Arc::default(), attached: Arc::default(), tabs_seen: Arc::default(), last_rx: Arc::new(Mutex::new(Instant::now())),
+    });
+    registry.register(&conn);
+    Ok((conn, newly_bound))
+}
+
 /// `(id, params)` of a well-formed first frame: the `hello` request with id `x-0`.
 fn parse_hello(text: &str) -> (Option<String>, Option<Value>) {
     let Ok(frame) = serde_json::from_str::<Value>(text) else { return (None, None) };
@@ -736,7 +795,10 @@ fn on_frame(registry: &Arc<ExtRegistry>, conn: &Conn, text: &str) {
     if let Some(id) = frame.get("id").and_then(|x| x.as_str()) {
         if frame.get("ok").is_some() && id.starts_with("h-") {
             let r = if frame.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) { Ok(frame.get("result").cloned().unwrap_or(Value::Object(Default::default()))) }
-                else { Err(ExtError::new(frame.pointer("/error/code").and_then(|c| c.as_str()).unwrap_or("internal"), frame.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or(""))) };
+                else {
+                    let code = frame.pointer("/error/code").and_then(|c| c.as_str()).filter(|c| c.len() <= 32 && c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_')).unwrap_or("internal");
+                    Err(ExtError::new(code, frame.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("")))
+                };
             conn.resolve(id, r);
             return;
         }
@@ -887,7 +949,7 @@ mod ws_tests {
 
     struct Ext { ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, browser: String }
     impl Ext {
-        async fn connect(addr: std::net::SocketAddr, browser: &str, token: &str, origin: Option<&str>) -> Result<(Self, WsResponse), tokio_tungstenite::tungstenite::Error> {
+        async fn connect(addr: std::net::SocketAddr, browser: &str, _token: &str, origin: Option<&str>) -> Result<(Self, WsResponse), tokio_tungstenite::tungstenite::Error> {
             // tungstenite 0.26 wants a complete handshake request from the caller.
             let key = base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 16]>());
             let mut b = Request::builder().uri(format!("ws://{addr}/api/ext"))
@@ -1006,6 +1068,13 @@ mod ws_tests {
         let (id, _) = ext.expect_request("eval").await;
         ext.answer(&id, json!({ "value": 4 })).await;
         assert_eq!(h.await.unwrap().unwrap(), json!({ "value": 4 }));
+        // A budget already spent before the write: nothing is sent (a non-idempotent method must not run
+        // after the caller gave up), the answer is `timeout` with sent=false.
+        let e = reg.call("edge-x", "muse", "click", json!({ "selector": "button" }), Instant::now() - Duration::from_millis(1)).await.err().unwrap();
+        assert_eq!(e.code, "timeout"); assert!(!e.sent);
+        let h = call(&reg, "open", json!({ "url": "https://muse.ai/" }), 0);
+        assert_eq!(h.await.unwrap().unwrap_err().code, "timeout");
+        assert!(tokio::time::timeout(Duration::from_millis(300), ext.ws.next()).await.is_err(), "no request reached the extension");
         // Over the 1 MiB hub -> extension cap: refused here, never queued, answered too_large at once.
         let e = reg.call("edge-x", "muse", "eval", json!({ "expression": "x".repeat(MAX_TO_EXT_BYTES) }), soon(5_000)).await.err().unwrap();
         assert_eq!(e.code, "too_large"); assert!(!e.sent);
