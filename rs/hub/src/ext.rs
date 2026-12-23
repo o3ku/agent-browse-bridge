@@ -163,6 +163,11 @@ impl Conn {
     pub async fn call(&self, method: &str, params: Value, deadline: Instant) -> std::result::Result<Value, ExtError> {
         let cap = Instant::now() + Duration::from_millis(ext_cap_ms(method));
         let deadline = deadline.min(cap);
+        // Budget already spent (queued on the per-tab chain, or waiting for the first `tabs` event): never
+        // write the request — a non-idempotent click/fill/upload must not execute after the caller timed out.
+        if Instant::now() >= deadline {
+            return Err(ExtError::new("timeout", format!("timed out before {method} could be sent")));
+        }
         let id = format!("h-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id.clone(), tx);
@@ -307,7 +312,13 @@ impl ExtRegistry {
     fn persist(&self) -> Result<()> {
         let _g = self.persist_lock.lock();
         let path = self.cfg_path.lock().clone().ok_or_else(|| anyhow!("config path unknown"))?;
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        // Only a missing file means "start from empty"; any other read failure (permissions, a directory in
+        // the way, …) must not be treated as an empty config and overwritten with a bare `extension:` section.
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => anyhow::bail!("config.yaml 读取失败，拒绝改写（{e}）"),
+        };
         let mut root: serde_yaml::Value = if text.trim().is_empty() { serde_yaml::Value::Mapping(Default::default()) } else {
             serde_yaml::from_str(&text).map_err(|e| anyhow!("config.yaml 解析失败，拒绝改写（{e}）"))?
         };
@@ -622,17 +633,17 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture) {
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
     // ---- validate + bind + supersede/duplicate + register, atomically ----
-    let conn = {
+    // The refusal frame is written after the lock is dropped: a slow/dead socket must not hold
+    // register_lock (and with it every other hello and revoke) hostage while it drains.
+    let outcome: std::result::Result<(Arc<Conn>, bool), (&'static str, &'static str, u16)> = 'register: {
         let _g = registry.register_lock.lock().await;
         let Some(tok) = registry.find_token(token) else {
             (registry.log)(format!("ext: 浏览器 {browser} 的令牌无效，拒绝"));
-            let _ = refuse(&mut ws, "unauthorized", "令牌无效或已吊销：请在 hub 控制台重新生成配对链接", CLOSE_UNAUTHORIZED).await;
-            return;
+            break 'register Err(("unauthorized", "令牌无效或已吊销：请在 hub 控制台重新生成配对链接", CLOSE_UNAUTHORIZED));
         };
         if let Some(b) = tok.browser.as_deref().filter(|b| *b != browser) {
             (registry.log)(format!("ext: 令牌已绑定浏览器 {b}，{browser} 被拒绝"));
-            let _ = refuse(&mut ws, "unauthorized", "令牌已绑定另一个浏览器标签", CLOSE_UNAUTHORIZED).await;
-            return;
+            break 'register Err(("unauthorized", "令牌已绑定另一个浏览器标签", CLOSE_UNAUTHORIZED));
         }
         match registry.conn(&browser) {
             Some(old) if &*old.token_id == tok.id => {
@@ -643,8 +654,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture) {
             }
             Some(_) => {
                 (registry.log)(format!("ext: 浏览器 {browser} 已用另一把令牌连接，拒绝（duplicate_browser）"));
-                let _ = refuse(&mut ws, "duplicate_browser", "同一浏览器标签已被另一把令牌占用：请改选项页的浏览器标签", CLOSE_DUPLICATE).await;
-                return;
+                break 'register Err(("duplicate_browser", "同一浏览器标签已被另一把令牌占用：请改选项页的浏览器标签", CLOSE_DUPLICATE));
             }
             None => {}
         }
@@ -655,9 +665,12 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture) {
             tabs: Arc::default(), claims: Arc::default(), claim_tab: Arc::default(), attached: Arc::default(), tabs_seen: Arc::default(), last_rx: Arc::new(Mutex::new(Instant::now())),
         });
         registry.register(&conn);
-        (conn, newly_bound)
+        Ok((conn, newly_bound))
     };
-    let (conn, newly_bound) = conn;
+    let (conn, newly_bound) = match outcome {
+        Ok(v) => v,
+        Err((code, message, close)) => { let _ = refuse(&mut ws, code, message, close).await; return; }
+    };
     let my_sites: Vec<String> = registry.sites.lock().iter().filter(|s| s.browser == browser).map(|s| s.family.clone()).collect();
     let claims: Vec<Value> = registry.last_urls.lock().get(&browser).map(|m| m.iter().map(|(f, u)| json!({ "site": f, "url": u })).collect()).unwrap_or_default();
     let welcome = json!({ "id": id, "ok": true, "result": {
@@ -722,8 +735,15 @@ fn parse_hello(text: &str) -> (Option<String>, Option<Value>) {
 
 async fn refuse(ws: &mut Ws, code: &str, message: &str, close: u16) -> Result<(), tokio_tungstenite::tungstenite::Error> {
     let frame = json!({ "id": "x-0", "ok": false, "error": { "code": code, "message": message } });
-    ws.send(Message::text(frame.to_string())).await?;
-    ws.close(Some(CloseFrame { code: close.into(), reason: code.to_string().into() })).await
+    // Bounded: a peer that never reads must not pin this task (or, historically, register_lock) forever.
+    let write = async {
+        ws.send(Message::text(frame.to_string())).await?;
+        ws.close(Some(CloseFrame { code: close.into(), reason: code.to_string().into() })).await
+    };
+    match tokio::time::timeout(Duration::from_secs(2), write).await {
+        Ok(r) => r,
+        Err(_) => Ok(()),
+    }
 }
 
 fn on_frame(registry: &Arc<ExtRegistry>, conn: &Conn, text: &str) {
@@ -1185,5 +1205,33 @@ mod ws_tests {
         assert!(err.to_string().contains("解析失败"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "tabs: [unclosed\n  - {{{{");
         assert!(reg.tokens().is_empty(), "the in-memory token was rolled back");
+    }
+
+    #[tokio::test]
+    async fn persist_read_failure_is_not_an_empty_config() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        // Point cfg_path at a directory: read_to_string fails with something other than NotFound.
+        let dir = reg.cfg_path.lock().clone().unwrap().parent().unwrap().to_path_buf();
+        *reg.cfg_path.lock() = Some(dir.clone());
+        let err = reg.create_token("x").err().expect("refuses to treat a read failure as empty");
+        assert!(err.to_string().contains("读取失败"), "{err}");
+        assert!(reg.tokens().is_empty(), "the in-memory token was rolled back");
+        assert!(dir.is_dir(), "nothing was written over the path");
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_never_writes_the_request() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let tok = reg.create_token("v").unwrap();
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, _) = Ext::connect(addr, "edge-x", &tok.key, Some(ORIGIN)).await.unwrap();
+        ext.hello(&tok.key, json!(1)).await;
+        assert_eq!(ext.recv().await["ok"], true);
+        // Deadline already spent before the call starts: timeout, not sent, and nothing on the wire —
+        // a queued non-idempotent click must not execute after the caller gave up.
+        let past = Instant::now() - Duration::from_millis(1);
+        let e = reg.call("edge-x", "muse", "click", json!({ "selector": "#send" }), past).await.err().unwrap();
+        assert_eq!(e.code, "timeout"); assert!(!e.sent);
+        assert!(tokio::time::timeout(Duration::from_millis(200), ext.ws.next()).await.is_err(), "no frame was written");
     }
 }
