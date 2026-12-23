@@ -6,6 +6,7 @@
 mod adapter;
 mod browse;
 mod config;
+mod ext;
 mod federate;
 mod hark;
 mod hub;
@@ -85,7 +86,20 @@ async fn run() -> Result<()> {
     // dedicated Edge profile over --remote-debugging-port) was removed in v0.3.65: an unauthenticated
     // loopback control port on a profile that Windows' Microsoft account signs into automatically did not
     // meet the bar. A dedicated extension speaking WebSocket to the hub is the planned replacement.
-    let browse = Arc::new(browse::Browse::with_trace(relay, token, cfg.browse_cli.clone(), true, log.clone(), Some(trace)));
+    let mut browse = browse::Browse::with_trace(relay, token, cfg.browse_cli.clone(), true, log.clone(), Some(trace));
+    // Dedicated-extension driver (issue #4): tokens + connection registry live for the whole process (the
+    // console manages tokens, /api/ext registers browsers); with `driver: extension` every page call is routed
+    // there instead of the relay, and the adapters do not change.
+    let ext = ext::ExtRegistry::new(log.clone(), Some(bus.clone()));
+    // Pairing links must carry the port actually listened on (AGENT_BRIDGE_PORT overrides config).
+    let listen_port = std::env::var("AGENT_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).or_else(|| cfg.web.as_ref().and_then(|w| w.port)).unwrap_or(3220);
+    let listen_port = Arc::new(parking_lot::Mutex::new(listen_port));
+    ext.init(&cfg, cfg_path.clone(), *listen_port.lock(), if cfg.driver_is_extension() { "extension" } else { "browse" });
+    if cfg.driver_is_extension() {
+        browse.ext = Some(ext.clone());
+        (log)(format!("driver: extension（/api/ext，期望 Origin chrome-extension://{}）", ext::EXPECTED_EXT_ID));
+    }
+    let browse = Arc::new(browse);
 
     // Adapters: one per `tabs` entry in config.yaml (hark, muse, site@browser …).
     // Adapter diagnostics go to the hub log AND the console's log pane (they used to be file-only, which made a
@@ -241,7 +255,7 @@ async fn run() -> Result<()> {
     let host = web.host.clone().unwrap_or_else(|| "127.0.0.1".into());
     let port = std::env::var("AGENT_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).or(web.port).unwrap_or(3220);
     let web_token = web.token.clone().or_else(|| std::env::var("AGENT_BRIDGE_WEB_TOKEN").ok()).unwrap_or_else(|| format!("tk-{}", rand_suffix()));
-    let deps = Arc::new(web::WebDeps { cfg: cfg.clone(), cfg_path: cfg_path.clone(), token: web_token.clone(), hub: hub.clone(), sessions: sessions.clone(), browse: browse.clone(), started_at, public_dir: root.join("public"), sites: sites_out, updater: updater.clone(), fed: fed.clone() });
+    let deps = Arc::new(web::WebDeps { cfg: cfg.clone(), cfg_path: cfg_path.clone(), token: web_token.clone(), hub: hub.clone(), sessions: sessions.clone(), browse: browse.clone(), started_at, public_dir: root.join("public"), sites: sites_out, updater: updater.clone(), fed: fed.clone(), ext: ext.clone(), port: listen_port.clone() });
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
     (log)(format!("config: {}", cfg_path.display()));
     (log)(format!("web console: http://127.0.0.1:{port}/#token={web_token}"));

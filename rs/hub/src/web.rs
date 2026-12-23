@@ -2,6 +2,7 @@
 //! Auth: bearer token (or ?token= for SSE).
 use crate::config::Config;
 use crate::federate::{ct_eq, node_of, Federate};
+use crate::ext;
 use crate::hub::Hub;
 use crate::session::Sessions;
 use crate::session::TaskRef;
@@ -34,6 +35,9 @@ pub struct WebDeps {
     pub sites: Vec<(String, String, Option<String>)>, // (site, tab, browser)
     pub updater: Arc<crate::update::Updater>,
     pub fed: Arc<Federate>,
+    pub ext: Arc<ext::ExtRegistry>,
+    /// The port actually listened on (env override included); pairing links and config reloads use it.
+    pub port: Arc<Mutex<u16>>,
 }
 
 pub async fn serve(deps: Arc<WebDeps>, addr: SocketAddr, log: Arc<dyn Fn(String) + Send + Sync>) -> Result<()> {
@@ -44,7 +48,9 @@ pub async fn serve(deps: Arc<WebDeps>, addr: SocketAddr, log: Arc<dyn Fn(String)
         let (stream, _) = listener.accept().await?;
         let d = deps.clone();
         tokio::spawn(async move {
-            let _ = hyper::server::conn::http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(stream), service_fn(move |req| handle(req, d.clone()))).await;
+            // with_upgrades: hyper 1.13 hands the 101's IO to the request's OnUpgrade only on this path (the
+            // plain Connection answers an upgrade with "low level API in use"). /api/ext depends on it.
+            let _ = hyper::server::conn::http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(stream), service_fn(move |req| handle(req, d.clone()))).with_upgrades().await;
         });
     }
 }
@@ -81,7 +87,10 @@ fn console_only_route(method: &Method, path: &str) -> bool {
     matches!((method.as_str(), path),
         ("GET", "/api/config") | ("PUT", "/api/config")
         | ("POST", "/api/restart") | ("POST", "/api/update")
-        | ("GET", "/api/fed/peers"))
+        | ("GET", "/api/fed/peers")
+        // Dedicated extension: pairing tokens + links. (The /api/ext WebSocket upgrade is matched earlier and
+        // authenticates by Origin + first-frame token, never by bearer.)
+        | ("GET", "/api/ext") | ("POST", "/api/ext/tokens") | ("POST", "/api/ext/tokens/revoke"))
         || path.starts_with("/api/fed/access-keys") || path.starts_with("/api/fed/remotes")
 }
 
@@ -267,6 +276,40 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Resp
         }
     }
 
+    // ---- dedicated extension (issue #4): WebSocket upgrade on /api/ext, console-only token management ----
+    // The upgrade carries no bearer token by design (a page's WebSocket cannot set headers): the Origin must be
+    // the extension's and the token arrives in the first frame (see ext::session).
+    if path == "/api/ext" || path.starts_with("/api/ext/") {
+        if path == "/api/ext" && req.headers().get("sec-websocket-version").is_some() {
+            let mut req = req;
+            return Ok(match ext::ws_upgrade_response(&mut req) {
+                Ok((resp, ws_future)) => { let r = deps.ext.clone(); tokio::spawn(ext::session(r, ws_future)); resp.map(|b| b.boxed()) }
+                Err((status, msg)) => eresp(status, msg),
+            });
+        }
+        if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
+        // Tokens with links live only here (console token): /api/status, which a directed remote key may read,
+        // gets the token-free status_json (review of PR #6, must-fix 1).
+        if method == Method::GET && path == "/api/ext" { return Ok(jresp(StatusCode::OK, deps.ext.console_json())); }
+        let body = match read_body(req).await { Ok(b) => serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null), Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
+        if method == Method::POST && path == "/api/ext/tokens" {
+            let label = body["label"].as_str().unwrap_or("").trim().to_string();
+            return Ok(match deps.ext.create_token(&label) {
+                Ok(t) => jresp(StatusCode::OK, json!({ "id": t.id, "label": t.label, "key": t.key, "link": deps.ext.pair_link(&t.key), "createdAt": t.created_at })),
+                Err(e) => eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            });
+        }
+        if method == Method::POST && path == "/api/ext/tokens/revoke" {
+            return Ok(match deps.ext.revoke_token(body["id"].as_str().unwrap_or("")).await {
+                Ok(true) => jresp(StatusCode::OK, json!({ "ok": true })),
+                Ok(false) => eresp(StatusCode::NOT_FOUND, "no such token"),
+                Err(e) => eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            });
+        }
+        return Ok(eresp(StatusCode::NOT_FOUND, "unknown /api/ext op"));
+    }
+
+    // ---- federation (peer hubs) ----
     // ---- federation (peer hubs) ----
     // These answer without the console token: controllers authenticate with their remote access key.
     if path.starts_with("/api/fed/") {
@@ -401,11 +444,18 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Resp
         // (which broke the console/relay tokens on the next restart — review #4).
         let old: Value = serde_yaml::from_str(&std::fs::read_to_string(&deps.cfg_path).unwrap_or_default()).unwrap_or(Value::Null);
         restore_masked_secrets(&mut v, &old);
+        // The registries own their sections: a console page that loaded its config before a key was
+        // revoked (or rotated) would otherwise PUT the stale list back and resurrect it (review of
+        // PR #2). Whatever the payload says, the live access keys / remotes / extension tokens win.
+        overlay_managed_sections(&mut v, deps.fed.access_keys(), deps.fed.remotes(), deps.ext.tokens());
         let yaml = serde_yaml::to_string(&v).unwrap_or_default();
         if let Err(e) = std::fs::write(&deps.cfg_path, yaml) { return Ok(eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())); }
-        // Keep directed-access state in sync with what was just saved (the form round-trips the
-        // masked sections; restore above put the real keys back, so this is a no-op normally).
-        if let Ok(cfg) = serde_json::from_value::<Config>(v.clone()) { deps.fed.init_remote(&cfg, deps.cfg_path.clone()); }
+        // Keep directed-access state in sync with what was just saved (the overlay above made the
+        // file say what the registries already say, so this is a no-op in practice).
+        if let Ok(cfg) = serde_json::from_value::<Config>(v.clone()) {
+            deps.fed.init_remote(&cfg, deps.cfg_path.clone());
+            deps.ext.init(&cfg, deps.cfg_path.clone(), *deps.port.lock(), if cfg.driver_is_extension() { "extension" } else { "browse" });
+        }
         return Ok(jresp(StatusCode::OK, json!({ "ok": true, "path": deps.cfg_path })));
     }
     if method == Method::POST && path == "/api/channels/reload" {
@@ -1031,6 +1081,20 @@ fn is_masked(s: &str) -> bool {
 
 /// PUT /api/config: wherever the incoming config carries a masked secret, restore the existing
 /// file's value (or drop the key when the file has none — persisting the mask itself is the bug).
+/// Replace the sections the registries own (`remoteAccess`, `remotes`, `extension`) with the live lists,
+/// dropping them when empty. Keys/tokens are only ever minted or revoked through their own APIs, so a
+/// config PUT carrying an older list must never decide what the file says (PR #2 review: that resurrected
+/// revoked keys; the same path would have resurrected revoked extension tokens).
+fn overlay_managed_sections(v: &mut Value, access_keys: Vec<crate::config::RemoteKeyCfg>, remotes: Vec<crate::config::RemoteNodeCfg>, ext_tokens: Vec<crate::config::ExtTokenCfg>) {
+    let Some(map) = v.as_object_mut() else { return };
+    if access_keys.is_empty() { map.remove("remoteAccess"); }
+    else if let Ok(x) = serde_json::to_value(crate::config::RemoteAccessCfg { keys: access_keys }) { map.insert("remoteAccess".into(), x); }
+    if remotes.is_empty() { map.remove("remotes"); }
+    else if let Ok(x) = serde_json::to_value(&remotes) { map.insert("remotes".into(), x); }
+    if ext_tokens.is_empty() { map.remove("extension"); }
+    else if let Ok(x) = serde_json::to_value(crate::config::ExtensionCfg { tokens: ext_tokens }) { map.insert("extension".into(), x); }
+}
+
 fn restore_masked_secrets(new: &mut Value, old: &Value) {
     // No original (new array entry / missing section): a masked value must be dropped, never persisted.
     if old.is_null() {
@@ -1490,7 +1554,8 @@ mod remote_status_tests {
                           (Method::GET, "/api/fed/peers"),
                           (Method::POST, "/api/fed/access-keys"), (Method::POST, "/api/fed/access-keys/revoke"),
                           (Method::POST, "/api/fed/access-keys/rotate"), (Method::POST, "/api/fed/remotes"),
-                          (Method::POST, "/api/fed/remotes/addr"), (Method::POST, "/api/fed/remotes/remove")] {
+                          (Method::POST, "/api/fed/remotes/addr"), (Method::POST, "/api/fed/remotes/remove"),
+                          (Method::GET, "/api/ext"), (Method::POST, "/api/ext/tokens"), (Method::POST, "/api/ext/tokens/revoke")] {
             assert!(console_only_route(&m, path), "{m} {path} must be console-only");
         }
         // The grant: session surface + federation status/events/restricted update.
@@ -1507,6 +1572,34 @@ mod remote_status_tests {
         assert!(!console_token_ok("tok", "", "token="));
         assert!(!console_token_ok("", "", "token="));
         assert_eq!(query_token("token=abc&x=1").as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn config_put_cannot_resurrect_revoked_keys_or_tokens() {
+        // A console page loaded before key k2 and token t2 were revoked PUTs its stale copy back.
+        let mut incoming = json!({
+            "tabs": { "muse": "muse" },
+            "remoteAccess": {"keys": [
+                {"id": "k1", "label": "live", "key": "aaaa1111bbbb2222", "createdAt": 1},
+                {"id": "k2", "label": "revoked", "key": "cccc3333dddd4444", "createdAt": 2}]},
+            "remotes": [{"node": "n1", "name": "gone", "addr": "192.168.1.5:3220", "key": "eeee5555ffff6666", "addedAt": 3}],
+            "extension": {"tokens": [
+                {"id": "t1", "label": "live", "key": "aaaa1111bbbb2222", "createdAt": 1, "browser": "vivaldi-dell"},
+                {"id": "t2", "label": "revoked", "key": "cccc3333dddd4444", "createdAt": 2}]}
+        });
+        let live_keys = vec![crate::config::RemoteKeyCfg { id: "k1".into(), label: "live".into(), key: "aaaa1111bbbb2222".into(), created_at: 1 }];
+        let live_tokens = vec![crate::config::ExtTokenCfg { id: "t1".into(), label: "live".into(), key: "aaaa1111bbbb2222".into(), created_at: 1, browser: Some("vivaldi-dell".into()) }];
+        overlay_managed_sections(&mut incoming, live_keys, vec![], live_tokens);
+        let keys = incoming["remoteAccess"]["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 1); assert_eq!(keys[0]["id"], "k1");
+        assert!(incoming.get("remotes").is_none(), "no remote left -> section gone, not resurrected");
+        let tokens = incoming["extension"]["tokens"].as_array().unwrap();
+        assert_eq!(tokens.len(), 1); assert_eq!(tokens[0]["id"], "t1"); assert_eq!(tokens[0]["browser"], "vivaldi-dell");
+        assert_eq!(incoming["tabs"]["muse"], "muse", "the user's own edits survive");
+        // Nothing live at all: every managed section is dropped, whatever the payload carried.
+        let mut fresh = json!({ "remoteAccess": {"keys": [{"id": "k9", "label": "x", "key": "zzzz"}]}, "extension": {"tokens": []} });
+        overlay_managed_sections(&mut fresh, vec![], vec![], vec![]);
+        assert!(fresh.get("remoteAccess").is_none() && fresh.get("extension").is_none());
     }
 
     #[test]

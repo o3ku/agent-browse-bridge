@@ -192,6 +192,8 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 | `too_large` | 帧超限（§1） | 丢弃/明确失败，不断开连接 | false |
 | `timeout` | 方法超时（§4）；message 写 `timed out after N ms waiting for page` | 幂等可重试一次；非幂等结果未知（§7） | **tab_hung=true** |
 | `internal` | 扩展内部错误 | 记日志，明确失败 | false；message 含 `target closed\|renderer\|is busy` 时 tab_hung=true |
+| `not_connected` | hub 内部码：请求发出时该浏览器没有连接（§2.7） | relay_down：等扩展连上后在同一截止内重试一次；仅限尚未写出的请求 | relay_down=true |
+| `disconnected` | hub 内部码：请求已写出后连接断开（顶旧/吊销/判活超时） | 结果未知，不重发（§7 非幂等语义对一切方法生效） | false |
 
 连接断开（WS close / 判活超时）→ `relay_down=true`。
 

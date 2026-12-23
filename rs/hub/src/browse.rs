@@ -73,6 +73,9 @@ pub struct Browse {
     pub on_call: Option<Arc<dyn Fn(&str, u64, bool, Option<&str>) + Send + Sync>>,
     pub on_relay_up: Option<Arc<dyn Fn() + Send + Sync>>,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
+    /// Dedicated-extension driver (issue #4): when set, every call is translated to the protocol's method on
+    /// the (browser, family) owning the tab instead of going to the relay. main.rs sets it from `driver:`.
+    pub ext: Option<Arc<crate::ext::ExtRegistry>>
 }
 
 impl Browse {
@@ -106,6 +109,7 @@ impl Browse {
             on_call: trace,
             on_relay_up: None,
             log,
+            ext: None,
         }
     }
 
@@ -129,6 +133,7 @@ impl Browse {
     async fn call_impl(&self, name: &str, args: Value, timeout_ms: u64, touch: bool) -> Result<Value> {
         let t0 = Instant::now();
         let tab = args.get("tab").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        if let Some(ext) = &self.ext { return self.ext_call(ext, name, args, timeout_ms, touch).await; }
         if touch && !tab.is_empty() { self.last_call.lock().insert(tab.clone(), Instant::now()); }
         // Scope every tab call to the browser that owns the tab id. Two browsers may use the same tab id
         // (`muse` in Edge, `muse-he` in Helium is the convention, but after a browser restart the relay resolves a bare
@@ -260,6 +265,7 @@ impl Browse {
 
     /// Resolve once the relay answers; spawn it first if needed. Concurrent callers share one attempt.
     pub async fn ensure_relay(&self) -> Result<()> {
+        if let Some(ext) = &self.ext { return ext.wait_connected(Duration::from_secs(30)).await; }
         if self.call_inner("status", &json!({}), 5_000).await.is_ok() {
             return Ok(());
         }
@@ -323,6 +329,14 @@ impl Browse {
     /// in our group, in the same browser, on a page of the same site (by host), with another id. The user's own
     /// tabs (no group, or lent) are never touched. Called once per site before its ensure_tab.
     pub async fn prune_duplicates(&self, keep_tab: &str, browser: Option<&str>, host: &str, group: &str) -> Result<usize> {
+        if let Some(ext) = &self.ext {
+            // Extension: `prune {site}` on the extension (it only ever closes pages it marked); before the browser
+            // is connected there is nothing to prune and nobody to ask — the adapter's first ensure_ready prunes.
+            let browser = browser.map(String::from).or_else(|| self.tab_browser.lock().get(keep_tab).cloned()).or_else(|| ext.browser_for(crate::types::family_of(keep_tab)));
+            let Some(browser) = browser.filter(|b| ext.conn(b).is_some()) else { return Ok(0) };
+            let r = self.call("prune", json!({"tab": keep_tab, "browser": browser}), 15_000).await?;
+            return Ok(r.get("closed").and_then(|c| c.as_u64()).unwrap_or(0) as usize);
+        }
         let list = self.call_inner("tabs", &json!({"action":"list"}), 20_000).await?;
         let tabs = list.get("tabs").and_then(|t| t.as_array()).cloned().unwrap_or_default();
         let mut closed = 0usize;
@@ -417,6 +431,7 @@ impl Browse {
 
     /// Relay / extension / browsers state for the console's status card.
     pub async fn status(&self) -> Value {
+        if let Some(ext) = &self.ext { return ext.status_json(); }
         if let Some((at, v)) = self.status_cache.lock().as_ref() {
             if at.elapsed() < Duration::from_secs(5) { return v.clone(); }
         }
@@ -427,6 +442,74 @@ impl Browse {
 
     pub fn tabs_for_site(&self, site: &SiteId) -> Option<TabOpts> {
         self.tab_opts.lock().get(site).cloned()
+    }
+
+    fn trace(&self, name: &str, t0: Instant, ok: bool, err: Option<&str>) {
+        if let Some(f) = &self.on_call { f(name, t0.elapsed().as_millis() as u64, ok, err); }
+    }
+
+    /// Extension driver: the adapters keep speaking the relay's tool vocabulary; each call becomes the protocol's
+    /// method on the (browser, family) that owns the tab (docs/ext-protocol.md §4). Same per-tab chain, same
+    /// trace, same "driver down -> wait -> retry once" shape as the relay path; `not_claimed`/`tab_gone` on an
+    /// idempotent method re-run the claim allocation once before giving up.
+    async fn ext_call(&self, ext: &Arc<crate::ext::ExtRegistry>, name: &str, args: Value, timeout_ms: u64, touch: bool) -> Result<Value> {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(timeout_ms);
+        let tab = args.get("tab").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        if touch && !tab.is_empty() { self.last_call.lock().insert(tab.clone(), Instant::now()); }
+        let (method, params, mut idempotent) = match ext_request(name, &args) {
+            Ok(Some(x)) => x,
+            Ok(None) => return Ok(ext.status_json()),
+            Err(e) => { self.trace(name, t0, false, Some(&e.message)); return Err(anyhow!("{}", e)); }
+        };
+        // Protocol §7: an eval's idempotency is the call site's to declare. The hub's own heartbeat probe is the
+        // read-only eval (touch = false); every other eval may carry side effects and is never repeated.
+        if method == "eval" { idempotent = !touch; }
+        let family = crate::types::family_of(&tab).to_string();
+        // `close_tab` is addressed by tab id (console "close leftover page"): no family routing, no waiting.
+        let on_tab = (method == "close_tab").then(|| args.get("tab").and_then(|t| t.as_i64()).filter(|n| *n > 0)).flatten();
+        let browser = match on_tab {
+            Some(_) => String::new(),
+            None => args.get("browser").and_then(|b| b.as_str()).map(String::from)
+                .or_else(|| self.tab_browser.lock().get(&tab).cloned())
+                .or_else(|| ext.browser_for(&family))
+                .unwrap_or_default(),
+        };
+        let chain = self.chain(&tab);
+        let _permit = chain.lock().await;
+        let r = ext_send(ext, on_tab, &browser, &family, method, &params, deadline).await;
+        let r = match r {
+            // Never written (no connection for that browser): wait for the driver within the SAME budget, once.
+            Err(e) if e.code == "not_connected" && !e.sent && on_tab.is_none() => {
+                let _ = ext.wait_connected(deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30))).await;
+                if Instant::now() >= deadline { Err(e) } else { ext_send(ext, on_tab, &browser, &family, method, &params, deadline).await }
+            }
+            Err(e) if idempotent && matches!(e.code.as_str(), "not_claimed" | "tab_gone") && on_tab.is_none() => {
+                ext.reallocate(&browser);
+                let nap = (deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(300));
+                tokio::time::sleep(nap).await;
+                if Instant::now() >= deadline { Err(e) } else { ext_send(ext, on_tab, &browser, &family, method, &params, deadline).await }
+            }
+            // Written and then lost (supersede/revoke/liveness): the outcome is unknown — never repeated (§7).
+            other => other,
+        };
+        match r {
+            Ok(v) => {
+                self.trace(name, t0, true, None);
+                if !tab.is_empty() { self.stuck_since.lock().remove(&tab); }
+                // `Browse::snapshot()` reads the outline as a string; the protocol wraps it as {outline}.
+                // A reply without one is a protocol violation, not an empty page: say so instead of
+                // handing the adapters a silent empty outline to misread as "nothing on the page".
+                if method == "snapshot" {
+                    return match v.get("outline").filter(|o| o.is_string()) {
+                        Some(o) => Ok(o.clone()),
+                        None => { self.trace(name, t0, false, Some("snapshot reply missing outline")); Err(anyhow!("snapshot: extension reply missing outline")) }
+                    };
+                }
+                Ok(v)
+            }
+            Err(e) => { let be = e.to_browse(name); self.trace(name, t0, false, Some(&be.message)); Err(anyhow!("{}", be)) }
+        }
     }
 }
 
@@ -447,6 +530,85 @@ fn summarize_args(name: &str, args: &Value) -> String {
 
 fn dirs_home() -> std::path::PathBuf {
     std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(std::path::PathBuf::from).unwrap_or_default()
+}
+
+/// One extension request from the driver: by tab id (`close_tab`) or by the (browser, family) owning the tab.
+async fn ext_send(ext: &Arc<crate::ext::ExtRegistry>, on_tab: Option<i64>, browser: &str, family: &str, method: &'static str, params: &Value, deadline: Instant) -> std::result::Result<Value, crate::ext::ExtError> {
+    match on_tab {
+        Some(tab_id) => ext.call_on_tab(tab_id, method, params.clone(), deadline).await,
+        None => ext.call(browser, family, method, params.clone(), deadline).await,
+    }
+}
+
+/// The relay addressed click/press/fill by `ref` or `selector`; the protocol wants them as explicit,
+/// exclusive fields (§4). Anything that is not a ref-shaped string is a selector.
+fn target_args(args: &Value) -> Value {
+    // Browse::click/press/fill_submit* already chose the key by `is_ref`; pass that choice through.
+    match (args.get("ref").and_then(|v| v.as_str()), args.get("selector").and_then(|v| v.as_str())) {
+        (Some(r), _) => json!({ "ref": r }),
+        (_, Some(sel)) => json!({ "selector": sel }),
+        _ => json!({}),
+    }
+}
+
+/// Relay tool call -> protocol method (docs/ext-protocol.md §4). `Ok(None)` = answer from the hub's own
+/// registry state (status / tabs list). The stage-3 primitives map 1:1; a pre-stage-3 extension
+/// answers them with unknown_method, which the adapters surface as a clear driver error.
+fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static str, Value, bool)>, BrowseError> {
+    let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Ok(Some(match name {
+        "eval" => ("eval", json!({ "expression": s("expression") }), true),
+        "navigate" if args.get("reload").and_then(|r| r.as_bool()).unwrap_or(false) => ("reload", json!({}), true),
+        "navigate" => ("navigate", json!({ "url": s("url") }), true),
+        "prune" => ("prune", json!({}), true),
+        // Stage 3 (real input): explicit ref | selector, both trusted clicks (protocol §4).
+        "snapshot" => ("snapshot", json!({ "maxItems": args.get("maxItems").cloned().unwrap_or(json!(200)), "within": args.get("within") }), true),
+        "click" => ("click", target_args(args), false),
+        "press" => ("press", { let mut p = target_args(args); p["key"] = json!(s("key")); p }, false),
+        "fill" => ("fill", { let mut p = target_args(args); p["value"] = json!(s("value")); p["submit"] = json!(args.get("submit").and_then(|b| b.as_bool()).unwrap_or(false)); p["force"] = json!(args.get("force").and_then(|b| b.as_bool()).unwrap_or(false)); p }, false),
+        "upload" => ("upload", json!({ "files": args.get("files").cloned().unwrap_or(json!([])), "selector": args.get("selector").cloned().unwrap_or(json!("input[type=file]")) }), false),
+        "tabs" => match s("action").as_str() {
+            "new" => ("open", json!({ "url": s("url"), "active": false }), true),
+            "close" => match args.get("tab").and_then(|t| t.as_i64()) {
+                Some(n) => ("close_tab", json!({ "tabId": n }), true),
+                None => ("close", json!({}), true),
+            },
+            _ => return Ok(None),
+        },
+        "status" => return Ok(None),
+        other => return Err(BrowseError::msg(other, "unknown tool for the extension driver")),
+    }))
+}
+
+#[cfg(test)]
+mod ext_request_tests {
+    use super::*;
+    #[test]
+    fn relay_vocabulary_maps_to_protocol_methods() {
+        let (m, p, i) = ext_request("eval", &json!({"tab":"muse","expression":"1+1"})).unwrap().unwrap();
+        assert_eq!((m, i), ("eval", true)); assert_eq!(p["expression"], "1+1");
+        assert_eq!(ext_request("navigate", &json!({"tab":"muse","reload":true})).unwrap().unwrap().0, "reload");
+        assert_eq!(ext_request("navigate", &json!({"tab":"muse","url":"https://muse.ai/x"})).unwrap().unwrap().1["url"], "https://muse.ai/x");
+        let (m, p, _) = ext_request("tabs", &json!({"action":"new","id":"muse","url":"https://muse.ai/"})).unwrap().unwrap();
+        assert_eq!((m, p["active"].clone()), ("open", json!(false)));
+        assert_eq!(ext_request("tabs", &json!({"action":"close","tab":17})).unwrap().unwrap().0, "close_tab");
+        assert_eq!(ext_request("tabs", &json!({"action":"close","tab":"muse"})).unwrap().unwrap().0, "close");
+        assert!(ext_request("tabs", &json!({"action":"list"})).unwrap().is_none());
+        assert!(ext_request("status", &json!({})).unwrap().is_none());
+        let (m, p, idem) = ext_request("click", &json!({"tab":"muse","ref":"e1"})).unwrap().unwrap();
+        assert_eq!((m, idem, p.clone()), ("click", false, json!({ "ref": "e1" })));
+        let (m, p, _) = ext_request("click", &json!({"tab":"muse","selector":"[data-ab-new=\"1\"]"})).unwrap().unwrap();
+        assert_eq!((m, p.clone()), ("click", json!({ "selector": "[data-ab-new=\"1\"]" })));
+        let (_, p, _) = ext_request("press", &json!({"tab":"muse","selector":"body","key":"Escape"})).unwrap().unwrap();
+        assert_eq!(p, json!({ "selector": "body", "key": "Escape" }));
+        let (_, p, idem) = ext_request("fill", &json!({"tab":"muse","selector":"textarea","value":"hi","submit":true,"force":true})).unwrap().unwrap();
+        assert_eq!((p, idem), (json!({ "selector": "textarea", "value": "hi", "submit": true, "force": true }), false));
+        let (_, p, _) = ext_request("snapshot", &json!({"tab":"muse","maxItems":200})).unwrap().unwrap();
+        assert_eq!(p, json!({ "maxItems": 200, "within": null }));
+        let (_, p, _) = ext_request("upload", &json!({"tab":"muse","files":["C:/tmp/a.pdf"],"selector":"input[type=file]"})).unwrap().unwrap();
+        assert_eq!(p, json!({ "files": ["C:/tmp/a.pdf"], "selector": "input[type=file]" }));
+        assert!(ext_request("bogus", &json!({})).is_err());
+    }
 }
 
 pub fn tab_hung(e: &anyhow::Error) -> bool {

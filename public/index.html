@@ -983,6 +983,11 @@
       <p class="hint">为每台主控机器生成一条链接（标签填机器名），到那台机器上粘贴添加。持有链接者只能读写本机会话，<b>不能改配置、重启或管理密钥</b>；吊销/轮换后旧链接立即失效。链接含密钥，不要外发。</p>
       <div class="frow wrap"><input id="accessLabel" type="text" placeholder="主控端标签，如 b" autocomplete="off" aria-label="主控端标签"><input id="accessHost" type="text" placeholder="本机局域网地址" autocomplete="off" spellcheck="false" aria-label="链接中的本机地址"><button class="primary" id="accessGenBtn">生成链接</button></div>
       <div id="accessKeys"></div>
+      <h3>专用扩展（本机浏览器驱动，issue #4）</h3>
+      <p class="hint">在浏览器里「加载已解压的扩展」选 Release 里的 <code>extension/</code>，然后为每个浏览器生成一条配对链接，粘贴到扩展选项页；选项页的<b>浏览器标签</b>必须等于 hub 给这台机器的标签（下表「期望标签」），<code>config.yaml</code> 里 <code>driver: extension</code> 后页面调用才走扩展。每把令牌绑定首次使用它的浏览器，可单独吊销。</p>
+      <div id="extBrowsers"></div>
+      <div class="frow wrap"><input id="extLabel" type="text" placeholder="浏览器标签，如 vivaldi" autocomplete="off" aria-label="扩展配对标签"><button class="primary" id="extGenBtn">生成配对链接</button></div>
+      <div id="extTokens"></div>
       <p class="hint">旧 PIN 配对已在 v0.3.61 删除：只靠 PIN 配对的节点升级后互通断开，需在被控端生成访问链接、主控端粘贴重新添加（<code>.runtime/peers.json</code> 不再读取，文件保留不动）。</p>
     </div>
     <div class="setsec" id="set-about">
@@ -1101,7 +1106,7 @@
   function openSettings(anchor) {
     if (REMOTE_MODE) return; // restricted identity: no settings surface at all
     const back = $('#settingsBack');
-    if (!settingsOpen) { settingsOpen = true; back.hidden = false; loadConfig(); loadPeers(); }
+    if (!settingsOpen) { settingsOpen = true; back.hidden = false; loadConfig(); loadPeers(); loadExt(); }
     if (anchor) {
       document.querySelectorAll('.setnav button').forEach((x) => x.classList.toggle('active', x.dataset.set === anchor));
       requestAnimationFrame(() => document.getElementById(anchor)?.scrollIntoView({ block: 'start' }));
@@ -1156,6 +1161,7 @@
 
   let status = null;
   let fedInfo = null; // { node, peers } from /api/fed/peers
+  let extInfo = null; // dedicated extension: { browsers, tokens, expectedOrigin, driver } from /api/ext
   // Which node's sites the left column shows: 'local' (always first) or a peer's node id. Persisted.
   let nodeSel = localStorage.getItem('agent_bridge_node') || 'local';
   // (validity is checked in renderPeers once fedInfo has loaded; before that the stored value stands)
@@ -2321,6 +2327,46 @@
     $('#accessKeys').querySelectorAll('[data-copykey]').forEach((b) => b.onclick = async () => { const k = keys.find((x) => x.id === b.dataset.copykey); const ok = k && await copyText(linkOf(k)); toast(ok ? '链接已复制，到主控端粘贴添加' : '复制失败', ok ? undefined : 'error'); });
     $('#accessKeys').querySelectorAll('[data-revokekey]').forEach((b) => b.onclick = () => revokeKey(b.dataset.revokekey));
     $('#accessKeys').querySelectorAll('[data-rotatekey]').forEach((b) => b.onclick = () => rotateKey(b.dataset.rotatekey));
+  }
+  // ---- dedicated extension (issue #4): browsers connected over /api/ext + pairing tokens ----
+  function expectedBrowserLabels() {
+    // hub: <product>-<hostname lowercase> from config defaultBrowser / site@browser suffix; the page only
+    // knows the suffixes it was handed, so show the hub's own list when it is available.
+    return (status?.relay?.browsers || []).map((b) => (typeof b === 'string' ? b : b.id)).filter(Boolean);
+  }
+  // Pairing links carry the token: the DOM shows a mask, the full link is only ever copied.
+  function maskLink(link) { return link.length > 36 ? link.slice(0, link.indexOf('#pair=') + 8) + '…' + link.slice(-4) : link; }
+  function renderExt() {
+    const box = $('#extBrowsers'); if (!box) return;
+    const browsers = extInfo?.browsers || [];
+    const rows = browsers.length ? browsers.map((b) => `<div class="linkrow"><span class="dot ${b.connected ? 'ok' : 'err'}"></span><b class="mono">${esc(b.id)}</b><span class="hint">${b.connected ? `扩展 ${esc(b.extVersion || '?')} · 协议 ${esc(String(b.protoVersion ?? '?'))} · ${ago(b.sinceSec || 0)}` : '未连接'} · 站点 ${esc((b.sites || []).join(', ') || '-')}${b.connected ? ` · ${Object.keys(b.claims || {}).length} 个 claim` : ''}</span></div>`).join('') : '<p class="hint">还没有配置站点使用扩展（<code>tabs:</code> 里的站点需要 <code>defaultBrowser</code> 或 <code>@浏览器</code> 后缀）</p>';
+    setHtml(box, rows + `<p class="hint">期望 Origin <code>${esc(extInfo?.expectedOrigin || '')}</code>${status?.relay?.driver === 'extension' ? '' : ' · 当前 <code>driver:</code> 不是 extension，页面调用仍走 Browse relay'}</p>`);
+    const toks = extInfo?.tokens || [];
+    setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser ? '已绑定 ' + esc(k.browser) : '未使用'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><code title="链接含配对密钥，点「复制链接」取完整内容">${esc(maskLink(k.link))}</code><button class="ghost sm" data-copyext="${esc(k.id)}">复制链接</button><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">还没有配对令牌</p>');
+    $('#extTokens').querySelectorAll('[data-copyext]').forEach((b) => b.onclick = async () => { const k = toks.find((x) => x.id === b.dataset.copyext); const ok = k && await copyText(k.link); toast(ok ? '配对链接已复制，到扩展选项页粘贴' : '复制失败', ok ? undefined : 'error'); });
+    $('#extTokens').querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
+  }
+  async function loadExt() {
+    if (REMOTE_MODE) return;
+    try { extInfo = await api('GET', '/api/ext'); } catch (e) { extInfo = { browsers: [], tokens: [] }; }
+    renderExt();
+  }
+  $('#extGenBtn').onclick = async () => {
+    const label = $('#extLabel').value.trim(); if (!label) { $('#extLabel').focus(); toast('先填浏览器标签（如 vivaldi）', 'error'); return; }
+    const b = $('#extGenBtn'); b.disabled = true;
+    try {
+      const r = await api('POST', '/api/ext/tokens', { label });
+      $('#extLabel').value = '';
+      await loadExt();
+      const ok = await copyText(r.link);
+      toast(ok ? '配对链接已生成并复制，到扩展选项页粘贴；浏览器标签填 ' + expectedBrowserLabels().join(' 或 ') : '链接已生成，点「复制链接」取走');
+    } catch (e) { toast('生成失败：' + e.message, 'error'); }
+    finally { b.disabled = false; }
+  };
+  async function revokeExtToken(id) {
+    const k = (extInfo?.tokens || []).find((x) => x.id === id);
+    if (!k || !confirm('吊销 ' + (k.label || id) + ' 的配对令牌？正在用它的浏览器会立即断开。')) return;
+    try { await api('POST', '/api/ext/tokens/revoke', { id }); toast('已吊销'); await loadExt(); } catch (e) { toast('吊销失败：' + e.message, 'error'); }
   }
   async function loadPeers() {
     if (REMOTE_MODE) {

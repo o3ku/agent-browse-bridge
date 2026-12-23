@@ -25,6 +25,13 @@ pub struct Config {
     /// config.yaml (not .runtime) so a reinstall that keeps config.yaml keeps the relationships.
     pub remote_access: Option<RemoteAccessCfg>,
     pub remotes: Option<Vec<RemoteNodeCfg>>,
+    /// Page driver: `browse` (default: the Browse relay + its extension) or `extension` (the dedicated
+    /// MV3 extension in extension/ speaking docs/ext-protocol.md over /api/ext). Any other value warns and
+    /// behaves as browse.
+    pub driver: Option<String>,
+    /// Dedicated-extension pairing tokens (issue #4): one per browser, bound to the browser label at first
+    /// hello, revocable from the console. Same masking/round-trip rules as directed-access keys.
+    pub extension: Option<ExtensionCfg>,
     pub heartbeat_minutes: Option<u64>,
     /// Page heartbeat interval in seconds (read-only eval per managed tab, keeps the page from being
     /// discarded by the browser while idle). Default 60; 0 disables.
@@ -100,11 +107,34 @@ pub struct RemoteNodeCfg {
     pub last_seen: Option<i64>,
 }
 
+/// Pairing tokens for the dedicated extension (issue #4, docs/ext-protocol.md §10). The console generates a
+/// token and shows a `#pair=<key>` link; the extension's options page stores it. The key never leaves
+/// config.yaml in plaintext through GET /api/config (masked like every credential).
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExtensionCfg {
+    pub tokens: Vec<ExtTokenCfg>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExtTokenCfg {
+    pub id: String,
+    pub label: String,
+    /// 32 random bytes, hex. Masked in GET /api/config like every other credential.
+    pub key: String,
+    pub created_at: i64,
+    /// The browser label (options page 标签, e.g. `vivaldi-dell`) that first used this token; set by the hub
+    /// on first hello and enforced from then on (protocol §2.5).
+    pub browser: Option<String>,
+}
+
 impl Config {
     pub fn load(path: &PathBuf) -> anyhow::Result<Config> {
         let text = std::fs::read_to_string(path)?;
         let mut cfg: Config = serde_yaml::from_str(&text)?;
         cfg.dead_config_warnings = dead_key_warnings(&text);
+        cfg.dead_config_warnings.extend(cfg.driver_warning());
         Ok(cfg)
     }
     pub fn group(&self) -> &str {
@@ -116,6 +146,19 @@ impl Config {
     /// Site keys in config order: the `tabs` map keys (hark, muse, site@browser …).
     pub fn sites(&self) -> Vec<String> {
         self.tabs.keys().cloned().collect()
+    }
+    /// `driver: extension` routes every page call to the dedicated extension (issue #4); anything else,
+    /// including an unset value, is the Browse relay.
+    pub fn driver_is_extension(&self) -> bool {
+        self.driver.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("extension"))
+    }
+    /// Startup warning for a `driver:` value that is neither browse nor extension (the old CDP driver
+    /// was removed in v0.3.65); the hub then behaves as browse.
+    pub fn driver_warning(&self) -> Option<String> {
+        match self.driver.as_deref().map(str::trim) {
+            Some(d) if !d.is_empty() && !d.eq_ignore_ascii_case("browse") && !d.eq_ignore_ascii_case("extension") => Some(format!("config: `driver: {d}` 不是 browse 或 extension，按 browse 处理（CDP 驱动已在 v0.3.65 移除）")),
+            _ => None,
+        }
     }
 }
 
@@ -142,7 +185,6 @@ pub fn dead_key_warnings(text: &str) -> Vec<String> {
         ("channels", "飞书 / 钉钉 / Runner / console 渠道未移植"),
         ("notify", "主动通知未移植"),
         ("defaultTask", "IM 新会话默认绑定未移植，仅 /api/status 回显"),
-        ("driver", "CDP 驱动已在 v0.3.65 移除，恒走 Browse relay + 扩展路径"),
         ("cdp", "CDP 驱动已在 v0.3.65 移除，这一段不再读取"),
     ];
     let Ok(serde_yaml::Value::Mapping(root)) = serde_yaml::from_str::<serde_yaml::Value>(text) else { return Vec::new() };
@@ -218,10 +260,17 @@ mod tests {
         assert_eq!(c.sites(), vec!["hark".to_string()]);
         assert_eq!(c.web.as_ref().and_then(|w| w.port), Some(3220));
         let w = dead_key_warnings(text);
-        assert_eq!(w.len(), 7, "one warning per dead key: {w:?}");
-        for key in ["browsers", "channels", "notify", "defaultTask", "web.enabled", "driver", "cdp"] {
+        assert_eq!(w.len(), 6, "one warning per dead key: {w:?}");
+        for key in ["browsers", "channels", "notify", "defaultTask", "web.enabled", "cdp"] {
             assert!(w.iter().any(|m| m.contains(key) && m.contains("不生效")), "warning for {key}: {w:?}");
         }
+        // `driver:` is live again (browse | extension); the removed CDP value warns separately instead of being dead.
+        assert!(!w.iter().any(|m| m.contains("`driver")), "driver is no longer a dead key: {w:?}");
+        assert!(c.driver_warning().is_some_and(|m| m.contains("cdp") && m.contains("按 browse")));
+        assert!(!c.driver_is_extension());
+        let ext: Config = serde_yaml::from_str("driver: extension\nextension:\n  tokens:\n    - id: a\n      label: vivaldi\n      key: k\n      createdAt: 1\n").unwrap();
+        assert!(ext.driver_is_extension() && ext.driver_warning().is_none());
+        assert_eq!(ext.extension.as_ref().unwrap().tokens[0].label, "vivaldi");
         assert!(!w.iter().any(|m| m.contains("someFutureKey")), "unknown keys stay silent: {w:?}");
     }
 }
