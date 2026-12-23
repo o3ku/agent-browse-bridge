@@ -166,6 +166,9 @@ export function createChromeAdapter() {
     async debuggerSend(tabId, method, params) {
       return chrome.debugger.sendCommand({ tabId }, method, params);
     },
+    async debuggerGetTargets() {
+      return chrome.debugger.getTargets();
+    },
     async sessionGet(key) {
       const out = await chrome.storage.session.get(key);
       return out?.[key];

@@ -11,7 +11,7 @@
 // driver's ax_outline()/click_backend() (rs/hub/src/cdp.rs before v0.3.65),
 // so the hub adapters' ref_of regexes keep working unchanged.
 
-import { ExtError } from './protocol.js';
+import { ExtError, siteForUrl } from './protocol.js';
 
 export const DEFAULT_IDLE_DETACH_MS = 8_000; // protocol §6: 5-10 s, hub policy overrides
 
@@ -32,6 +32,7 @@ export class DebuggerSessions {
     this.timers = opts.timers || { setTimeout, clearTimeout };
     this.idleDetachMs = DEFAULT_IDLE_DETACH_MS;
     this.sessions = new Map(); // site -> session (attached or attaching)
+    this.detaching = new Map(); // tabId -> in-flight self-initiated detach
   }
 
   // welcome.policy (protocol §2/§6). Out-of-range values are clamped to a
@@ -86,6 +87,12 @@ export class DebuggerSessions {
   // one send flow (snapshot->click->fill) is the point of idle detach: the
   // infobar must not flash per operation.
   async ensureAttached(site, tabId) {
+    // A self-initiated detach for this tab may still be in flight (idle
+    // detach immediately followed by a new request): wait it out so the
+    // detach's onDetach cannot be mistaken for an external detach of the
+    // new session, and Chrome never sees attach racing detach.
+    const pendingDetach = this.detaching.get(tabId);
+    if (pendingDetach) await pendingDetach.catch(() => {});
     const existing = this.sessions.get(site);
     if (existing && existing.tabId === tabId) {
       if (existing.attaching) await existing.attaching;
@@ -100,7 +107,6 @@ export class DebuggerSessions {
       refs: new Map(), // ref -> backendDOMNodeId, this attach only (§6)
       inFlight: 0,
       idleTimer: null,
-      expectedDetach: false, // our own detach also fires onDetach; swallow it
     };
     this.sessions.set(site, session);
     session.attaching = (async () => {
@@ -143,21 +149,71 @@ export class DebuggerSessions {
 
   // Single detach path: clear state first (refs die with the attach, §6),
   // then detach best-effort and emit the attach event with the reason.
+  // The in-flight detach is registered in this.detaching before calling
+  // Chrome: our own detach also fires onDetach, and onExternalDetach must
+  // recognize (and swallow) that echo instead of killing a newer session
+  // on the same tab. ensureAttached waits on the same registry entry.
   async detachSession(session, reason) {
-    if (this.sessions.get(session.site) === session) this.sessions.delete(session.site);
-    this.clearIdle(session);
-    session.refs.clear();
-    const wasAttached = session.attached;
-    session.attached = false;
-    if (!wasAttached) return;
-    session.expectedDetach = true;
+    if (session.detaching) return session.detaching;
+    const work = (async () => {
+      // Attach IPC still in flight (release/dropClaim racing attach):
+      // wait for it, or the completed attach leaks with no idle timer.
+      if (session.attaching) await session.attaching.catch(() => {});
+      const wasCurrent = this.sessions.get(session.site) === session;
+      if (wasCurrent) this.sessions.delete(session.site);
+      this.clearIdle(session);
+      session.refs.clear();
+      const wasAttached = session.attached;
+      session.attached = false;
+      if (!wasAttached) return;
+      try {
+        await this.adapter.debuggerDetach(session.tabId);
+      } catch {
+        // Already detached (DevTools took over, tab closed): state is
+        // clear either way, and the event below is what the hub needs.
+      }
+      if (wasCurrent) {
+        this.sendEvent('attach', { site: session.site, attached: false, reason });
+      }
+    })();
+    session.detaching = work;
+    this.detaching.set(session.tabId, work);
     try {
-      await this.adapter.debuggerDetach(session.tabId);
-    } catch {
-      // Already detached (DevTools took over, tab closed): state is clear
-      // either way, and the event below is what the hub needs.
+      await work;
+    } finally {
+      if (this.detaching.get(session.tabId) === work) this.detaching.delete(session.tabId);
+      session.detaching = null;
     }
-    this.sendEvent('attach', { site: session.site, attached: false, reason });
+  }
+
+  // SW restart reconciliation (protocol §6): sessions are in-memory but a
+  // Chrome-side attach survives SW recycling. On startup, detach any
+  // muse/hark target still attached; the next request re-attaches on
+  // demand. Simpler and safer than guessing Chrome's repeat-attach
+  // semantics (a blind re-attach could misreport debugger_busy).
+  async reconcile() {
+    if (typeof this.adapter.debuggerGetTargets !== 'function') return;
+    let targets;
+    try {
+      targets = await this.adapter.debuggerGetTargets();
+    } catch (e) {
+      this.log(`debugger 对账失败：${e.message}`);
+      return;
+    }
+    for (const target of targets || []) {
+      if (!target?.attached || target.tabId == null) continue;
+      if (!siteForUrl(target.url)) continue;
+      if ([...this.sessions.values()].some((s) => s.tabId === target.tabId)) continue;
+      // Register in detaching so a request arriving mid-reconcile waits
+      // instead of attaching into the path of this detach.
+      const work = this.adapter.debuggerDetach(target.tabId).catch(() => {});
+      this.detaching.set(target.tabId, work);
+      try {
+        await work;
+      } finally {
+        if (this.detaching.get(target.tabId) === work) this.detaching.delete(target.tabId);
+      }
+    }
   }
 
   async detachSite(site, reason = 'release') {
@@ -165,15 +221,14 @@ export class DebuggerSessions {
     if (session) await this.detachSession(session, reason);
   }
 
-  // chrome.debugger.onDetach from the background glue. Our own detach calls
-  // land here too; expectedDetach swallows those (detachSession emits).
+  // chrome.debugger.onDetach from the background glue. Our own detach
+  // calls land here too; the detaching registry swallows those echoes
+  // (detachSession emits the event itself), so a newer session on the
+  // same tab is never mistaken for externally detached.
   onExternalDetach(tabId, chromeReason) {
+    if (this.detaching.has(tabId)) return;
     for (const session of [...this.sessions.values()]) {
       if (session.tabId !== tabId) continue;
-      if (session.expectedDetach) {
-        session.expectedDetach = false;
-        continue;
-      }
       const reason = EXTERNAL_DETACH_REASONS[chromeReason] || 'canceled_by_user';
       this.sessions.delete(session.site);
       this.clearIdle(session);
@@ -405,7 +460,9 @@ export class DebuggerSessions {
 
   async viewportSize(session) {
     const metrics = await this.send(session, 'Page.getLayoutMetrics', {});
-    const vp = metrics?.cssVisualViewport || metrics?.visualViewport || metrics?.cssLayoutViewport;
+    // cssVisualViewport only: visualViewport is device pixels and would
+    // misjudge the click point; fall back to Runtime.evaluate below.
+    const vp = metrics?.cssVisualViewport;
     if (vp?.clientWidth > 0 && vp?.clientHeight > 0) {
       return { w: vp.clientWidth, h: vp.clientHeight };
     }
@@ -427,11 +484,23 @@ export class DebuggerSessions {
     try {
       let session;
       if (target.ref || (target.selector && target.selector !== 'body')) {
-        const resolved = await this.resolveTarget(site, tabId, target);
-        session = resolved.session;
-        // Focus is best-effort: a non-focusable target still gets the key
-        // at whatever holds focus (old cdp.rs press semantics).
-        await this.send(session, 'DOM.focus', { backendNodeId: resolved.backend }).catch(() => {});
+        let resolved = null;
+        try {
+          resolved = await this.resolveTarget(site, tabId, target);
+        } catch (e) {
+          // Protocol §4: ref/selector focus only when resolvable. A
+          // selector that does not resolve (composer not mounted yet, or
+          // unparseable) must not block the key; a stale ref still fails.
+          if (!target.selector || e?.code !== 'invalid_params') throw e;
+        }
+        if (resolved) {
+          session = resolved.session;
+          // Focus is best-effort: a non-focusable target still gets the
+          // key at whatever holds focus (old cdp.rs press semantics).
+          await this.send(session, 'DOM.focus', { backendNodeId: resolved.backend }).catch(() => {});
+        } else {
+          session = await this.ensureAttached(site, tabId);
+        }
       } else {
         // No target, or selector "body": never focus (protocol §4).
         session = await this.ensureAttached(site, tabId);
@@ -498,6 +567,18 @@ export class DebuggerSessions {
         // field; force does not waive focus.
         throw new ExtError('not_actionable', 'target is hidden (could not focus)');
       }
+      if (force) {
+        // force replaces existing content (relay/old-driver semantics):
+        // select all + Backspace before inserting, or a retry after a
+        // failed fill would send old text + new text together.
+        try {
+          await this.callOnNode(session, backend,
+            'function() { if (this.select) this.select(); else document.execCommand("selectAll", false, null); return true; }');
+        } catch (e) {
+          throw classifyDebuggerFailure(e);
+        }
+        await this.dispatchKey(session, keySpec('Backspace'));
+      }
       try {
         // Multi-line values go in verbatim (protocol §4).
         await this.send(session, 'Input.insertText', { text: value });
@@ -529,7 +610,17 @@ export class DebuggerSessions {
     this.beginRequest(site);
     try {
       const session = await this.ensureAttached(site, tabId);
-      const nodeId = await this.querySelector(session, selector);
+      let nodeId = await this.querySelector(session, selector);
+      if (!nodeId) {
+        // hark creates its file input on demand: click the attach button
+        // (MAIN world eval, no extra attach) and look again, mirroring
+        // the old CDP driver. Hub callers never pre-click.
+        await this.adapter.executeScript(tabId, ATTACH_BUTTON_CLICK).catch((e) => {
+          this.log(`upload 点附件按钮失败：${e.message}`);
+        });
+        await new Promise((r) => this.timers.setTimeout(r, 800));
+        nodeId = await this.querySelector(session, selector);
+      }
       if (!nodeId) throw new ExtError('invalid_params', `selector not found: ${selector}`);
       try {
         // The browser process reads the local paths directly; file content
@@ -545,14 +636,32 @@ export class DebuggerSessions {
   }
 }
 
+const ATTACH_BUTTON_CLICK = `(() => {
+  const b = document.querySelector('button[aria-label="Attach file"], button[aria-label="Add attachment"], [aria-label*="ttach"]');
+  if (b) { b.click(); return true; }
+  return false;
+})()`;
+
 const CLICK_PROBE = `function(x, y) {
   const r = this.getBoundingClientRect();
   const s = getComputedStyle(this);
   if (s.display === 'none' || s.visibility === 'hidden' || r.width === 0 || r.height === 0) return 'hidden';
   if (this.disabled) return 'disabled';
-  const el = document.elementFromPoint(x, y);
+  // Cross-document (iframe) targets: coordinates are in the frame's
+  // viewport, elementFromPoint here would misjudge; skip the probe.
+  if (this.ownerDocument !== document) return 'ok';
+  // Shadow DOM: probe inside the target's root, then walk the host chain
+  // so a host element returned at document level is not read as covered.
+  const root = this.getRootNode ? this.getRootNode() : document;
+  const el = (root.elementFromPoint ? root : document).elementFromPoint(x, y);
   if (!el) return 'covered';
-  return (el === this || this.contains(el) || el.contains(this)) ? 'ok' : 'covered';
+  let n = el;
+  while (n) {
+    if (n === this || this.contains(n) || (n.contains && n.contains(this))) return 'ok';
+    const rn = n.getRootNode ? n.getRootNode() : null;
+    n = rn && rn.host ? rn.host : null;
+  }
+  return 'covered';
 }`;
 
 const FILL_PROBE = `function() {
@@ -592,7 +701,9 @@ export function classifyAttachFailure(e) {
   if (/no tab with id|target closed/i.test(message)) {
     return new ExtError('tab_gone', message);
   }
-  return new ExtError('debugger_busy', `debugger attach failed: ${message}; 关闭 DevTools 后重试`);
+  // Unknown attach failures (chrome:// URL, permission, ...) are not
+  // DevTools contention; do not mislead with the close-DevTools hint.
+  return new ExtError('internal', `debugger attach failed: ${message}`);
 }
 
 // CDP send failure classification (protocol §9): keep the raw message so
@@ -618,11 +729,15 @@ function markersOf(node) {
   }
   const markers = [];
   for (const name of MARKER_ORDER) {
-    if (!props.has(name)) continue;
-    const value = props.get(name);
+    // AXProperty values may be booleans or token strings ("expanded",
+    // "pressed", "true"/"mixed" for tristate); AXNode also carries some
+    // of these as top-level fields. Read both.
+    let value = props.has(name) ? props.get(name) : node[name];
+    if (value && typeof value === 'object') value = value.value;
+    if (value === undefined) continue;
     if (name === 'level') {
       if (Number.isFinite(value)) markers.push(`[level=${value}]`);
-    } else if (value === true) {
+    } else if (value === true || value === 'true' || value === name) {
       markers.push(`[${name}]`);
     } else if (value === 'mixed' && (name === 'checked' || name === 'pressed')) {
       markers.push(`[${name}=mixed]`);

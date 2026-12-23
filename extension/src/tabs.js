@@ -53,6 +53,12 @@ export class TabManager {
     this.debugger.onExternalDetach(tabId, reason);
   }
 
+  // SW startup: detach muse/hark targets still attached from before the
+  // SW was recycled (sessions are in-memory, Chrome attach is not).
+  async reconcileDebugger() {
+    await this.debugger.reconcile();
+  }
+
   // Marks and claims share storage.session's lifetime: after an SW restart
   // both are restored before prune/claim decisions, so a prune arriving
   // before the hub re-claims cannot close the previous claim page. The load
@@ -202,7 +208,7 @@ export class TabManager {
     this.scheduleTabs();
   }
 
-  async onTabNavigated(tabId, url) {
+  async onTabNavigated(tabId, url, { sameDocument = false } = {}) {
     // tabs.onUpdated and webNavigation.onCommitted both report the same
     // document navigation; emit one `tab` event for it.
     const now = Date.now();
@@ -212,7 +218,11 @@ export class TabManager {
       return;
     }
     this.recentNav.set(tabId, { url, at: now });
-    this.debugger.invalidateRefs(tabId); // refs die on navigation (§6)
+    // Refs die on document navigation (§6); same-document (pushState)
+    // navigation keeps backendDOMNodeIds valid, and muse/hark switch
+    // threads that way constantly — invalidating there would stale_ref
+    // legitimate snap->click flows.
+    if (!sameDocument) this.debugger.invalidateRefs(tabId);
     await this.loadState();
     for (const [site, id] of [...this.claims]) {
       if (id === tabId) {

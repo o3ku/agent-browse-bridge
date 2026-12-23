@@ -70,7 +70,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 // claim tab's document-level navigation must still be reported (§5).
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
   if (details.frameId === 0) {
-    tabs.onTabNavigated(details.tabId, details.url).catch((e) => log(e.message));
+    // Same-document navigation: report it, but refs stay valid.
+    tabs.onTabNavigated(details.tabId, details.url, { sameDocument: true })
+      .catch((e) => log(e.message));
   }
 });
 chrome.webNavigation.onCommitted.addListener((details) => {
@@ -115,7 +117,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 // Toolbar icon opens the pairing/options page (no popup by design).
 chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
 
-chrome.runtime.onInstalled.addListener(() => connection.ensureConnected());
+chrome.runtime.onInstalled.addListener(() => {
+  tabs.reconcileDebugger().catch((e) => log(e.message));
+  connection.ensureConnected();
+});
 chrome.runtime.onStartup.addListener(() => connection.ensureConnected());
 
+// SW (re)start: a Chrome-side debugger attach may have survived SW
+// recycling while our session table did not; detach leftovers on
+// muse/hark pages so the first stage 3 call attaches cleanly.
+tabs.reconcileDebugger().catch((e) => log(e.message));
 connection.ensureConnected();
