@@ -19,6 +19,9 @@ param(
   [string]$Dir = (Join-Path $env:LOCALAPPDATA 'agent-bridge'),
   [string]$Version = '',
   [string]$Repo = $(if ($env:AGENT_BRIDGE_REPO) { $env:AGENT_BRIDGE_REPO } else { 'o3ku/agent-browse-bridge' }),
+  # browse (default) = Browse relay + the Chrome Web Store extension; extension = the hub's own MV3 extension
+  # (extension/ in the zip, load-unpacked; pairing link from the console). With `extension`, steps 2-3 are skipped.
+  [ValidateSet('browse','extension')][string]$Driver = 'browse',
   [switch]$Uninstall,
   [switch]$NoStart,
   [switch]$NoAutostart,   # everything except the Startup-folder entry (tests, second installs)
@@ -115,6 +118,16 @@ if ($src -ne $Dir) {
 } else { Say "already there" }
 $exe = Join-Path $Dir 'agent-bridge.exe'
 
+if ($Driver -eq 'extension') {
+  Step 2 'dedicated extension (driver: extension)'
+  Say "skipping browse.exe and the Chrome Web Store extension: the hub drives the browser through its own extension."
+  Say "1) unzip: the extension/ folder next to agent-bridge.exe"
+  Say "2) Edge/Vivaldi: extensions page -> developer mode -> Load unpacked -> that folder"
+  Say "3) config.yaml: driver: extension  (+ defaultBrowser: <product>, e.g. vivaldi)"
+  Say "4) hub console -> Settings -> 专用扩展: generate a pairing link, paste it in the extension's options page;"
+  Say "   browser label = <product>-<COMPUTERNAME lowercase>, e.g. vivaldi-$($env:COMPUTERNAME.ToLower())"
+  $browse = $null
+} else {
 # ---------------------------------------------------------------- 2. browse.exe
 Step 2 'browse.exe (the bridge to your browser)'
 function Find-Browse {
@@ -160,6 +173,8 @@ if ($status -and $status.extension.connected -and $status.extension.browserConne
   } else { Say "extension connected" }
 }
 
+}
+
 # ---------------------------------------------------------------- 4. config
 Step 4 'config.yaml'
 $cfg = Join-Path $Dir 'config.yaml'
@@ -173,6 +188,10 @@ if (-not (Test-Path $cfg)) {
   [IO.File]::WriteAllText($cfg, $text, (New-Object Text.UTF8Encoding $false))   # no BOM: serde_yaml reads the first key fine either way, but keep it clean
   Say "created config.yaml (console token generated)"
 } else { Say "kept existing config.yaml" }
+if ($Driver -eq 'extension' -and ((Get-Content $cfg -Raw) -notmatch '(?m)^\s*driver:')) {
+  Add-Content $cfg "`ndriver: extension   # the hub's own extension (see Settings -> 专用扩展 in the console)"
+  Say "config.yaml: driver: extension"
+}
 if ($Repo -ne 'o3ku/agent-browse-bridge') {
   $cfgText = Get-Content $cfg -Raw -Encoding UTF8
   if ($cfgText -notmatch '(?m)^\s*releaseRepo:\s*\S') {

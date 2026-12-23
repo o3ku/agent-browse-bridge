@@ -57,9 +57,11 @@ jobs:
           cp rs/hub/target/release/agent-bridge.exe dist/
           cp -r page dist/page
           cp -r public dist/public
+          # The dedicated extension (issue #4): load-unpacked from here, pairs via the console.
+          cp -r extension dist/extension
           cp config.yaml.example dist/config.yaml.example
           cp scripts/AgentBridge.vbs install.ps1 dist/
-          printf '# agent-bridge %s\n\nOne exe, two roles: no arguments = supervisor, --hub = hub.\n\nQuick start (PowerShell):  .\\install.ps1\n  checks browse.exe + the Browse extension, generates config.yaml, sets up logon autostart, starts the hub.\n  (The same file from GitHub does all that AND downloads the latest zip first:\n     irm https://raw.githubusercontent.com/o3ku/agent-browse-bridge/main/install.ps1 | iex )\n\nManual: copy config.yaml.example config.yaml, set web.token, run agent-bridge.exe\nDocs: https://github.com/o3ku/agent-browse-bridge#readme\n' "$VER" > dist/README.txt
+          printf '# agent-bridge %s\n\nOne exe, two roles: no arguments = supervisor, --hub = hub.\n\nQuick start (PowerShell):  .\\install.ps1\n  generates config.yaml, sets up logon autostart, starts the hub; with the Browse relay (default) it also\n  checks browse.exe + the Browse extension, with -Driver extension it points you at extension/ instead.\n  (The same file from GitHub does all that AND downloads the latest zip first:\n     irm https://raw.githubusercontent.com/o3ku/agent-browse-bridge/main/install.ps1 | iex )\n\nManual: copy config.yaml.example config.yaml, set web.token, run agent-bridge.exe\nDocs: https://github.com/o3ku/agent-browse-bridge#readme\n' "$VER" > dist/README.txt
           # Windows runners have no `zip`; PowerShell's Compress-Archive is always there.
           powershell -NoProfile -Command "Compress-Archive -Path dist\\* -DestinationPath \"agent-bridge-${VER}-windows-x86_64.zip\" -Force"
 
