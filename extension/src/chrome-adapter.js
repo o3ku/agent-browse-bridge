@@ -1,0 +1,165 @@
+// Thin chrome.* adapter: the only module (besides background/options glue)
+// that touches extension APIs, so tabs.js/connection.js stay node-testable.
+
+import { ExtError } from './protocol.js';
+
+let evalSeq = 0;
+
+export function createChromeAdapter() {
+  return {
+    async listTabs() {
+      return chrome.tabs.query({});
+    },
+    async getTab(id) {
+      try {
+        return await chrome.tabs.get(id);
+      } catch {
+        return null;
+      }
+    },
+    async createTab({ url, active }) {
+      return chrome.tabs.create({ url, active });
+    },
+    async updateTab(id, props) {
+      return chrome.tabs.update(id, props);
+    },
+    async removeTab(id) {
+      return chrome.tabs.remove(id);
+    },
+    async reloadTab(id) {
+      return chrome.tabs.reload(id);
+    },
+    async restoreWindow(windowId) {
+      if (windowId == null) return;
+      try {
+        await chrome.windows.update(windowId, { state: 'normal' });
+      } catch {
+        // Window may already be normal/gone; require_layout re-checks size.
+      }
+    },
+    // MAIN-world eval (protocol §4). Direct indirect eval first; pages whose
+    // CSP lacks 'unsafe-eval' (muse.ai) throw EvalError, and we fall back
+    // to inserting a nonce'd inline <script> ('strict-dynamic' makes a
+    // runtime-inserted script carrying the page nonce legal), with the
+    // result handed back through window.__abR. Still MAIN world (the
+    // download hook must patch page prototypes) and never debugger attach.
+    // Returns { value, via: 'direct' | 'nonce' }; page exceptions throw
+    // ExtError('eval_error') with .via set; scripting API failures throw the
+    // raw error for tabs.js to classify (§9).
+    async executeScript(tabId, expression) {
+      const slotId = `e${++evalSeq}`;
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        // Self-contained: this function is serialized into the page.
+        func: async (expr, slot) => {
+          const norm = (v) => (v === undefined ? null : v);
+          const errOf = (e) => ({
+            name: (e && e.name) || 'Error',
+            message: String((e && e.message) || e),
+          });
+          try {
+            return { ok: true, via: 'direct', value: norm(await (0, eval)(expr)) };
+          } catch (e) {
+            const info = errOf(e);
+            const csp = info.name === 'EvalError'
+              || /Content Security Policy|unsafe-eval/i.test(info.message);
+            if (!csp) return { ok: false, via: 'direct', error: info };
+            const nonce = document.querySelector('script[nonce]')?.nonce;
+            if (!nonce) {
+              return {
+                ok: false,
+                via: 'nonce',
+                error: {
+                  name: 'EvalError',
+                  message: `page CSP blocks eval and no script nonce found: ${info.message}`,
+                },
+              };
+            }
+            window.__abR = window.__abR || {};
+            let resolve;
+            const done = new Promise((r) => { resolve = r; });
+            const entry = { started: false, resolve };
+            window.__abR[slot] = entry;
+            const script = document.createElement('script');
+            script.nonce = nonce;
+            // The expression must be an expression (protocol §4); existing
+            // page scripts are IIFEs. Promise results are awaited here.
+            script.textContent = `window.__abR[${JSON.stringify(slot)}].started = true;`
+              + `(async () => { try { const v = await (${expr});`
+              + `window.__abR[${JSON.stringify(slot)}].resolve({ ok: true, value: v === undefined ? null : v });`
+              + `} catch (e) { window.__abR[${JSON.stringify(slot)}].resolve({ ok: false,`
+              + `error: { name: (e && e.name) || 'Error', message: String((e && e.message) || e) } }); } })();`;
+            (document.head || document.documentElement).appendChild(script);
+            script.remove();
+            if (!entry.started) {
+              // Inline script runs synchronously up to its first await; not
+              // started means CSP refused it despite the nonce.
+              delete window.__abR[slot];
+              return {
+                ok: false,
+                via: 'nonce',
+                error: { name: 'EvalError', message: 'nonce script did not execute (page CSP)' },
+              };
+            }
+            const result = await done;
+            delete window.__abR[slot];
+            return { ...result, via: 'nonce' };
+          }
+        },
+        args: [expression, slotId],
+      });
+      const r = results?.[0];
+      // InjectionResult.error: the injected function threw in-page and
+      // executeScript still resolves — that is eval_error, not a null value.
+      if (r?.error) {
+        const err = new ExtError('eval_error', r.error.message || String(r.error));
+        err.via = 'direct';
+        throw err;
+      }
+      const envelope = r?.result;
+      if (!envelope || typeof envelope !== 'object' || !('ok' in envelope)) {
+        // Uncloneable results may degrade instead of rejecting; anything
+        // that is not our envelope is treated as the raw value.
+        return { value: envelope ?? null, via: 'direct' };
+      }
+      if (!envelope.ok) {
+        const err = new ExtError('eval_error', envelope.error?.message || 'eval failed');
+        err.via = envelope.via || 'direct';
+        throw err;
+      }
+      return { value: envelope.value ?? null, via: envelope.via || 'direct' };
+    },
+    // Resolve with the committed URL on onCommitted/onHistoryStateUpdated
+    // (frame 0), or null after the soft timeout (protocol §4 navigate).
+    waitNavigation(tabId, timeoutMs) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (url) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          chrome.webNavigation.onCommitted.removeListener(onCommitted);
+          chrome.webNavigation.onHistoryStateUpdated.removeListener(onHistory);
+          resolve(url);
+        };
+        const onCommitted = (details) => {
+          if (details.tabId === tabId && details.frameId === 0) finish(details.url);
+        };
+        const onHistory = (details) => {
+          if (details.tabId === tabId && details.frameId === 0) finish(details.url);
+        };
+        const timer = setTimeout(() => finish(null), timeoutMs);
+        chrome.webNavigation.onCommitted.addListener(onCommitted);
+        chrome.webNavigation.onHistoryStateUpdated.addListener(onHistory);
+      });
+    },
+    async sessionGet(key) {
+      const out = await chrome.storage.session.get(key);
+      return out?.[key];
+    },
+    async sessionSet(key, value) {
+      await chrome.storage.session.set({ [key]: value });
+    },
+  };
+}

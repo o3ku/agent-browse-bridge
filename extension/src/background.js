@@ -1,0 +1,114 @@
+// Service worker glue: config from storage.local, HubConnection + TabManager,
+// chrome event wiring, alarms fallback wake (protocol §2/§5/§7).
+
+import { HubConnection } from './connection.js';
+import { TabManager } from './tabs.js';
+import { createChromeAdapter } from './chrome-adapter.js';
+import { DEFAULT_HUB_URL, EXT_VERSION } from './protocol.js';
+
+const log = (msg) => console.log(`[agent-bridge] ${msg}`);
+
+async function getConfig() {
+  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId']);
+  if (!stored.token || !stored.browserId) return null;
+  return {
+    hubUrl: stored.hubUrl || DEFAULT_HUB_URL,
+    token: stored.token,
+    browserId: stored.browserId,
+  };
+}
+
+const tabs = new TabManager(createChromeAdapter(), {
+  sendEvent: (event, params) => connection.sendEvent(event, params),
+  log,
+});
+
+const handlers = tabs.handlers();
+const baseStatus = handlers.status;
+handlers.status = async () => {
+  const config = await getConfig();
+  return {
+    browserId: config?.browserId || '',
+    extVersion: EXT_VERSION,
+    ...(await baseStatus()),
+  };
+};
+
+const connection = new HubConnection({
+  getConfig,
+  createSocket: (url) => new WebSocket(url),
+  handlers,
+  log,
+  onConnected: () => {
+    // hello succeeded: the first tabs event triggers hub claim allocation.
+    tabs.sendTabs(true).catch((e) => log(`tabs 上报失败：${e.message}`));
+  },
+});
+
+// ---- tab lifecycle -> tabs/tab events (protocol §5) ----
+// Only url/complete/created/removed/activated trigger a resend; onUpdated
+// fires a dozen times per navigation otherwise.
+
+chrome.tabs.onCreated.addListener(() => tabs.scheduleTabs());
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabs.onTabRemoved(tabId).catch((e) => log(e.message));
+});
+chrome.tabs.onActivated.addListener(() => tabs.scheduleTabs());
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url || changeInfo.status === 'complete') {
+    if (changeInfo.url) {
+      tabs.onTabNavigated(tabId, changeInfo.url).catch((e) => log(e.message));
+    } else {
+      tabs.scheduleTabs();
+    }
+  }
+  void tab;
+});
+
+// SPA navigations (pushState) do not fire tabs.onUpdated with a url; the
+// claim tab's document-level navigation must still be reported (§5).
+chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
+  if (details.frameId === 0) {
+    tabs.onTabNavigated(details.tabId, details.url).catch((e) => log(e.message));
+  }
+});
+chrome.webNavigation.onCommitted.addListener((details) => {
+  if (details.frameId === 0) {
+    tabs.onTabNavigated(details.tabId, details.url).catch((e) => log(e.message));
+  }
+});
+
+// ---- wake paths ----
+
+chrome.alarms.create('agent-bridge-keepalive', { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === 'agent-bridge-keepalive') connection.ensureConnected();
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes.hubUrl || changes.token || changes.browserId) {
+    connection.restart().catch((e) => log(e.message));
+  }
+});
+
+// Options page status + manual reconnect.
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === 'getStatus') {
+    sendResponse(connection.status());
+    return false;
+  }
+  if (message?.type === 'reconnect') {
+    connection.restart().then(() => sendResponse(connection.status()));
+    return true;
+  }
+  return false;
+});
+
+// Toolbar icon opens the pairing/options page (no popup by design).
+chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
+
+chrome.runtime.onInstalled.addListener(() => connection.ensureConnected());
+chrome.runtime.onStartup.addListener(() => connection.ensureConnected());
+
+connection.ensureConnected();

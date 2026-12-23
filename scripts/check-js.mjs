@@ -9,7 +9,8 @@
 //      parses in every position one is actually used in: expression (`l === {{=want}}`),
 //      destructuring (`const {base} = {{=parts}}`), and inside a string literal
 //      (`'[data-message-id="{{=messageId}}"]'`). This checks syntax only, not the rendered script.
-//   2. The inline <script> blocks of public/index.html (the web console). Extracted code is padded
+//   2. extension/**/*.js — the dedicated extension (issue #4). Plain ES modules, checked as-is.
+//   3. The inline <script> blocks of public/index.html (the web console). Extracted code is padded
 //      with blank lines so `node --check` reports the line number in the HTML file.
 //
 // Usage: node scripts/check-js.mjs   (from anywhere; paths resolve from this file)
@@ -65,6 +66,10 @@ function collect() {
     units.push(error ? { label: relative(root, file), error } : { label: relative(root, file), code, ext: '.js' });
   }
 
+  for (const file of walkJs(join(root, 'extension'))) {
+    units.push({ label: relative(root, file), code: readFileSync(file, 'utf8'), ext: '.mjs' });
+  }
+
   const htmlPath = join(root, 'public', 'index.html');
   const html = readFileSync(htmlPath, 'utf8');
   const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
@@ -113,4 +118,4 @@ if (failures) {
   console.error(`check-js: ${failures} of ${units.length} script(s) failed`);
   process.exit(1);
 }
-console.log(`check-js: ${units.length} script(s) OK (page/**/*.js + public/index.html inline)`);
+console.log(`check-js: ${units.length} script(s) OK (page/**/*.js + extension/**/*.js + public/index.html inline)`);
