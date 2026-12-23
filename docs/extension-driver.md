@@ -98,3 +98,11 @@ hub (Rust)                                 browser（Edge / Vivaldi）
 - Vivaldi 对 MV3 load-unpacked、SW 保活、debugger 提示条的支持（实测）。
 - Browse 模式是保留为 `driver: browse` 还是直接替换。
 - 扩展分发：已定不走商店，随 Release zip load-unpacked（manifest 固定 `key`）。
+
+## 10. 进度
+
+- **hub 侧阶段 1（传输 + 只读面）已落地**：`rs/hub/src/ext.rs`——`/api/ext` 升级（Origin 必须是 `chrome-extension://<id>`，id 由 manifest 固定 `key` 推导，常量 `EXPECTED_EXT_ID`）、首帧 `hello` 校验（令牌 / 协议区间 / browserId 字符集 / 令牌绑定浏览器）、同 browserId 同令牌顶旧（4001）异令牌拒绝（`duplicate_browser`）、`welcome`（sites / claims / policy）、请求关联 + hub 截止 + 迟到丢弃、`tabs` 事件驱动的 claim 分配（上次 URL → marked → lastAccessed；无候选 `open` 站点首页）、`tab`/`page` 事件接到 `bus.page_event`、ping/pong 与 3× 判活、令牌存储在 config `extension.tokens`（与远程访问密钥同形状、同脱敏/回写规则）。`browse::Browse` 按 `driver: extension` 把适配器的 relay 词表翻译成协议方法（`ext_request`），适配器零改动；`not_connected` → relay_down（等扩展连上再试一次），`timeout`/渲染进程死 → tab_hung，幂等方法遇 `not_claimed`/`tab_gone` 重分配一次。
+- 测试：`ext::ws_tests` 用 tokio-tungstenite 客户端扮演扩展，对真实 `/api/ext` 处理器跑握手 / claim / 往返 / 错误码 / 迟到丢弃 / 403 / 顶旧 / duplicate_browser / 令牌绑定与吊销 / 保活超时。
+- 实现中踩到的坑：**hyper 1.13 起 `serve_connection` 不再自动完成升级**，必须 `.with_upgrades()`，否则 `OnUpgrade` 得到 "upgrade expected but low level API in use"（web.rs 的服务循环已改）；`hyper::upgrade::Upgraded` 不实现 tokio 的 AsyncRead/Write，要经 `hyper_util::rt::TokioIo`（hyper-tungstenite 已代劳）；tungstenite 0.26 的 `connect_async(Request)` 要求调用方自己带齐握手头。
+- 控制台：「设置 → 专用扩展」列出浏览器连接与配对令牌（生成 / 复制链接 / 吊销），API `GET /api/ext`、`POST /api/ext/tokens`、`POST /api/ext/tokens/revoke`。
+- 待办：阶段 2 的实机联调（等 PR #5 的扩展 + CSP eval 兜底）；`click/press/fill/upload/snapshot` 走扩展（阶段 3）；hub 侧 `ensure_tab` 等 `open` 的 restoreWindow 透传；控制台状态卡在 extension 模式下的细节。

@@ -36,6 +36,10 @@ rand = "0.8"
 anyhow = "1"
 async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+# /api/ext: the dedicated extension's loopback WebSocket (docs/ext-protocol.md). hyper-tungstenite does the
+# 101 handshake on top of hyper's upgrade and adapts `Upgraded` to the tokio stream tungstenite needs.
+hyper-tungstenite = { version = "0.17", default-features = false }
+tokio-tungstenite = "0.26"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]

@@ -35,7 +35,7 @@ pub struct NodeInfo {
     pub name: String,
 }
 
-fn rand_hex(n: usize) -> String {
+pub(crate) fn rand_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
     rand::rngs::OsRng.fill_bytes(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
