@@ -12,7 +12,7 @@
 //   executeScript(tabId, expression) -> {value, via} (MAIN world, promise
 //     awaited; page errors throw ExtError('eval_error') with .via)
 //   waitNavigation(tabId, timeoutMs) -> committed url | null (soft timeout)
-//   injectObserver(tabId) / stopObserver(tabId) // page-event observer (§5)
+//   injectObserver(tabId, generation) / stopObserver(tabId) // observer (§5)
 //   sessionGet(key) / sessionSet(key, value)   // chrome.storage.session
 //   debuggerAttach(tabId) / debuggerDetach(tabId)
 //   debuggerSend(tabId, method, params) -> CDP result (debugger.js)
@@ -23,6 +23,13 @@ import { DebuggerSessions } from './debugger.js';
 const TABS_THROTTLE_MS = 500;
 const NAV_SOFT_TIMEOUT_MS = 5_000;
 const PAGE_KINDS = new Set(['transcript', 'activity', 'navigated']);
+// SW-side page-event rate limit (protocol §5): the real observer already
+// coalesces to one sample per 200 ms, so legitimate events arrive at
+// most ~5/s per tab; anything faster is a page script forging the
+// postMessage bridge. Leading edge passes, the rest merge into one
+// trailing event per window (highest-priority kind wins).
+const PAGE_EVENT_MIN_INTERVAL_MS = 200;
+const PAGE_KIND_PRIORITY = { activity: 1, transcript: 2, navigated: 3 };
 
 export class TabManager {
   constructor(adapter, opts = {}) {
@@ -30,6 +37,7 @@ export class TabManager {
     this.sendEvent = opts.sendEvent || (() => false);
     this.log = opts.log || (() => {});
     this.timers = opts.timers || { setTimeout, clearTimeout };
+    this.now = opts.now || Date.now;
     this.claims = new Map(); // site -> tabId (persisted as abClaims)
     this.marks = {}; // abTabs mirror: { [tabId]: {site,url} }
     this.stateLoading = null; // cached load promise (marks + claims)
@@ -38,6 +46,13 @@ export class TabManager {
     this.tabsTimer = null;
     this.recentNav = new Map(); // tabId -> {url, at} dedupe onUpdated/onCommitted
     this.observerTabs = new Map(); // tabId -> url last injected (stage 4, §5)
+    // Fresh per SW lifetime: seeded into both page worlds on injection
+    // so a new SW/extension generation replaces an orphaned bridge/
+    // observer instead of being blocked by its guard (page-bridge.js).
+    this.observerGeneration = opts.observerGeneration
+      || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    this.observerQueues = new Map(); // tabId -> tail promise (inject/stop serialisation)
+    this.pageEventGates = new Map(); // tabId -> {lastAt, pendingKind, timer}
     this.debugger = new DebuggerSessions(adapter, {
       sendEvent: this.sendEvent,
       log: this.log,
@@ -132,26 +147,87 @@ export class TabManager {
   // event); a document commit forces re-injection because the document —
   // and the observer with it — was replaced even when the URL is unchanged
   // (reload). After an SW restart the map is empty, so the re-claim
-  // re-injects and the in-page guard dedupes.
-  async ensureObserver(tabId, url, { force = false } = {}) {
-    if (!force && url && this.observerTabs.get(tabId) === url) return true;
-    try {
-      await this.adapter.injectObserver(tabId);
-    } catch (e) {
-      this.log(`观察器注入失败 tab ${tabId}：${e.message}`);
-      return false;
-    }
-    if (url) this.observerTabs.set(tabId, url);
-    return true;
+  // re-injects with a fresh generation, replacing any orphaned bridge.
+  //
+  // Inject/stop/forget for one tab are serialised on a per-tab queue, in
+  // invocation order (the enqueue itself is synchronous, so call order is
+  // queue order): an inject that lands after a stop would otherwise leak
+  // a live observer into a tab whose claim just ended, and a stop racing
+  // an in-flight inject could be overwritten by the inject completing
+  // after it. The claim is also re-checked when the queued inject
+  // actually runs — a commit handler that checked the claim before a
+  // release must not install into the now non-claim tab.
+  enqueueObserver(tabId, op) {
+    const prev = this.observerQueues.get(tabId) || Promise.resolve();
+    const run = prev.then(op, op);
+    const tail = run.catch(() => {});
+    this.observerQueues.set(tabId, tail);
+    tail.then(() => {
+      if (this.observerQueues.get(tabId) === tail) this.observerQueues.delete(tabId);
+    });
+    return run;
   }
 
-  async stopObserver(tabId) {
-    this.observerTabs.delete(tabId);
-    try {
-      await this.adapter.stopObserver(tabId);
-    } catch {
-      // No bridge listening: document already replaced or tab gone, which
-      // means the observer is gone too.
+  ensureObserver(tabId, url, { force = false } = {}) {
+    return this.enqueueObserver(tabId, async () => {
+      await this.loadState();
+      if (![...this.claims.values()].includes(tabId)) {
+        // Claim ended (or never was) before this inject ran: never leak
+        // an observer into a non-claim tab. If one is recorded as
+        // installed there, stop it rather than just forgetting it.
+        if (this.observerTabs.delete(tabId)) {
+          await this.adapter.stopObserver(tabId).catch(() => {});
+        }
+        return false;
+      }
+      if (!force && url && this.observerTabs.get(tabId) === url) return true;
+      try {
+        await this.adapter.injectObserver(tabId, this.observerGeneration);
+      } catch (e) {
+        // Delete any previous record: a failed (forced) re-injection
+        // must not leave status reporting the observer installed, and
+        // must not let the same-URL skip block the next re-claim retry.
+        this.observerTabs.delete(tabId);
+        this.log(`观察器注入失败 tab ${tabId}：${e.message}`);
+        return false;
+      }
+      // If the claim ended while injection was in flight, its stop/
+      // forget is queued behind this op and cleans up after us.
+      this.observerTabs.set(tabId, url || '');
+      return true;
+    });
+  }
+
+  stopObserver(tabId) {
+    return this.enqueueObserver(tabId, async () => {
+      this.cancelPendingPageEvent(tabId);
+      this.observerTabs.delete(tabId);
+      try {
+        await this.adapter.stopObserver(tabId);
+      } catch {
+        // No bridge listening: document already replaced or tab gone,
+        // which means the observer is gone too.
+      }
+    });
+  }
+
+  // Tab closing/gone: no stop message to send, but the record delete
+  // still queues behind any in-flight inject so the inject completing
+  // afterwards cannot resurrect the record.
+  forgetObserver(tabId) {
+    return this.enqueueObserver(tabId, async () => {
+      this.cancelPendingPageEvent(tabId);
+      this.observerTabs.delete(tabId);
+    });
+  }
+
+  cancelPendingPageEvent(tabId) {
+    const gate = this.pageEventGates.get(tabId);
+    if (!gate) return;
+    gate.pendingKind = null;
+    if (gate.timer != null) {
+      this.timers.clearTimeout(gate.timer);
+      gate.timer = null;
     }
   }
 
@@ -160,8 +236,47 @@ export class TabManager {
   // family name of that claim (protocol §5); anything else — a tab whose
   // claim just ended, a forged kind — is dropped. When the hub connection
   // is down sendEvent returns false and the event is dropped, not queued.
+  //
+  // Rate limit/merge first, synchronously, before any await: a page
+  // script flooding forged postMessages must not pin the SW with
+  // loadState/send churn or flood the hub. The leading event in each
+  // 200 ms window reserves the slot immediately (so a same-tick flood
+  // cannot all slip past an async check); further events merge into a
+  // single trailing event (highest-priority kind) at the window edge,
+  // re-validated against the claim when it fires. Coalesced events
+  // return false (not sent yet); the trailing send is the delivery.
   async onPageEvent(tabId, kind) {
     if (!PAGE_KINDS.has(kind)) return false;
+    const now = this.now();
+    let gate = this.pageEventGates.get(tabId);
+    if (!gate) {
+      gate = { lastAt: -Infinity, pendingKind: null, timer: null };
+      this.pageEventGates.set(tabId, gate);
+    }
+    if (now - gate.lastAt < PAGE_EVENT_MIN_INTERVAL_MS) {
+      if (!gate.pendingKind
+        || PAGE_KIND_PRIORITY[kind] > PAGE_KIND_PRIORITY[gate.pendingKind]) {
+        gate.pendingKind = kind;
+      }
+      if (gate.timer == null) {
+        const delay = PAGE_EVENT_MIN_INTERVAL_MS - (now - gate.lastAt);
+        gate.timer = this.timers.setTimeout(() => {
+          gate.timer = null;
+          const pending = gate.pendingKind;
+          gate.pendingKind = null;
+          if (!pending) return;
+          gate.lastAt = this.now();
+          this.flushPageEvent(tabId, pending)
+            .catch((e) => this.log(`page 事件转发失败：${e.message}`));
+        }, delay);
+      }
+      return false;
+    }
+    gate.lastAt = now;
+    return this.flushPageEvent(tabId, kind);
+  }
+
+  async flushPageEvent(tabId, kind) {
     await this.loadState();
     for (const [site, id] of this.claims) {
       if (id !== tabId) continue;
@@ -172,7 +287,7 @@ export class TabManager {
         // Drop the duplicate; only a navigation webNavigation somehow
         // missed reaches the hub through here.
         const recent = this.recentNav.get(tabId);
-        if (recent && Date.now() - recent.at < 1000) return false;
+        if (recent && this.now() - recent.at < 1000) return false;
       }
       return this.sendEvent('page', { site, kind });
     }
@@ -213,18 +328,22 @@ export class TabManager {
   // with the last marked URL. Used by close/close_tab/open-fresh, claim
   // switching, off-site navigation and vanished claim tabs alike.
   async dropClaim(site, tabId, { close = false, emitClosed = true, detachReason = 'release' } = {}) {
-    // Ending a claim ends its debugger session too (refs die with it, §6),
-    // and stops the page observer unless the tab itself is closing (§5).
-    await this.debugger.detachSite(site, detachReason);
-    if (!close) await this.stopObserver(tabId);
-    else this.observerTabs.delete(tabId);
     await this.loadState();
     const lastUrl = this.marks[String(tabId)]?.url || '';
+    // Clear claim and mark before detaching/stopping: a queued observer
+    // inject re-checking the claim then cannot install into this tab,
+    // prune cannot close the page mid-release (no mark), and the
+    // removeTab-triggered onTabRemoved cannot double-emit.
     if (this.claims.get(site) === tabId) {
       this.claims.delete(site);
       await this.saveClaims();
     }
     await this.unmark(tabId);
+    // Ending a claim ends its debugger session too (refs die with it, §6),
+    // and stops the page observer unless the tab itself is closing (§5).
+    await this.debugger.detachSite(site, detachReason);
+    if (!close) await this.stopObserver(tabId);
+    else await this.forgetObserver(tabId);
     if (close) {
       await this.adapter.removeTab(tabId).catch(() => {});
     } else {
@@ -273,7 +392,9 @@ export class TabManager {
   // Called by the adapter glue for tab lifecycle changes. Returns nothing;
   // claim-tab close/navigation also emits the `tab` event (§5).
   async onTabRemoved(tabId) {
-    this.observerTabs.delete(tabId);
+    await this.forgetObserver(tabId);
+    this.cancelPendingPageEvent(tabId);
+    this.pageEventGates.delete(tabId);
     await this.loadState();
     let wasClaim = false;
     for (const [site, id] of [...this.claims]) {
@@ -289,7 +410,7 @@ export class TabManager {
   async onTabNavigated(tabId, url, { sameDocument = false } = {}) {
     // tabs.onUpdated and webNavigation.onCommitted both report the same
     // document navigation; emit one `tab` event for it.
-    const now = Date.now();
+    const now = this.now();
     const recent = this.recentNav.get(tabId);
     if (recent && recent.url === url && now - recent.at < 1000) {
       this.scheduleTabs();

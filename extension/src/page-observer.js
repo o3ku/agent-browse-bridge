@@ -3,15 +3,29 @@
 // Injected programmatically by the service worker into the claim tab only
 // (chrome-adapter injectObserver) — deliberately NOT a manifest content
 // script, so non-claim muse/hark tabs never run it. Re-injected on every
-// document commit (webNavigation.onCommitted); the in-page guard makes a
-// repeat injection into the same document a no-op.
+// document commit (webNavigation.onCommitted).
+//
+// Generation: the SW seeds window.__abPageGeneration (a fresh token per
+// SW lifetime) into this world immediately before injecting this file,
+// mirroring the ISOLATED bridge. Same generation re-injection is a
+// no-op; a different generation replaces the previous observer (e.g.
+// the one orphaned by an extension reload, whose guard used to block
+// the new bridge/observer pair while status reported it installed).
+// Replacement inherits the old fingerprint baseline and schedules a
+// sample, so a change that landed during the swap still fires instead
+// of being absorbed into a fresh baseline — page events do not gap.
+// The adapter verifies this world's installed generation afterwards.
 //
 // Fingerprint gating + 200 ms coalescing are ported from the removed CDP
 // driver's OBSERVER_JS (v0.3.65, eb30615): a MutationObserver schedules one
 // fingerprint sample 200 ms after the first mutation of a burst (further
 // mutations in the window coalesce into that sample; a fixed window rather
 // than a resetting trailing timer so continuous token streaming cannot
-// starve the event). An event is posted only when the fingerprint changed:
+// starve the event). Attributes are observed too (aria-label/disabled
+// only, to bound mutation volume): a Send button relabelled Stop in
+// place, or an ask button becoming enabled, mutates no child list and
+// no text, and used to be missed entirely. An event is posted only when
+// the fingerprint changed:
 //
 //   msg  = message-row count | last row id | last row text length
 //   act  = stop/cancel button | typing/narration chip | Read… status |
@@ -28,17 +42,31 @@
 //
 // Stop: the bridge forwards {__abPageObserverStop:1} when the SW ends the
 // claim; the observer disconnects and clears its guard so a later re-claim
-// of the same tab can reinstall it. If the extension is reloaded the
-// observer is orphaned but harmless: a fresh bridge injected on re-claim
-// picks its posts up again, and the SW only forwards events from the
-// current claim tab.
+// of the same tab can reinstall it (fresh baseline: changes while stopped
+// do not fire).
 //
 // Classic script (no modules in injected files); tested under node:vm in
 // extension/test/mock-hub.mjs.
 (() => {
   const KEY = '__abPageObserver';
-  if (window[KEY] && !window[KEY].stopped) return; // already installed
-  const state = { stopped: false, timer: 0, obs: null, cur: null };
+  const generation = window.__abPageGeneration;
+  const existing = window[KEY];
+  if (existing && !existing.stopped && existing.generation === generation) {
+    return; // same SW generation already installed
+  }
+  let inherited = null;
+  if (existing && !existing.stopped) {
+    // Replace the previous generation, inheriting its baseline (see
+    // header). A pre-generation orphan has no stop(); its state object
+    // still exposes obs/timer, and marking it stopped makes its
+    // schedule/fire inert even if disconnect is unavailable.
+    inherited = existing.cur || null;
+    try { existing.stop?.(); } catch { /* orphan */ }
+    existing.stopped = true;
+    try { existing.obs?.disconnect?.(); } catch { /* orphan */ }
+    if (existing.timer) clearTimeout(existing.timer);
+  }
+  const state = { stopped: false, generation, timer: 0, obs: null, cur: null, stop: null };
   window[KEY] = state;
 
   const fingerprint = () => {
@@ -56,7 +84,7 @@
           || last.getAttribute('data-bubble-id') || '')
           + '|' + (last.textContent || '').length
         : '');
-    const stop = [...document.querySelectorAll('button')].some((b) =>
+    const stopBtn = [...document.querySelectorAll('button')].some((b) =>
       /^(stop|cancel)/i.test((b.getAttribute('aria-label') || b.textContent || '').trim()));
     const typing = !!document.querySelector(
       '[data-testid="hatch-chat-typing-indicator"], [data-pel-impression^="status_"], '
@@ -69,12 +97,12 @@
     const ask = [...document.querySelectorAll('[data-entry-kind="ask"], [data-entry-kind="window"]')]
       .some((row) => [...row.querySelectorAll('button')]
         .some((b) => !b.disabled && (b.getAttribute('aria-label') || b.textContent || '').trim()));
-    return { msg, act: [stop, typing, read, ask].join('|'), path: location.pathname };
+    return { msg, act: [stopBtn, typing, read, ask].join('|'), path: location.pathname };
   };
 
   const fire = () => {
     state.timer = 0;
-    if (state.stopped) return;
+    if (state.stopped || window[KEY] !== state) return;
     const next = fingerprint();
     const kind = next.path !== state.cur.path ? 'navigated'
       : next.msg !== state.cur.msg ? 'transcript'
@@ -96,6 +124,7 @@
     window.removeEventListener('message', onMessage);
     window.removeEventListener('popstate', schedule);
   };
+  state.stop = stop;
 
   const onMessage = (event) => {
     if (event.source === window && event.origin === location.origin
@@ -105,7 +134,7 @@
   // Back/forward SPA navigation may not mutate immediately; sample anyway.
   window.addEventListener('popstate', schedule);
 
-  state.cur = fingerprint();
+  state.cur = inherited || fingerprint();
   state.obs = new MutationObserver(schedule);
   const start = () => {
     if (!state.stopped && document.documentElement) {
@@ -113,9 +142,16 @@
         childList: true,
         subtree: true,
         characterData: true,
+        // In-place Send->Stop relabel / ask enable: no childList or
+        // characterData mutation, attribute only.
+        attributes: true,
+        attributeFilter: ['aria-label', 'disabled'],
       });
     }
   };
   if (document.documentElement) start();
   else document.addEventListener('DOMContentLoaded', start, { once: true });
+  // Inherited baseline: sample once so a delta accumulated across the
+  // generation swap fires instead of being absorbed.
+  if (inherited) schedule();
 })();

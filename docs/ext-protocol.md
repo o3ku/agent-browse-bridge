@@ -139,7 +139,7 @@
 | `tab` | `{site, tabId, change: "closed" \| "navigated", url}` | claim 的 tab 发生**任何**文档级导航（含 hub 发起的 `navigate`/`reload`、用户点链接）→ `navigated`（`url` 必填）；关闭 → `closed`（`url` 为该 tab 最后记录的 URL）；claim 被换页/导航站外/`close`/`close_tab`/`open fresh` 结束 claim 时同样发 `closed`。hub 收到 `navigated` 时同时发 `bus.page_event(<站点键>, "navigated")`。`site` 为族名 |
 | `attach` | `{site, attached: bool, reason?}` | debugger attach/detach 状态变化；`reason ∈ idle_detach \| devtools \| canceled_by_user \| tab_gone \| release`。`site` 为族名 |
 
-观察器装在 MAIN 世界（复用 OBSERVER_JS 指纹门控 + 节流），经 `postMessage`/`CustomEvent` 交给 ISOLATED 世界脚本再 `runtime.sendMessage` 到 SW（MAIN 世界没有 `chrome.runtime`，CDP 的 `addBinding` 传输不能复用）；SW 不在线时丢弃不缓存。
+观察器装在 MAIN 世界（复用 OBSERVER_JS 指纹门控 + 节流，另观察 `aria-label`/`disabled` 属性变化），经 `postMessage`/`CustomEvent` 交给 ISOLATED 世界脚本再 `runtime.sendMessage` 到 SW（MAIN 世界没有 `chrome.runtime`，CDP 的 `addBinding` 传输不能复用）；SW 不在线时丢弃不缓存。SW 对 `page` 事件按 tab 限流合并：200 ms 窗口内首个直发、其余合并为一个尾沿事件（kind 优先级 navigated > transcript > activity），页面脚本伪造 postMessage 洪泛不能钉住 SW/hub；hub 收到 `page` 本就是重读状态的提示，合并无损。
 
 hub → 扩展的事件只有 `ping`（§7）；其余 hub 主动动作都走请求，以便拿到确认。
 

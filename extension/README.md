@@ -29,12 +29,17 @@ navigate/reload、status。
 事件上报；DevTools 占用 claim 页时这些方法回 `debugger_busy`，关闭
 DevTools 后重试（eval 不受影响）。
 阶段 4（页面事件观察器）：MAIN 世界观察器（`src/page-observer.js`，
-指纹门控 + 200 ms 合并，源自已移除 CDP 驱动的 OBSERVER_JS）经 ISOLATED
+指纹门控 + 200 ms 合并，源自已移除 CDP 驱动的 OBSERVER_JS；另观察
+`aria-label`/`disabled` 属性变化，Send→Stop、ask 启用不漏报）经 ISOLATED
 桥（`src/page-bridge.js`）把 `page` 事件（transcript/activity/navigated，
 只报「变了」不带内容）送到 SW 转发 hub。观察器由 SW 程序化注入、**只进
 claim tab**（非 manifest content script，非 claim 页不注入），文档导航
-提交后重注入，claim 结束时停止；SW/hub 离线时事件直接丢弃不排队，hub
-轮询校准兜底。注入状态见 `status.observerSites`。
+提交后重注入，claim 结束时停止；注入/停止按 tab 串行，SW 每代的
+generation token 种入两世界，新代替换扩展重载后的孤儿桥/观察器（继承
+指纹基线，事件不断流）且注入后校验两世界确实装上。SW 侧对 `page`
+事件限流合并（200 ms 窗口，伪造 postMessage 洪泛不钉 SW/hub）；
+SW/hub 离线时事件直接丢弃不排队，hub 轮询校准兜底。注入状态见
+`status.observerSites`（注入失败不假报）。
 
 ## 测试
 

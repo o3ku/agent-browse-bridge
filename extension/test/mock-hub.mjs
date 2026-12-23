@@ -198,7 +198,11 @@ class FakeAdapter {
     // Page-event observer injection (stage 4).
     this.injectCalls = []; // tabIds, in order
     this.stopCalls = [];
+    this.observerOps = []; // ['inject'|'stop', tabId] start order
+    this.injectGenerations = [];
     this.injectError = null;
+    this.injectGate = null; // optional promise gating inject IPC
+    this.stopGate = null; // optional promise gating stop IPC
     // Fake chrome.debugger state (stage 3).
     this.dbgAttached = new Set();
     this.dbgCalls = []; // [method, params]
@@ -258,12 +262,17 @@ class FakeAdapter {
     }
   }
   async restoreWindow() {}
-  async injectObserver(tabId) {
+  async injectObserver(tabId, generation) {
     this.injectCalls.push(tabId);
+    this.observerOps.push(['inject', tabId]);
+    this.injectGenerations.push(generation);
+    if (this.injectGate) await this.injectGate;
     if (this.injectError) throw this.injectError;
   }
   async stopObserver(tabId) {
     this.stopCalls.push(tabId);
+    this.observerOps.push(['stop', tabId]);
+    if (this.stopGate) await this.stopGate;
     if (this.stopError) throw this.stopError;
   }
   async executeScript(tabId, expression) {
@@ -383,6 +392,7 @@ function makeExtension({ hub, adapter, config, timers, now, logs }) {
   const tabs = new TabManager(adapter, {
     sendEvent: (event, params) => connection.sendEvent(event, params),
     timers,
+    now: now || (() => timers.now),
     log: (m) => logs?.push(m),
   });
   const connection = new HubConnection({
@@ -1391,9 +1401,10 @@ function makeObserverPage(timers) {
   };
   const win = fakeWindow('https://muse.ai', '/thread/1');
   let mutationCb = null;
+  const observeOpts = [];
   class FakeMutationObserver {
     constructor(cb) { mutationCb = cb; }
-    observe() {}
+    observe(target, opts) { observeOpts.push(opts); }
     disconnect() { mutationCb = null; }
   }
   const sandbox = {
@@ -1407,7 +1418,12 @@ function makeObserverPage(timers) {
   return {
     page,
     win,
-    install: () => loadPageScript('page-observer.js', sandbox),
+    observeOpts,
+    // Mirrors the adapter: seed the generation, then inject the file.
+    install: (generation) => {
+      if (generation !== undefined) win.__abPageGeneration = generation;
+      loadPageScript('page-observer.js', sandbox);
+    },
     mutate: () => mutationCb?.(),
     kinds: () => win.posts.map(([data]) => data.kind),
     stop: () => win.dispatch('message', {
@@ -1574,6 +1590,7 @@ await test('observer lifecycle: claim-only inject, commit re-inject, switch/rele
   const tabs = new TabManager(adapter, {
     sendEvent: (event, params) => { events.push({ event, params }); return true; },
     timers,
+    now: () => timers.now,
   });
   const pageEvents = () => events.filter((e) => e.event === 'page').map((e) => e.params);
 
@@ -1605,7 +1622,11 @@ await test('observer lifecycle: claim-only inject, commit re-inject, switch/rele
   assert.deepEqual(adapter.stopCalls, [71]);
   assert.deepEqual(adapter.injectCalls, [71, 71, 72]);
   assert.equal(await tabs.onPageEvent(71, 'transcript'), false);
-  assert.equal(await tabs.onPageEvent(72, 'activity'), true);
+  // Tab 72's earlier non-claim event reserved its rate-limit slot, so
+  // this legitimate event merges into the trailing edge instead of
+  // sending immediately — delivered at the window edge, not lost.
+  assert.equal(await tabs.onPageEvent(72, 'activity'), false, 'coalesced by rate limit');
+  await timers.advance(200);
   assert.deepEqual(pageEvents().at(-1), { site: 'muse', kind: 'activity' });
 
   // Release stops the observer too.
@@ -1658,9 +1679,18 @@ await test('page events dropped while hub disconnected, never queued', async () 
 await test('chrome adapter: observer injection order/worlds, stop message', async () => {
   const scriptCalls = [];
   const messageCalls = [];
+  // Run the adapter's seed/verify funcs for real against a fake window
+  // holding installed bridge/observer states of generation gen-1.
+  globalThis.window = {
+    __abPageBridge: { stopped: false, generation: 'gen-1' },
+    __abPageObserver: { stopped: false, generation: 'gen-1' },
+  };
   globalThis.chrome = {
     scripting: {
-      executeScript: async (opts) => { scriptCalls.push(opts); return [{ result: null }]; },
+      executeScript: async (opts) => {
+        scriptCalls.push(opts);
+        return [{ result: opts.func ? opts.func(...opts.args) : null }];
+      },
     },
     tabs: {
       sendMessage: async (tabId, msg) => { messageCalls.push([tabId, msg]); },
@@ -1668,16 +1698,251 @@ await test('chrome adapter: observer injection order/worlds, stop message', asyn
   };
   try {
     const adapter = createChromeAdapter();
-    await adapter.injectObserver(7);
-    assert.deepEqual(scriptCalls, [
-      { target: { tabId: 7 }, world: 'ISOLATED', files: ['src/page-bridge.js'] },
-      { target: { tabId: 7 }, world: 'MAIN', files: ['src/page-observer.js'] },
-    ], 'bridge first, then MAIN observer');
+    await adapter.injectObserver(7, 'gen-1');
+    assert.deepEqual(
+      scriptCalls.map((c) => [c.target.tabId, c.world, c.files?.[0] || 'func', c.args || null]),
+      [
+        [7, 'ISOLATED', 'func', ['gen-1']], // seed generation
+        [7, 'ISOLATED', 'src/page-bridge.js', null],
+        [7, 'MAIN', 'func', ['gen-1']], // seed generation
+        [7, 'MAIN', 'src/page-observer.js', null],
+        [7, 'ISOLATED', 'func', ['__abPageBridge', 'gen-1']], // verify
+        [7, 'MAIN', 'func', ['__abPageObserver', 'gen-1']], // verify
+      ],
+      'seed+bridge, seed+observer, then verify both worlds',
+    );
+    assert.equal(globalThis.window.__abPageGeneration, 'gen-1', 'seed func ran');
+
+    // A world that did not actually install this generation (orphan
+    // guard no-op, stopped state) rejects instead of false-reporting.
+    globalThis.window.__abPageObserver = { stopped: false, generation: 'gen-0' };
+    await assert.rejects(adapter.injectObserver(7, 'gen-1'), /did not install \(MAIN\)/);
+    globalThis.window.__abPageBridge = { stopped: true, generation: 'gen-1' };
+    await assert.rejects(adapter.injectObserver(7, 'gen-1'), /did not install \(ISOLATED\)/);
+
     await adapter.stopObserver(7);
     assert.deepEqual(messageCalls, [[7, { type: 'ab-observer-stop' }]]);
   } finally {
     delete globalThis.chrome;
+    delete globalThis.window;
   }
+});
+
+await test('observer/bridge generation: orphan replaced, baseline inherited, attributes', async () => {
+  // Observer: a new generation replaces the old and inherits its
+  // fingerprint baseline, so a delta accumulated across the swap fires
+  // instead of being absorbed into a fresh baseline.
+  const timers = new FakeTimers();
+  const obs = makeObserverPage(timers);
+  obs.install('gen-1');
+  assert.equal(obs.observeOpts[0].attributes, true, 'attributes observed');
+  assert.deepEqual([...obs.observeOpts[0].attributeFilter], ['aria-label', 'disabled']);
+  obs.page.messages[0].text = 'hello, longer while orphaned';
+  obs.install('gen-2');
+  await timers.advance(200);
+  assert.deepEqual(obs.kinds(), ['transcript'], 'delta across generation swap not lost');
+  // Same generation repeat injection is still a no-op (one observer).
+  obs.install('gen-2');
+  obs.page.messages[0].text += ' more';
+  obs.mutate();
+  await timers.advance(200);
+  assert.equal(obs.kinds().length, 2);
+  // Send -> Stop is an aria-label attribute change only.
+  obs.page.buttons = [{ label: 'Stop generating', disabled: false }];
+  obs.mutate();
+  await timers.advance(200);
+  assert.equal(obs.kinds().at(-1), 'activity', 'Send->Stop relabel reported');
+  // Ask button disabled -> enabled is a disabled attribute change only.
+  obs.page.buttons = [{ label: 'Send', disabled: false }];
+  obs.page.askButtons = [{ label: 'Allow', disabled: true }];
+  obs.mutate();
+  await timers.advance(200);
+  obs.page.askButtons = [{ label: 'Allow', disabled: false }];
+  obs.mutate();
+  await timers.advance(200);
+  assert.deepEqual(obs.kinds().slice(-2), ['activity', 'activity'], 'ask enable reported');
+
+  // Pre-generation orphan observer shape ({stopped,timer,obs,cur}, no
+  // stop()/generation): replaced, disconnected, baseline inherited.
+  const timers2 = new FakeTimers();
+  const obs2 = makeObserverPage(timers2);
+  let disconnected = false;
+  obs2.win.__abPageObserver = {
+    stopped: false,
+    timer: 0,
+    obs: { disconnect() { disconnected = true; } },
+    cur: { msg: '1|m1|5', act: 'false|false|false|false', path: '/thread/1' },
+  };
+  obs2.page.messages[0].text = 'changed under the orphan';
+  obs2.install('gen-9');
+  assert.equal(disconnected, true, 'orphan observer disconnected');
+  assert.equal(obs2.win.__abPageObserver.generation, 'gen-9');
+  await timers2.advance(200);
+  assert.deepEqual(obs2.kinds(), ['transcript']);
+
+  // Bridge: new generation replaces the old without stopping the MAIN
+  // observer (no stop post), and only the new bridge forwards.
+  const makeBridge = () => {
+    const win = fakeWindow('https://hark.com', '/chat');
+    const sent = [];
+    let runtimeListener = null;
+    let sendImpl = async (msg) => { sent.push(msg); };
+    const sandbox = {
+      window: win,
+      location: win.location,
+      chrome: {
+        runtime: {
+          sendMessage: (msg) => sendImpl(msg),
+          onMessage: {
+            addListener: (fn) => { runtimeListener = fn; },
+            removeListener: (fn) => { if (runtimeListener === fn) runtimeListener = null; },
+          },
+        },
+      },
+    };
+    return {
+      win,
+      sent,
+      install: (generation) => {
+        win.__abPageGeneration = generation;
+        loadPageScript('page-bridge.js', sandbox);
+      },
+      post: (kind) => win.dispatch('message', {
+        source: win, origin: 'https://hark.com', data: { __abPageEvent: 1, kind },
+      }),
+      setSend: (fn) => { sendImpl = fn; },
+      runtime: (msg) => runtimeListener?.(msg),
+    };
+  };
+  const bridge = makeBridge();
+  bridge.install('gen-1');
+  bridge.post('transcript');
+  assert.equal(bridge.sent.length, 1);
+  // Extension reload: old context dead; replacement happens before the
+  // next event, so nothing is lost to the orphan.
+  bridge.setSend(() => { throw new Error('Extension context invalidated'); });
+  bridge.install('gen-2');
+  assert.deepEqual(bridge.win.posts, [], 'replacement does not stop the observer');
+  bridge.setSend(async (msg) => { bridge.sent.push(msg); });
+  bridge.post('activity');
+  assert.equal(bridge.sent.length, 2, 'only the new bridge forwards, exactly once');
+  assert.equal(bridge.sent[1].kind, 'activity');
+  bridge.runtime({ type: 'ab-observer-stop' });
+  assert.equal(bridge.win.posts.at(-1)[0].__abPageObserverStop, 1);
+  bridge.post('transcript');
+  assert.equal(bridge.sent.length, 2, 'stopped new bridge stays silent');
+
+  // Pre-generation orphan bridge shape ({stopped} only, listener reads
+  // the shared state object): marking it stopped makes it inert.
+  const orphan = makeBridge();
+  const orphanState = { stopped: false };
+  orphan.win.__abPageBridge = orphanState;
+  orphan.win.addEventListener('message', (e) => {
+    if (!orphanState.stopped && e.data?.__abPageEvent === 1) orphan.sent.push('orphan');
+  });
+  orphan.install('gen-9');
+  assert.equal(orphanState.stopped, true, 'orphan bridge marked stopped');
+  orphan.post('transcript');
+  assert.equal(orphan.sent.length, 1);
+  assert.equal(orphan.sent[0].kind, 'transcript', 'new bridge forwards, orphan does not');
+});
+
+await test('observer concurrency: force-fail retry, inject/stop serialised, flood merged', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([
+    { id: 91, url: 'https://muse.ai/thread/a' },
+    { id: 92, url: 'https://muse.ai/thread/b' },
+  ]);
+  const events = [];
+  const tabs = new TabManager(adapter, {
+    sendEvent: (event, params) => { events.push({ event, params }); return true; },
+    timers,
+    now: () => timers.now,
+    observerGeneration: 'gen-test',
+  });
+  const pageEvents = () => events.filter((e) => e.event === 'page').map((e) => e.params);
+  const url = 'https://muse.ai/thread/a';
+
+  await tabs.claim({ site: 'muse', tabId: 91 });
+  assert.deepEqual(adapter.injectGenerations, ['gen-test'], 'generation seeded via adapter');
+  assert.deepEqual((await tabs.status()).observerSites, ['muse']);
+
+  // Forced re-injection failure deletes the record: status must not
+  // false-report, and the idempotent re-claim must retry (not skip on
+  // the stale same-URL record).
+  adapter.injectError = new Error('document replaced mid-inject');
+  await tabs.onDocumentCommitted(91, url);
+  assert.deepEqual((await tabs.status()).observerSites, [], 'failed force-inject: no false positive');
+  adapter.injectError = null;
+  const injectsBeforeRetry = adapter.injectCalls.length;
+  await tabs.claim({ site: 'muse', tabId: 91 });
+  assert.equal(adapter.injectCalls.length, injectsBeforeRetry + 1, 're-claim retries injection');
+  assert.deepEqual((await tabs.status()).observerSites, ['muse']);
+
+  // Inject in flight -> release: the stop queues behind the inject and
+  // runs after it, so the completed inject cannot leak past the release.
+  let releaseInject;
+  adapter.injectGate = new Promise((r) => { releaseInject = r; });
+  const commit = tabs.onDocumentCommitted(91, url);
+  await flush();
+  assert.deepEqual(adapter.observerOps.at(-1), ['inject', 91], 'force inject started');
+  const release = tabs.release({ site: 'muse' });
+  await flush();
+  assert.ok(!adapter.stopCalls.includes(91), 'stop waits for the in-flight inject');
+  adapter.injectGate = null;
+  releaseInject();
+  await commit;
+  await release;
+  assert.deepEqual(adapter.observerOps.slice(-2), [['inject', 91], ['stop', 91]]);
+  assert.deepEqual((await tabs.status()).observerSites, []);
+  assert.equal(tabs.claimedTabId('muse'), null);
+
+  // Stop in flight -> stale inject (commit handler that checked the
+  // claim before the release): queues behind the stop, then refuses
+  // because the claim is gone. No observer leaks into the non-claim tab.
+  await tabs.claim({ site: 'muse', tabId: 91 });
+  let releaseStop;
+  adapter.stopGate = new Promise((r) => { releaseStop = r; });
+  const release2 = tabs.release({ site: 'muse' });
+  await flush();
+  assert.deepEqual(adapter.observerOps.at(-1), ['stop', 91], 'stop started');
+  const injectsBeforeStale = adapter.injectCalls.length;
+  const stale = tabs.ensureObserver(91, url, { force: true });
+  await flush();
+  assert.equal(adapter.injectCalls.length, injectsBeforeStale, 'inject waits for the in-flight stop');
+  adapter.stopGate = null;
+  releaseStop();
+  await release2;
+  assert.equal(await stale, false, 'stale inject refuses after claim ended');
+  assert.equal(adapter.injectCalls.length, injectsBeforeStale, 'no injection into non-claim tab');
+  assert.deepEqual((await tabs.status()).observerSites, []);
+
+  // Forged-event flood: 100 events in one tick -> one leading send,
+  // one merged trailing send (highest-priority kind), nothing more.
+  await tabs.claim({ site: 'muse', tabId: 91 });
+  await timers.advance(1000); // clear the navigated dedupe window
+  const pageBeforeFlood = pageEvents().length;
+  const kinds = ['navigated', 'transcript', 'activity'];
+  const results = await Promise.all(Array.from(
+    { length: 100 },
+    (_, i) => tabs.onPageEvent(91, kinds[i % 3]),
+  ));
+  assert.equal(results.filter(Boolean).length, 1, 'only the leading event sends immediately');
+  assert.equal(pageEvents().length, pageBeforeFlood + 1);
+  await timers.advance(200);
+  assert.equal(pageEvents().length, pageBeforeFlood + 2, 'flood merges into one trailing event');
+  assert.deepEqual(pageEvents().at(-1), { site: 'muse', kind: 'navigated' },
+    'highest-priority kind wins the merge');
+  await timers.advance(1000);
+  assert.equal(pageEvents().length, pageBeforeFlood + 2, 'no further sends');
+
+  // A pending merged event is cancelled when the claim ends.
+  assert.equal(await tabs.onPageEvent(91, 'transcript'), true);
+  const pageBeforeRelease = pageEvents().length;
+  for (let i = 0; i < 10; i += 1) await tabs.onPageEvent(91, 'activity');
+  await tabs.release({ site: 'muse' });
+  await timers.advance(1000);
+  assert.equal(pageEvents().length, pageBeforeRelease, 'pending event cancelled on release');
 });
 
 await test('PR #7 review: detach race, attaching detach, reconcile, markers', async () => {
