@@ -7,7 +7,7 @@
 - **分发**：不走商店。扩展随 Release zip 分发，load-unpacked 安装；主支持 **Edge + Vivaldi**。manifest 固定 `key`，使扩展 ID 不随解压/安装目录变化——否则换目录重装即换 ID，`storage.local` 里的令牌/地址丢失。
 - **debugger 不长占**：按需 attach + 空闲 5–10 s 超时 detach（扩展侧计时，hub 在 `welcome.policy` 下发策略；空闲定义见 §6）；一次发送流程（snapshot→click→fill）共用一次 attach。`eval` / `navigate` / 事件观察不走 debugger。
 - **不做广播式自动发现**：不扫端口、不 mDNS。扩展默认连 `ws://127.0.0.1:3220/api/ext`；配对链接带实际地址（hub 改过端口也不怕），options 页填一次存 `chrome.storage.local`，之后自动连接 + 断线重连。hub 侧靠连接注册表发现浏览器。
-- **配对**：配对码 = 链接里的 `rand_hex(32)` 长期密钥，**不做** 6 位一次性码（10^6 需限速且多一跳）；链接形如 `http://127.0.0.1:3220/#pair=<key>`，options 页粘贴即存（issue #4 验收 1 的「一次性配对码」按此取舍实现）。每浏览器一把独立密钥，可单独吊销。
+- **配对**：配对码 = 链接里的 `rand_hex(32)` 长期密钥，**不做** 6 位一次性码（10^6 需限速且多一跳）；链接形如 `http://127.0.0.1:3220/#pair=<key>`，options 页粘贴即存（issue #4 验收 1 的「一次性配对码」按此取舍实现）；配对链接主机只接受 loopback（`127.0.0.1` / `localhost` / `[::1]`），非 loopback 拒绝，防止粘贴远端链接把令牌发往远端。每浏览器一把独立密钥，可单独吊销。
 - **多浏览器**：每浏览器一条 WS 连接；hub 按（浏览器, 站点）分配 claim，`@后缀` 路由、无后缀走 `defaultBrowser`，与现有 `browser_id_for` 规则一致。单浏览器为主，`@` 路由次要。
 
 ## 1. 传输与帧格式
@@ -73,7 +73,7 @@
 - `open`：该（浏览器, 站点）已有 claim → 直接返回 `{tabId}`（no-op）。无 claim → 先在最新候选清单里按 URL 匹配，匹配到则 `claim` 它；否则 `chrome.tabs.create({url, active: active ?? false})`，**立即打标记并登记为该站点的 claim**（open 隐含 claim，避免与 `prune` 竞争）。`fresh: true` = 先关掉现有 claim 页再新建（`reopen` 语义，供 `require_layout`/`recover` 用）。`restoreWindow: true` 时另 `chrome.windows.update({state: "normal"})` 恢复最小化窗口，供 `require_layout` 用。
 - `close`：关掉当前 claim 页并清标记、清 claim。
 - `release`：hub 主动释放 claim（站点下线、切换浏览器等）；扩展清标记。
-- **标记**：扩展维护 `chrome.storage.session` 的 `abTabs: {<tabId>: {site, url}}`，在 `claim`/`open` 成功时写入，`release`/`close`/`tab closed` 时删除。`prune {site}` 只关 **id 在 `abTabs` 中、host 属于该站点、且不是该站点当前 claim** 的页；不在 `abTabs` 中的页无论 URL 一律不碰。Edge/Chrome 上 `open` 新建的页另放入 `agent-bridge` 标签组（随会话恢复保留），仅用于提示「上次遗留 N 页」，不作 prune 依据（Vivaldi 对标签组支持待实测）。会话恢复后 `abTabs` 为空 → 遗留页按用户页对待，由用户自行关闭。
+- **标记**：扩展维护 `chrome.storage.session` 的 `abTabs: {<tabId>: {site, url}}`，在 `claim`/`open` 成功时写入，`release`/`close`/`tab closed` 时删除。`prune {site}` 只关 **id 在 `abTabs` 中、host 属于该站点、且不是该站点当前 claim** 的页（当前 claim 同样持久化在 `storage.session` 的 `abClaims`，与 `abTabs` 同生命周期：SW 重启后 `prune` 先于重新 `claim` 到达也不能关掉上一连接的 claim 页）；不在 `abTabs` 中的页无论 URL 一律不碰。Edge/Chrome 上 `open` 新建的页另放入 `agent-bridge` 标签组（随会话恢复保留），仅用于提示「上次遗留 N 页」，不作 prune 依据（Vivaldi 对标签组支持待实测）。会话恢复后 `abTabs` 为空 → 遗留页按用户页对待，由用户自行关闭。
 - **重启/重连后不依赖旧 tab id**：hub 用上一连接的最后 URL 在新清单里重新发现。tab id 只在单条连接生命周期内有效。
 - claim 的 tab 被关闭/导航到站外：扩展发 `tab` 事件（§5），hub 更新 claim 或重新分配；期间打到旧 tab 的原语请求回 `tab_gone` / `not_claimed`。
 
@@ -95,7 +95,7 @@
 | `press` | `{site, ref? \| selector?, key}` | `{}` | 30 s | **否** |
 | `fill` | `{site, ref? \| selector?, value, submit, force}` | `{}` | 60 s | **否**（含 submit 时） |
 | `upload` | `{site, files: [本机绝对路径…], selector?: "input[type=file]"}` | `{}` | 120 s | **否** |
-| `status` | `{}` | `{browserId, extVersion, tabs, attachedSites: ["muse"]}` | 5 s | 是 |
+| `status` | `{}` | `{browserId, extVersion, tabs, attachedSites: ["muse"], evalVia: {muse: "direct" \| "nonce"}}` | 5 s | 是 |
 | `open` | `{site, url, active?: bool, fresh?: bool, restoreWindow?: bool}` | `{tabId}` | 15 s | 是 |
 | `close` | `{site}` | `{}` | 5 s | 是 |
 | `close_tab` | `{tabId}`（仅 muse/hark host） | `{}` | 5 s | 是 |
@@ -105,7 +105,7 @@
 
 语义细节：
 
-- `eval` 走 `scripting.executeScript` MAIN world，不 attach。结果序列化：`undefined` → `null`；不可克隆（DOM 节点/函数）→ `eval_error`；返回 Promise 时等待其 settle。
+- `eval` 走 `scripting.executeScript` MAIN world，不 attach；`expression` 须为 **expression**（现有 page 脚本都是 IIFE）。先直接间接 eval；页面 CSP 无 `'unsafe-eval'`（muse.ai）时捕获 `EvalError` 后走 **nonce 注入兜底**：仍在 MAIN world 的静态注入函数里取 `document.querySelector('script[nonce]')?.nonce`，把表达式作带 nonce 的 inline `<script>` 正文插入（`'strict-dynamic'` 下合法），结果经 `window.__abR` 带回，Promise 同样等待 settle。不退 ISOLATED world（下载钩子须 patch 页面原型），不用 `Runtime.evaluate`。最近一次 eval 走的路径（`direct` / `nonce`）在 `status.evalVia` 按站点暴露。结果序列化：`undefined` → `null`；不可克隆（DOM 节点/函数）→ `eval_error`；页内抛错 → `eval_error`；scripting API 侧错误按 §9 分类（tab 消失 → `tab_gone`，frame 移除/丢弃 → `internal`）。
 - `navigate`：`chrome.tabs.update` 后，在该 tab `webNavigation.onCommitted`（frameId 0）或 `onHistoryStateUpdated`（同文档）时返回 `{url: 提交后的 URL}`；5 s 内未提交也返回当前 URL（soft）。`reload` 同理。
 - `click`：`ref` 或 `selector` **都是可信点击**（按需 attach → `DOM.scrollIntoViewIfNeeded` + `DOM.getBoxModel` + 视口/遮挡校验 + `Input.dispatchMouseEvent`；selector 先 `DOM.querySelector` 解析为 backendDOMNodeId）。DOM click 只作 CDP 失败时的兜底，且 result 标 `via: "dom"`。被遮挡/不可见 → `not_actionable`（§9）。`click` 因此在 §6 的 attach 列表内。
 - `press`：`key` 集合至少 `Enter, Escape, Tab, Shift+Tab, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, a-z, 0-9`，其它 → `invalid_params`。`ref`/`selector` 可解析则先 focus；`selector: "body"` 不 focus。
@@ -136,7 +136,7 @@
 | `pong` | `{}` | 回 hub 的 `ping`（§7），必须回 |
 | `page` | `{site, kind}`，`kind ∈ {"transcript"（消息行/指纹变化）, "activity"（活动芯片/状态变化）, "navigated"（文档级导航提交）}` | 观察器指纹变化；hub 转发 `bus.page_event(<站点键>, kind)` → SSE / fed-events。只报「变了」，不带页面内容 |
 | `tabs` | `{tabs: [{tabId, url, title, active, lastAccessed, marked}]}` | 候选清单（仅 muse.ai / hark.com 域名）；`marked` = 是否在 `abTabs`。hello 后必发；变化触发只认 `changeInfo.url` / `status === "complete"` / `onCreated` / `onRemoved` / `onActivated`，合并后 500 ms 尾沿发送，内容相同不发 |
-| `tab` | `{site, tabId, change: "closed" \| "navigated", url}` | claim 的 tab 发生**任何**文档级导航（含 hub 发起的 `navigate`/`reload`、用户点链接）→ `navigated`（`url` 必填）；关闭 → `closed`。hub 收到 `navigated` 时同时发 `bus.page_event(<站点键>, "navigated")`。`site` 为族名 |
+| `tab` | `{site, tabId, change: "closed" \| "navigated", url}` | claim 的 tab 发生**任何**文档级导航（含 hub 发起的 `navigate`/`reload`、用户点链接）→ `navigated`（`url` 必填）；关闭 → `closed`（`url` 为该 tab 最后记录的 URL）；claim 被换页/导航站外/`close`/`close_tab`/`open fresh` 结束 claim 时同样发 `closed`。hub 收到 `navigated` 时同时发 `bus.page_event(<站点键>, "navigated")`。`site` 为族名 |
 | `attach` | `{site, attached: bool, reason?}` | debugger attach/detach 状态变化；`reason ∈ idle_detach \| devtools \| canceled_by_user \| tab_gone \| release`。`site` 为族名 |
 
 观察器装在 MAIN 世界（复用 OBSERVER_JS 指纹门控 + 节流），经 `postMessage`/`CustomEvent` 交给 ISOLATED 世界脚本再 `runtime.sendMessage` 到 SW（MAIN 世界没有 `chrome.runtime`，CDP 的 `addBinding` 传输不能复用）；SW 不在线时丢弃不缓存。
@@ -201,7 +201,7 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 
 - **扩展独立令牌**：与控制台 token、远程访问密钥三者分离；每浏览器一把，复用远程访问密钥的生成/吊销 UX（控制台生成配对链接、options 页粘贴、可单独吊销，见 §0）。令牌只在 `hello` 首帧出现，不进 URL、不进日志；首次 hello 绑定 `browserId`（§2.5）。
 - **升级请求校验**：`/api/ext` 升级请求 `Origin` 必须是 `chrome-extension://<id>`，否则 403（§1）；`<id>` 由 manifest 固定 `key` 推导、严格比对，不接受任意扩展 origin。
-- **权限最小化**：`storage`、`tabs`、`scripting`、`debugger`、`webNavigation`、`alarms`；`host_permissions` 仅 `https://muse.ai/*`、`https://hark.com/*`——协议再通用也开不了别的站点。
+- **权限最小化**：`storage`、`tabs`、`scripting`、`debugger`、`tabGroups`、`webNavigation`、`alarms`（`debugger`/`tabGroups` 自首版即声明，避免阶段 3/5 更新新增权限时 load-unpacked 扩展被禁用等用户重新确认）；`host_permissions` 仅 `https://muse.ai/*`、`https://hark.com/*`——协议再通用也开不了别的站点。
 - **无新增暴露面**：不开 `--remote-debugging-port`、不建新 profile、本机不新增无鉴权端口；`/api/ext` 与控制台同端口、令牌鉴权。
 - **帧级防护**：帧上限非对称 1/16 MiB（§1）；握手前除 hello 外的帧直接断开；未知 method 拒绝；`browserId`/`site` 做字符集校验后再进日志与注册表。
 - 信任边界：持有扩展令牌的本机进程能驱动 muse/hark 标签页——与控制台 token 等价，严格小于 CDP 的「任何本机进程」。

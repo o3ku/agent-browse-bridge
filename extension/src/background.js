@@ -105,6 +105,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return false;
 });
 
+// Toolbar icon opens the pairing/options page (no popup by design).
+chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
+
 chrome.runtime.onInstalled.addListener(() => connection.ensureConnected());
 chrome.runtime.onStartup.addListener(() => connection.ensureConnected());
 

@@ -19,7 +19,9 @@ hark.com 标签页。通信合同见 [docs/ext-protocol.md](../docs/ext-protocol
 
 阶段 1+2（传输 + 只读面）：hello/welcome 握手、ping/pong 保活、退避重连、
 alarms 兜底、tabs 清单、claim/release/open/close/close_tab/prune、
-eval（MAIN world）、navigate/reload、status。
+eval（MAIN world，页面 CSP 拦截时 nonce 注入兜底，路径见 status.evalVia）、
+navigate/reload、status。manifest 已声明 `debugger`/`tabGroups` 权限
+（阶段 3/5 用，避免更新新增权限时扩展被禁用等重新确认）。
 `snapshot`/`click`/`press`/`fill`/`upload`（debugger 真实输入）是阶段 3，
 当前回 `unknown_method`；页面事件观察器是阶段 4。
 

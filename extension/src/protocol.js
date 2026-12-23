@@ -94,6 +94,11 @@ export function parsePairLink(input) {
   if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) {
     throw new ExtError('invalid_params', '配对链接协议不支持');
   }
+  // Loopback only (protocol §1/§10): a pasted remote link would send the
+  // token off-machine and hand a remote host control of local tabs.
+  if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(url.hostname)) {
+    throw new ExtError('invalid_params', '配对链接主机必须是本机 loopback（127.0.0.1 / localhost / [::1]）');
+  }
   const scheme = url.protocol === 'https:' || url.protocol === 'wss:' ? 'wss:' : 'ws:';
   return { hubUrl: `${scheme}//${url.host}/api/ext`, token };
 }

@@ -21,6 +21,9 @@ const HANDSHAKE_TIMEOUT_MS = 5_000;
 // fall back to the alarms cadence (protocol §2.5).
 const SLOW_RETRY_MS = 60_000;
 const SLOW_RETRY_CODES = new Set(['unauthorized', 'proto_mismatch', 'duplicate_browser']);
+// A superseded connection stays silent so it does not fight its replacement,
+// but if that replacement later vanishes, alarms may retry after this long.
+const SUPERSEDED_RETRY_MS = 5 * 60_000;
 
 export class HubConnection {
   // opts:
@@ -32,6 +35,7 @@ export class HubConnection {
   //   log: (msg) => void
   //   timers: { setTimeout, clearTimeout } (injectable for tests)
   //   random: () => [0,1)
+  //   now: () => ms epoch (injectable for tests)
   constructor(opts) {
     this.getConfig = opts.getConfig;
     this.createSocket = opts.createSocket;
@@ -41,6 +45,8 @@ export class HubConnection {
     this.log = opts.log || (() => {});
     this.timers = opts.timers || { setTimeout, clearTimeout };
     this.random = opts.random || Math.random;
+    this.now = opts.now || Date.now;
+    this.supersededAt = null;
 
     this.state = 'idle'; // idle|connecting|handshaking|connected|waiting|unauthorized|superseded|unpaired
     this.detail = '';
@@ -69,7 +75,13 @@ export class HubConnection {
   async ensureConnected() {
     if (this.stopped) return;
     if (this.state === 'connecting' || this.state === 'handshaking' || this.state === 'connected') return;
-    if (this.state === 'superseded') return; // another connection owns this browserId
+    if (this.state === 'superseded') {
+      // Another connection owns this browserId; only retry once it has had
+      // ample time to disappear (alarms wake us every minute).
+      if (this.supersededAt == null || this.now() - this.supersededAt < SUPERSEDED_RETRY_MS) return;
+      this.supersededAt = null;
+      this.setState('idle');
+    }
     if (this.connecting) return this.connecting;
     this.clearTimer('reconnectTimer');
     this.connecting = this.connect().finally(() => { this.connecting = null; });
@@ -81,6 +93,7 @@ export class HubConnection {
     this.generation += 1;
     this.attempt = 0;
     this.slowRetry = false;
+    this.supersededAt = null;
     this.clearTimer('reconnectTimer');
     this.clearTimer('handshakeTimer');
     this.clearTimer('watchdogTimer');
@@ -110,8 +123,12 @@ export class HubConnection {
   async connect() {
     const config = await this.getConfig();
     if (this.stopped) return;
-    if (!config || !config.token || !validBrowserId(config.browserId)) {
+    if (!config || !config.token) {
       this.setState('unpaired', '尚未配对：在选项页粘贴 hub 控制台生成的配对链接');
+      return;
+    }
+    if (!validBrowserId(config.browserId)) {
+      this.setState('unpaired', '浏览器标签非法：只能含字母、数字、.、_、- 且不超过 64 字符，请在选项页修改');
       return;
     }
     const gen = ++this.generation;
@@ -165,6 +182,7 @@ export class HubConnection {
       if (event && event.code === 4001) {
         // Same browserId + same token reconnected elsewhere (protocol §2.6):
         // the newer connection owns the claim; do not fight it.
+        this.supersededAt = this.now();
         this.setState('superseded', '已被同一浏览器的新连接取代');
         return;
       }
@@ -275,11 +293,9 @@ export class HubConnection {
     }
     if (typeof frame.method === 'string' && typeof frame.id === 'string') {
       if (this.state !== 'connected') {
-        this.sendRaw({
-          id: frame.id,
-          ok: false,
-          error: { code: 'internal', message: 'handshake not complete' },
-        });
+        // Hub must not send requests before welcome (§2); answering would
+        // itself be a protocol violation, so log and drop.
+        this.log(`握手未完成，丢弃 hub 请求 ${frame.method}`);
         return;
       }
       this.dispatch(frame);
@@ -290,7 +306,21 @@ export class HubConnection {
     this.clearTimer('handshakeTimer');
     if (frame.ok) {
       this.welcome = frame.result || {};
-      this.pingIntervalMs = this.welcome.pingIntervalMs || 20_000;
+      const negotiated = this.welcome.protoVersion;
+      if (typeof negotiated === 'number' && (negotiated < 1 || negotiated > PROTO_VERSION)) {
+        // Hub claims a negotiated version we cannot speak: same handling as
+        // an explicit proto_mismatch refusal (slow retry, no fast loop).
+        this.log(`welcome.protoVersion=${negotiated} 超出支持范围，断开慢重试`);
+        this.slowRetry = true;
+        this.slowState = 'waiting';
+        this.setState('waiting', '协议版本不兼容，请更新扩展或 hub');
+        if (this.socket) {
+          try { this.socket.close(1000, 'proto mismatch'); } catch { /* ignore */ }
+        }
+        return;
+      }
+      const ping = this.welcome.pingIntervalMs;
+      this.pingIntervalMs = Number.isFinite(ping) && ping >= 1000 ? ping : 20_000;
       this.attempt = 0;
       this.slowRetry = false;
       this.setState('connected', this.welcome.hubVersion ? `hub ${this.welcome.hubVersion}` : '');

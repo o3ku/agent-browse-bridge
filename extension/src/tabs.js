@@ -8,11 +8,12 @@
 //   createTab({url,active}) -> tab
 //   updateTab(id, props) / removeTab(id) / reloadTab(id)
 //   restoreWindow(windowId)
-//   executeScript(tabId, expression) -> value (MAIN world, promise awaited)
+//   executeScript(tabId, expression) -> {value, via} (MAIN world, promise
+//     awaited; page errors throw ExtError('eval_error') with .via)
 //   waitNavigation(tabId, timeoutMs) -> committed url | null (soft timeout)
 //   sessionGet(key) / sessionSet(key, value)   // chrome.storage.session
 
-import { ExtError, requireSite, siteForUrl } from './protocol.js';
+import { ExtError, SITES, requireSite, siteForUrl } from './protocol.js';
 
 const TABS_THROTTLE_MS = 500;
 const NAV_SOFT_TIMEOUT_MS = 5_000;
@@ -23,21 +24,50 @@ export class TabManager {
     this.sendEvent = opts.sendEvent || (() => false);
     this.log = opts.log || (() => {});
     this.timers = opts.timers || { setTimeout, clearTimeout };
-    this.claims = new Map(); // site -> tabId
+    this.claims = new Map(); // site -> tabId (persisted as abClaims)
     this.marks = {}; // abTabs mirror: { [tabId]: {site,url} }
-    this.marksLoaded = false;
+    this.stateLoading = null; // cached load promise (marks + claims)
+    this.evalVia = {}; // site -> 'direct' | 'nonce' (last eval path, §4)
     this.lastTabsJson = null;
     this.tabsTimer = null;
     this.recentNav = new Map(); // tabId -> {url, at} dedupe onUpdated/onCommitted
   }
 
+  // Marks and claims share storage.session's lifetime: after an SW restart
+  // both are restored before prune/claim decisions, so a prune arriving
+  // before the hub re-claims cannot close the previous claim page. The load
+  // promise is cached so concurrent callers cannot race a half-loaded state.
+  loadState() {
+    if (!this.stateLoading) {
+      this.stateLoading = (async () => {
+        try {
+          this.marks = (await this.adapter.sessionGet('abTabs')) || {};
+        } catch {
+          this.marks = {};
+        }
+        try {
+          const saved = (await this.adapter.sessionGet('abClaims')) || {};
+          for (const [site, tabId] of Object.entries(saved)) {
+            if (Object.prototype.hasOwnProperty.call(SITES, site)
+              && Number.isInteger(tabId) && !this.claims.has(site)) {
+              this.claims.set(site, tabId);
+            }
+          }
+        } catch { /* claims stay empty; hub re-claims from tabs */ }
+      })();
+    }
+    return this.stateLoading;
+  }
+
   async loadMarks() {
-    if (this.marksLoaded) return;
-    this.marksLoaded = true;
+    await this.loadState();
+  }
+
+  async saveClaims() {
     try {
-      this.marks = (await this.adapter.sessionGet('abTabs')) || {};
-    } catch {
-      this.marks = {};
+      await this.adapter.sessionSet('abClaims', Object.fromEntries(this.claims));
+    } catch (e) {
+      this.log(`abClaims 保存失败：${e.message}`);
     }
   }
 
@@ -66,15 +96,38 @@ export class TabManager {
 
   async requireClaimedTab(site) {
     requireSite(site);
+    await this.loadState();
     const tabId = this.claims.get(site);
     if (tabId == null) throw new ExtError('not_claimed', `no claim for site ${site}`);
     const tab = await this.adapter.getTab(tabId);
     if (!tab || siteForUrl(tab.url) !== site) {
-      this.claims.delete(site);
-      await this.unmark(tabId);
+      await this.dropClaim(site, tabId);
       throw new ExtError('tab_gone', `claimed tab for ${site} is gone`);
     }
     return tab;
+  }
+
+  // Single path for ending a claim (protocol §3/§5): clear the claim and
+  // mark first (so the removeTab-triggered onTabRemoved cannot double-emit),
+  // restore autoDiscardable when the page stays open, then emit `tab closed`
+  // with the last marked URL. Used by close/close_tab/open-fresh, claim
+  // switching, off-site navigation and vanished claim tabs alike.
+  async dropClaim(site, tabId, { close = false, emitClosed = true } = {}) {
+    await this.loadState();
+    const lastUrl = this.marks[String(tabId)]?.url || '';
+    if (this.claims.get(site) === tabId) {
+      this.claims.delete(site);
+      await this.saveClaims();
+    }
+    await this.unmark(tabId);
+    if (close) {
+      await this.adapter.removeTab(tabId).catch(() => {});
+    } else {
+      await this.setAutoDiscardable(tabId, true);
+    }
+    if (emitClosed) {
+      this.sendEvent('tab', { site, tabId, change: 'closed', url: lastUrl });
+    }
   }
 
   // ---- tabs event (protocol §5) ----
@@ -108,7 +161,6 @@ export class TabManager {
     if (this.tabsTimer != null) this.timers.clearTimeout(this.tabsTimer);
     this.tabsTimer = this.timers.setTimeout(() => {
       this.tabsTimer = null;
-    this.recentNav = new Map(); // tabId -> {url, at} dedupe onUpdated/onCommitted
       this.sendTabs().catch((e) => this.log(`tabs 上报失败：${e.message}`));
     }, TABS_THROTTLE_MS);
   }
@@ -116,13 +168,15 @@ export class TabManager {
   // Called by the adapter glue for tab lifecycle changes. Returns nothing;
   // claim-tab close/navigation also emits the `tab` event (§5).
   async onTabRemoved(tabId) {
-    for (const [site, id] of this.claims) {
+    await this.loadState();
+    let wasClaim = false;
+    for (const [site, id] of [...this.claims]) {
       if (id === tabId) {
-        this.claims.delete(site);
-        this.sendEvent('tab', { site, tabId, change: 'closed', url: '' });
+        wasClaim = true;
+        await this.dropClaim(site, tabId);
       }
     }
-    await this.unmark(tabId);
+    if (!wasClaim) await this.unmark(tabId);
     this.scheduleTabs();
   }
 
@@ -136,13 +190,13 @@ export class TabManager {
       return;
     }
     this.recentNav.set(tabId, { url, at: now });
-    for (const [site, id] of this.claims) {
+    await this.loadState();
+    for (const [site, id] of [...this.claims]) {
       if (id === tabId) {
         this.sendEvent('tab', { site, tabId, change: 'navigated', url });
         if (siteForUrl(url) !== site) {
           // Navigated off-site: the claim no longer points at this site.
-          this.claims.delete(site);
-          await this.unmark(tabId);
+          await this.dropClaim(site, tabId);
         } else {
           await this.mark(tabId, site, url);
         }
@@ -155,6 +209,7 @@ export class TabManager {
 
   async claim({ site, tabId }) {
     requireSite(site);
+    await this.loadState();
     if (!Number.isInteger(tabId)) throw new ExtError('invalid_params', 'claim requires tabId');
     const tab = await this.adapter.getTab(tabId);
     if (!tab) throw new ExtError('tab_gone', `tab ${tabId} does not exist`);
@@ -167,8 +222,9 @@ export class TabManager {
       // event; do not re-mark or flap autoDiscardable.
       return { site, tabId };
     }
-    if (previous != null) await this.unmark(previous);
+    if (previous != null) await this.dropClaim(site, previous);
     this.claims.set(site, tabId);
+    await this.saveClaims();
     await this.mark(tabId, site, tab.url);
     await this.setAutoDiscardable(tabId, false);
     this.scheduleTabs();
@@ -177,11 +233,11 @@ export class TabManager {
 
   async release({ site }) {
     requireSite(site);
+    await this.loadState();
     const tabId = this.claims.get(site);
     if (tabId != null) {
-      this.claims.delete(site);
-      await this.unmark(tabId);
-      await this.setAutoDiscardable(tabId, true);
+      // Hub-initiated: no `tab closed` event, hub already knows.
+      await this.dropClaim(site, tabId, { emitClosed: false });
       this.scheduleTabs();
     }
     return {};
@@ -192,6 +248,7 @@ export class TabManager {
     if (typeof url !== 'string' || siteForUrl(url) !== site) {
       throw new ExtError('invalid_params', `open url is not a ${site} page`);
     }
+    await this.loadState();
     const existingId = this.claims.get(site);
     if (existingId != null && !fresh) {
       const existing = await this.adapter.getTab(existingId);
@@ -199,13 +256,10 @@ export class TabManager {
         if (restoreWindow) await this.adapter.restoreWindow(existing.windowId);
         return { tabId: existingId };
       }
-      this.claims.delete(site);
-      await this.unmark(existingId);
+      await this.dropClaim(site, existingId);
     }
     if (existingId != null && fresh) {
-      this.claims.delete(site);
-      await this.unmark(existingId);
-      await this.adapter.removeTab(existingId).catch(() => {});
+      await this.dropClaim(site, existingId, { close: true });
     } else if (!fresh) {
       // Reuse a candidate already showing the exact URL instead of opening a
       // duplicate (protocol §3).
@@ -220,6 +274,7 @@ export class TabManager {
     const tab = await this.adapter.createTab({ url, active: active ?? false });
     // Mark + claim immediately so prune can never race a fresh page (§3).
     this.claims.set(site, tab.id);
+    await this.saveClaims();
     await this.mark(tab.id, site, url);
     await this.setAutoDiscardable(tab.id, false);
     if (restoreWindow) await this.adapter.restoreWindow(tab.windowId);
@@ -229,11 +284,10 @@ export class TabManager {
 
   async close({ site }) {
     requireSite(site);
+    await this.loadState();
     const tabId = this.claims.get(site);
     if (tabId == null) return {};
-    this.claims.delete(site);
-    await this.unmark(tabId);
-    await this.adapter.removeTab(tabId).catch(() => {});
+    await this.dropClaim(site, tabId, { close: true });
     this.scheduleTabs();
     return {};
   }
@@ -245,18 +299,28 @@ export class TabManager {
     if (!siteForUrl(tab.url)) {
       throw new ExtError('invalid_params', 'close_tab only closes muse/hark pages');
     }
-    for (const [site, id] of this.claims) {
-      if (id === tabId) this.claims.delete(site);
+    await this.loadState();
+    let wasClaim = false;
+    for (const [site, id] of [...this.claims]) {
+      if (id === tabId) {
+        wasClaim = true;
+        await this.dropClaim(site, tabId, { close: true });
+      }
     }
-    await this.unmark(tabId);
-    await this.adapter.removeTab(tabId);
+    if (!wasClaim) {
+      await this.unmark(tabId);
+      await this.adapter.removeTab(tabId);
+    }
     this.scheduleTabs();
     return {};
   }
 
   async prune({ site }) {
     requireSite(site);
-    await this.loadMarks();
+    // Restores persisted claims too: after an SW restart the previous
+    // connection's claim page is still protected even if prune arrives
+    // before the hub re-claims.
+    await this.loadState();
     const claimId = this.claims.get(site);
     let closed = 0;
     for (const [idText, mark] of Object.entries(this.marks)) {
@@ -296,13 +360,15 @@ export class TabManager {
       throw new ExtError('invalid_params', 'eval requires expression');
     }
     const tab = await this.requireClaimedTab(site);
-    let value;
+    let outcome;
     try {
-      value = await this.adapter.executeScript(tab.id, expression);
+      outcome = await this.adapter.executeScript(tab.id, expression);
     } catch (e) {
-      throw new ExtError('eval_error', e?.message || String(e));
+      if (e?.via) this.evalVia[site] = e.via;
+      throw classifyEvalFailure(e);
     }
-    return { value: serializeEvalResult(value) };
+    if (outcome?.via) this.evalVia[site] = outcome.via;
+    return { value: serializeEvalResult(outcome?.value) };
   }
 
   async navigate({ site, url }) {
@@ -330,6 +396,7 @@ export class TabManager {
     return {
       tabs: await this.tabsPayload(),
       attachedSites: [], // debugger attach arrives in stage 3
+      evalVia: { ...this.evalVia }, // last eval path per site (§4)
     };
   }
 
@@ -347,6 +414,23 @@ export class TabManager {
       prune: (p) => this.prune(p),
     };
   }
+}
+
+// Scripting API failures are not page exceptions (protocol §9): a vanished
+// tab is tab_gone; a removed frame / discarded / hung renderer is internal
+// with a message the hub maps to tab_hung. Only in-page exceptions (and
+// uncloneable results) stay eval_error.
+export function classifyEvalFailure(e) {
+  if (e instanceof ExtError) return e;
+  const message = e?.message || String(e);
+  if (/no tab with id/i.test(message)) return new ExtError('tab_gone', message);
+  if (/frame with id \d+ was removed|target closed|renderer|is busy|discard/i.test(message)) {
+    const tagged = /target closed|renderer|is busy/i.test(message)
+      ? message
+      : `${message} (target closed)`;
+    return new ExtError('internal', tagged);
+  }
+  return new ExtError('eval_error', message);
 }
 
 // undefined -> null; uncloneable (function/symbol/bigint/circular) ->

@@ -13,7 +13,8 @@
 
 import assert from 'node:assert/strict';
 import { HubConnection } from '../src/connection.js';
-import { TabManager, serializeEvalResult } from '../src/tabs.js';
+import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tabs.js';
+import { createChromeAdapter } from '../src/chrome-adapter.js';
 import { backoffMs, parsePairLink, validBrowserId } from '../src/protocol.js';
 
 const flush = async () => {
@@ -79,10 +80,14 @@ class FakeClientSocket {
 
 class MockHub {
   // tokens: { [token]: browserId | null } — null binds on first hello (§2.5)
-  constructor({ tokens, pingIntervalMs = 20_000, sites = ['muse', 'hark'] }) {
+  constructor({ tokens, pingIntervalMs = 20_000, sites = ['muse', 'hark'], expectedProto = 1, welcomeProtoVersion = 1, holdHello = false }) {
     this.tokens = new Map(Object.entries(tokens));
     this.pingIntervalMs = pingIntervalMs;
     this.sites = sites;
+    this.expectedProto = expectedProto;
+    this.welcomeProtoVersion = welcomeProtoVersion;
+    this.holdHello = holdHello;
+    this.heldSockets = [];
     this.connections = new Map(); // browserId -> {socket, token}
     this.events = [];
     this.pending = new Map(); // id -> {resolve, reject}
@@ -129,7 +134,8 @@ class MockHub {
     if (!this.tokens.has(token)) return refuse('unauthorized', 'bad token');
     const bound = this.tokens.get(token);
     if (bound && bound !== browserId) return refuse('unauthorized', 'token bound to another browserId');
-    if (protoVersion !== 1) return refuse('proto_mismatch', 'hub speaks proto 1');
+    if (protoVersion !== this.expectedProto) return refuse('proto_mismatch', `hub speaks proto ${this.expectedProto}`);
+    if (this.holdHello) { this.heldSockets.push(socket); return; }
     const existing = this.connections.get(browserId);
     if (existing && existing.socket !== socket) {
       if (existing.token !== token) return refuse('duplicate_browser', 'browserId already connected');
@@ -142,7 +148,7 @@ class MockHub {
       ok: true,
       result: {
         hubVersion: '0.3.66',
-        protoVersion: 1,
+        protoVersion: this.welcomeProtoVersion,
         pingIntervalMs: this.pingIntervalMs,
         sites: this.sites,
         claims: [],
@@ -218,19 +224,26 @@ class FakeAdapter {
     }
   }
   async restoreWindow() {}
-  async executeScript(tabId, expression) { return this.evalImpl(tabId, expression); }
-  waitNavigation(tabId) {
+  async executeScript(tabId, expression) {
+    return { value: await this.evalImpl(tabId, expression), via: this.evalVia || 'direct' };
+  }
+  waitNavigation(tabId, timeoutMs) {
     this.navWaiters = this.navWaiters || new Map();
+    if (this.navNeverCommits) {
+      // Soft timeout path (§4): no commit ever arrives.
+      return new Promise((resolve) => this.timers.setTimeout(() => resolve(null), timeoutMs));
+    }
     return new Promise((resolve) => this.navWaiters.set(tabId, resolve));
   }
   async sessionGet(key) { return this.session[key]; }
   async sessionSet(key, value) { this.session[key] = value; }
 }
 
-function makeExtension({ hub, adapter, config, timers }) {
+function makeExtension({ hub, adapter, config, timers, now, logs }) {
   const tabs = new TabManager(adapter, {
     sendEvent: (event, params) => connection.sendEvent(event, params),
     timers,
+    log: (m) => logs?.push(m),
   });
   const connection = new HubConnection({
     getConfig: async () => config,
@@ -238,6 +251,8 @@ function makeExtension({ hub, adapter, config, timers }) {
     handlers: tabs.handlers(),
     timers,
     random: () => 0.5, // jitter factor exactly 1.0
+    now,
+    log: (m) => logs?.push(m),
     onConnected: () => { tabs.sendTabs(true); },
   });
   return { tabs, connection };
@@ -258,6 +273,13 @@ await test('pure helpers: pair link, browserId, backoff, eval serialization', as
   });
   assert.equal(parsePairLink(`http://127.0.0.1:4000/#pair=${key}`).hubUrl, 'ws://127.0.0.1:4000/api/ext');
   assert.throws(() => parsePairLink('http://127.0.0.1:3220/'), /pair/);
+  assert.equal(parsePairLink(`http://localhost:3220/#pair=${key}`).hubUrl, 'ws://localhost:3220/api/ext');
+  assert.equal(parsePairLink(`http://[::1]:3220/#pair=${key}`).hubUrl, 'ws://[::1]:3220/api/ext');
+  assert.throws(
+    () => parsePairLink(`https://evil.example/#pair=${key}`),
+    (e) => e.code === 'invalid_params' && /loopback/.test(e.message),
+  );
+  assert.throws(() => parsePairLink(`http://192.168.1.5:3220/#pair=${key}`), /loopback/);
   assert.ok(validBrowserId('vivaldi-dell'));
   assert.ok(!validBrowserId('bad id!'));
   assert.equal(backoffMs(0, () => 0.5), 1000);
@@ -319,6 +341,7 @@ await test('hello/welcome, tabs after connect, claim, eval, navigate, status', a
   );
   const status = await hub.request('vivaldi-dell', 'status');
   assert.deepEqual(status.attachedSites, []);
+  assert.deepEqual(status.evalVia, { muse: 'direct' });
   assert.equal(status.tabs.length, 1);
 
   // Stage 3 + unknown methods: unknown_method, connection stays up.
@@ -483,5 +506,322 @@ await test('tab manager: open/prune/close_tab guard rails', async () => {
   await timers.advance(500);
   assert.equal(events.filter((e) => e.event === 'tabs').length, 1, 'identical content not resent');
 });
+
+await test('tab events: user close, navigation dedupe, claim switch, close', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([
+    { id: 31, url: 'https://muse.ai/thread/a' },
+    { id: 32, url: 'https://muse.ai/thread/b' },
+  ]);
+  const events = [];
+  const tabs = new TabManager(adapter, {
+    sendEvent: (event, params) => { events.push({ event, params }); return true; },
+    timers,
+  });
+  const tabEvents = () => events.filter((e) => e.event === 'tab').map((e) => e.params);
+
+  await tabs.claim({ site: 'muse', tabId: 31 });
+  // In-site navigation reported by both onUpdated and onCommitted: one event.
+  await tabs.onTabNavigated(31, 'https://muse.ai/thread/a2');
+  await tabs.onTabNavigated(31, 'https://muse.ai/thread/a2');
+  assert.deepEqual(tabEvents(), [
+    { site: 'muse', tabId: 31, change: 'navigated', url: 'https://muse.ai/thread/a2' },
+  ]);
+  assert.equal(adapter.session.abTabs['31'].url, 'https://muse.ai/thread/a2');
+  assert.deepEqual(adapter.session.abClaims, { muse: 31 });
+
+  // Claim switch: old page gets tab closed (last URL), autoDiscardable restored.
+  events.length = 0;
+  await tabs.claim({ site: 'muse', tabId: 32 });
+  assert.deepEqual(tabEvents(), [
+    { site: 'muse', tabId: 31, change: 'closed', url: 'https://muse.ai/thread/a2' },
+  ]);
+  assert.equal(adapter.tabs.get(31).autoDiscardable, true);
+  assert.equal(adapter.tabs.get(32).autoDiscardable, false);
+  assert.deepEqual(adapter.session.abClaims, { muse: 32 });
+
+  // Off-site navigation: navigated then closed, claim cleared + persisted.
+  events.length = 0;
+  await tabs.onTabNavigated(32, 'https://example.com/');
+  assert.deepEqual(tabEvents().map((e) => e.change), ['navigated', 'closed']);
+  assert.equal(tabEvents()[1].url, 'https://muse.ai/thread/b');
+  assert.equal(adapter.tabs.get(32).autoDiscardable, true);
+  assert.deepEqual(adapter.session.abClaims, {});
+
+  // User closes the claim tab: closed with last URL.
+  await tabs.claim({ site: 'muse', tabId: 31 });
+  events.length = 0;
+  await adapter.removeTab(31);
+  await tabs.onTabRemoved(31);
+  assert.deepEqual(tabEvents(), [
+    { site: 'muse', tabId: 31, change: 'closed', url: 'https://muse.ai/thread/a' },
+  ]);
+
+  // Hub close / open fresh also emit closed exactly once.
+  const opened = await tabs.open({ site: 'muse', url: 'https://muse.ai/' });
+  events.length = 0;
+  await tabs.close({ site: 'muse' });
+  assert.deepEqual(tabEvents(), [
+    { site: 'muse', tabId: opened.tabId, change: 'closed', url: 'https://muse.ai/' },
+  ]);
+  const again = await tabs.open({ site: 'muse', url: 'https://muse.ai/' });
+  events.length = 0;
+  const fresh = await tabs.open({ site: 'muse', url: 'https://muse.ai/', fresh: true });
+  assert.notEqual(fresh.tabId, again.tabId);
+  assert.deepEqual(tabEvents().map((e) => [e.change, e.tabId]), [['closed', again.tabId]]);
+});
+
+await test('open reuses exact-URL candidate; SW-restart prune protects claim', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([
+    { id: 41, url: 'https://hark.com/chat', lastAccessed: 3 },
+    { id: 42, url: 'https://muse.ai/thread/claim' },
+    { id: 43, url: 'https://muse.ai/thread/leftover' },
+  ]);
+  const tabs = new TabManager(adapter, { sendEvent: () => true, timers });
+  const before = adapter.tabs.size;
+  assert.deepEqual(await tabs.open({ site: 'hark', url: 'https://hark.com/chat' }), { tabId: 41 });
+  assert.equal(adapter.tabs.size, before, 'exact-URL candidate reused, no new tab');
+
+  // Simulate SW restart: marks + claims only in storage.session, fresh manager.
+  adapter.session.abTabs = {
+    42: { site: 'muse', url: 'https://muse.ai/thread/claim' },
+    43: { site: 'muse', url: 'https://muse.ai/thread/leftover' },
+  };
+  adapter.session.abClaims = { muse: 42 };
+  const restarted = new TabManager(adapter, { sendEvent: () => true, timers });
+  assert.deepEqual(await restarted.prune({ site: 'muse' }), { closed: 1 });
+  assert.ok(await adapter.getTab(42), 'persisted claim page survives prune before re-claim');
+  assert.equal(await adapter.getTab(43), null, 'leftover pruned');
+  assert.equal(restarted.claimedTabId('muse'), 42);
+});
+
+await test('eval error classification (§9)', async () => {
+  assert.equal(classifyEvalFailure(new Error('No tab with id: 7')).code, 'tab_gone');
+  const frame = classifyEvalFailure(new Error('Frame with ID 0 was removed.'));
+  assert.equal(frame.code, 'internal');
+  assert.match(frame.message, /target closed/);
+  assert.equal(classifyEvalFailure(new Error('The tab was discarded')).code, 'internal');
+  assert.equal(classifyEvalFailure(new Error('ReferenceError: x is not defined')).code, 'eval_error');
+
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{ id: 51, url: 'https://muse.ai/' }]);
+  const tabs = new TabManager(adapter, { sendEvent: () => true, timers });
+  await tabs.claim({ site: 'muse', tabId: 51 });
+  adapter.evalImpl = async () => { throw new Error('No tab with id: 51'); };
+  await assert.rejects(tabs.eval({ site: 'muse', expression: '1' }), (e) => e.code === 'tab_gone');
+  adapter.evalVia = 'nonce';
+  adapter.evalImpl = async () => 42;
+  assert.deepEqual(await tabs.eval({ site: 'muse', expression: '42' }), { value: 42 });
+  assert.deepEqual((await tabs.status()).evalVia, { muse: 'nonce' });
+});
+
+await test('chrome adapter: InjectionResult.error, CSP nonce fallback, nav soft timeout', async () => {
+  const listeners = { committed: new Set(), history: new Set() };
+  let scriptResult = [{ result: { ok: true, via: 'direct', value: 2 } }];
+  globalThis.chrome = {
+    scripting: { executeScript: async (opts) => {
+      if (opts.func) return [{ result: await opts.func(...opts.args) }];
+      return scriptResult;
+    } },
+    webNavigation: {
+      onCommitted: {
+        addListener: (fn) => listeners.committed.add(fn),
+        removeListener: (fn) => listeners.committed.delete(fn),
+      },
+      onHistoryStateUpdated: {
+        addListener: (fn) => listeners.history.add(fn),
+        removeListener: (fn) => listeners.history.delete(fn),
+      },
+    },
+  };
+  try {
+    const adapter = createChromeAdapter();
+    // Page-side throw surfaced via InjectionResult.error, not a null value.
+    globalThis.chrome.scripting.executeScript = async () => [{ error: { message: 'ReferenceError: boom' } }];
+    await assert.rejects(adapter.executeScript(1, 'boom'), (e) => e.code === 'eval_error' && /boom/.test(e.message));
+
+    // CSP: direct eval throws EvalError once; nonce script carries the result.
+    const fakeWindow = {};
+    globalThis.window = fakeWindow;
+    globalThis.document = {
+      querySelector: () => ({ nonce: 'test-nonce' }),
+      createElement: () => ({ nonce: '', textContent: '', remove() {} }),
+      head: {
+        appendChild(script) {
+          assert.equal(script.nonce, 'test-nonce');
+          // Execute the inline script like the page would.
+          new Function('window', script.textContent)(fakeWindow);
+        },
+      },
+    };
+    globalThis.chrome.scripting.executeScript = async (opts) => [{ result: await opts.func(...opts.args) }];
+    const expr = `(() => { if (!window.__cspOnce) { window.__cspOnce = 1;`
+      + ` const e = new Error("Refused to evaluate a string as JavaScript because 'unsafe-eval'");`
+      + ` e.name = 'EvalError'; throw e; } return Promise.resolve(42); })()`;
+    assert.deepEqual(await adapter.executeScript(1, expr), { value: 42, via: 'nonce' });
+    assert.deepEqual(fakeWindow.__abR, {}, 'result slot cleaned up');
+
+    // Non-CSP page error stays direct eval_error.
+    await assert.rejects(
+      adapter.executeScript(1, `(() => { throw new TypeError('nope'); })()`),
+      (e) => e.code === 'eval_error' && e.via === 'direct' && /nope/.test(e.message),
+    );
+
+    // Navigation soft timeout resolves null and removes listeners.
+    const soft = adapter.waitNavigation(9, 10);
+    assert.equal(listeners.committed.size, 1);
+    assert.equal(await soft, null);
+    assert.equal(listeners.committed.size, 0);
+    assert.equal(listeners.history.size, 0);
+    // Committed path resolves the URL.
+    const committed = adapter.waitNavigation(9, 10_000);
+    for (const fn of listeners.committed) fn({ tabId: 9, frameId: 0, url: 'https://muse.ai/x' });
+    assert.equal(await committed, 'https://muse.ai/x');
+    assert.equal(listeners.committed.size, 0);
+  } finally {
+    delete globalThis.chrome;
+    delete globalThis.window;
+    delete globalThis.document;
+  }
+});
+
+await test('navigate soft timeout returns current URL', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{ id: 61, url: 'https://muse.ai/thread/1' }]);
+  adapter.timers = timers;
+  adapter.navNeverCommits = true;
+  const tabs = new TabManager(adapter, { sendEvent: () => true, timers });
+  await tabs.claim({ site: 'muse', tabId: 61 });
+  const pending = tabs.navigate({ site: 'muse', url: 'https://muse.ai/thread/1#hash' });
+  await flush();
+  await timers.advance(5_000);
+  assert.deepEqual(await pending, { url: 'https://muse.ai/thread/1#hash' });
+});
+
+await test('dispatch timeout, oversized outbound, proto_mismatch slow retry', async () => {
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
+  const connection = new HubConnection({
+    getConfig: async () => ({ hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' }),
+    createSocket: hub.createSocket,
+    handlers: {
+      status: () => new Promise(() => {}), // never settles
+      eval: async () => ({ value: 'x'.repeat(17 * 1024 * 1024) }),
+    },
+    timers,
+    random: () => 0.5,
+  });
+  await connection.ensureConnected();
+  await flush();
+  const timedOut = assert.rejects(
+    hub.request('vivaldi-dell', 'status'),
+    (e) => e.code === 'timeout' && /timed out after 5000 ms/.test(e.message),
+  );
+  await flush(); // let dispatch register its timeout timer
+  await timers.advance(5_000);
+  await timedOut;
+  await assert.rejects(
+    hub.request('vivaldi-dell', 'eval', { site: 'muse', expression: '1' }),
+    (e) => e.code === 'too_large',
+  );
+  assert.equal(connection.state, 'connected');
+  connection.stop();
+
+  const hub2 = new MockHub({ tokens: { ['a'.repeat(64)]: null }, expectedProto: 2 });
+  const timers2 = new FakeTimers();
+  const ext2 = makeExtension({
+    hub: hub2, adapter: new FakeAdapter(), timers: timers2,
+    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' },
+  });
+  await ext2.connection.ensureConnected();
+  await flush();
+  assert.equal(ext2.connection.state, 'waiting');
+  await timers2.advance(10_000);
+  assert.equal(hub2.connectCount, 1, 'proto_mismatch does not fast-retry');
+  await timers2.advance(50_000);
+  await flush();
+  assert.equal(hub2.connectCount, 2);
+  ext2.connection.stop();
+});
+
+await test('welcome validation, handshake drop, label hint, superseded release', async () => {
+  // Bad pingIntervalMs falls back to 20s instead of a watchdog spin loop.
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null }, pingIntervalMs: 'soon' });
+  const ext = makeExtension({
+    hub, adapter: new FakeAdapter(), timers,
+    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' },
+  });
+  await ext.connection.ensureConnected();
+  await flush();
+  assert.equal(ext.connection.state, 'connected');
+  assert.equal(ext.connection.pingIntervalMs, 20_000);
+  ext.connection.stop();
+
+  // Negotiated protoVersion beyond ours: slow retry, not connected.
+  const timers2 = new FakeTimers();
+  const hub2 = new MockHub({ tokens: { ['a'.repeat(64)]: null }, welcomeProtoVersion: 99 });
+  const ext2 = makeExtension({
+    hub: hub2, adapter: new FakeAdapter(), timers: timers2,
+    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' },
+  });
+  await ext2.connection.ensureConnected();
+  await flush();
+  assert.notEqual(ext2.connection.state, 'connected');
+  await timers2.advance(10_000);
+  assert.equal(hub2.connectCount, 1);
+  ext2.connection.stop();
+
+  // Request before welcome is dropped (logged), never answered.
+  const timers3 = new FakeTimers();
+  const logs = [];
+  const hub3 = new MockHub({ tokens: { ['a'.repeat(64)]: null }, holdHello: true });
+  const ext3 = makeExtension({
+    hub: hub3, adapter: new FakeAdapter(), timers: timers3, logs,
+    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' },
+  });
+  await ext3.connection.ensureConnected();
+  await flush();
+  assert.equal(ext3.connection.state, 'handshaking');
+  hub3.heldSockets[0].deliver(JSON.stringify({ id: 'h-1', method: 'status', params: {} }));
+  await flush();
+  assert.equal(hub3.pending.size, 0);
+  assert.ok(logs.some((m) => /握手未完成/.test(m)));
+  ext3.connection.stop();
+
+  // Invalid browserId gets its own hint, distinct from unpaired.
+  const ext4 = makeExtension({
+    hub: new MockHub({ tokens: {} }), adapter: new FakeAdapter(), timers: new FakeTimers(),
+    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'bad id!' },
+  });
+  await ext4.connection.ensureConnected();
+  assert.equal(ext4.connection.state, 'unpaired');
+  assert.match(ext4.connection.detail, /标签非法/);
+
+  // Superseded side may retry once after ~5 minutes (alarms cadence).
+  const timers5 = new FakeTimers();
+  let now = 1_000_000;
+  const token = 'a'.repeat(64);
+  const hub5 = new MockHub({ tokens: { [token]: null }, pingIntervalMs: 3_600_000 });
+  const config = { hubUrl: 'ws://x/api/ext', token, browserId: 'vivaldi-dell' };
+  const first = makeExtension({ hub: hub5, adapter: new FakeAdapter(), timers: timers5, config, now: () => now });
+  await first.connection.ensureConnected();
+  await flush();
+  const second = makeExtension({ hub: hub5, adapter: new FakeAdapter(), timers: timers5, config, now: () => now });
+  await second.connection.ensureConnected();
+  await flush();
+  assert.equal(first.connection.state, 'superseded');
+  await first.connection.ensureConnected();
+  assert.equal(first.connection.state, 'superseded', 'no immediate fight-back');
+  now += 5 * 60_000;
+  await first.connection.ensureConnected();
+  await flush();
+  assert.equal(first.connection.state, 'connected');
+  assert.equal(second.connection.state, 'superseded');
+  first.connection.stop();
+  second.connection.stop();
+});
+
 
 console.log(`mock-hub: ${passed} test groups passed`);
