@@ -39,7 +39,8 @@ const connection = new HubConnection({
   createSocket: (url) => new WebSocket(url),
   handlers,
   log,
-  onConnected: () => {
+  onConnected: (welcome) => {
+    tabs.setPolicy(welcome?.policy);
     // hello succeeded: the first tabs event triggers hub claim allocation.
     tabs.sendTabs(true).catch((e) => log(`tabs 上报失败：${e.message}`));
   },
@@ -76,6 +77,12 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId === 0) {
     tabs.onTabNavigated(details.tabId, details.url).catch((e) => log(e.message));
   }
+});
+
+// Debugger detach not initiated by us (DevTools takeover, user cancel on
+// the infobar, tab closed) -> attach event with the mapped reason (§5/§6).
+chrome.debugger.onDetach.addListener((source, reason) => {
+  if (source.tabId != null) tabs.onDebuggerDetach(source.tabId, reason);
 });
 
 // ---- wake paths ----

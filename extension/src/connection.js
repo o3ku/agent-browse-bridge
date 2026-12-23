@@ -8,7 +8,6 @@ import {
   MAX_OUTBOUND_BYTES,
   METHOD_TIMEOUTS_MS,
   PROTO_VERSION,
-  STAGE3_METHODS,
   ExtError,
   backoffMs,
   byteLength,
@@ -348,15 +347,12 @@ export class HubConnection {
     const params = frame.params && typeof frame.params === 'object' ? frame.params : {};
     const handler = this.handlers[method];
     if (!handler) {
-      const stage3 = STAGE3_METHODS.includes(method);
       this.sendRaw({
         id,
         ok: false,
         error: {
           code: 'unknown_method',
-          message: stage3
-            ? `${method} not implemented in extension ${EXT_VERSION} (stage 3)`
-            : `unknown method: ${method}`,
+          message: `unknown method: ${method} (extension ${EXT_VERSION})`,
         },
       });
       return;

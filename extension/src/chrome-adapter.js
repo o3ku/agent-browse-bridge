@@ -154,6 +154,18 @@ export function createChromeAdapter() {
         chrome.webNavigation.onHistoryStateUpdated.addListener(onHistory);
       });
     },
+    // chrome.debugger (protocol §6): attach is on-demand only, driven by
+    // debugger.js; the adapter just forwards. sendCommand resolves with
+    // the CDP result object and rejects with the protocol error message.
+    async debuggerAttach(tabId) {
+      await chrome.debugger.attach({ tabId }, '1.3');
+    },
+    async debuggerDetach(tabId) {
+      await chrome.debugger.detach({ tabId });
+    },
+    async debuggerSend(tabId, method, params) {
+      return chrome.debugger.sendCommand({ tabId }, method, params);
+    },
     async sessionGet(key) {
       const out = await chrome.storage.session.get(key);
       return out?.[key];

@@ -1,4 +1,5 @@
-// Tab claims, marks and the stage 1+2 primitives (protocol §3/§4/§5).
+// Tab claims, marks and the stage 1+2 primitives (protocol §3/§4/§5);
+// stage 3 debugger primitives live in debugger.js and are delegated to.
 // All browser access goes through the injected adapter (chrome-adapter.js in
 // the extension, a fake in extension/test/mock-hub.mjs).
 //
@@ -12,8 +13,11 @@
 //     awaited; page errors throw ExtError('eval_error') with .via)
 //   waitNavigation(tabId, timeoutMs) -> committed url | null (soft timeout)
 //   sessionGet(key) / sessionSet(key, value)   // chrome.storage.session
+//   debuggerAttach(tabId) / debuggerDetach(tabId)
+//   debuggerSend(tabId, method, params) -> CDP result (debugger.js)
 
 import { ExtError, SITES, requireSite, siteForUrl } from './protocol.js';
+import { DebuggerSessions } from './debugger.js';
 
 const TABS_THROTTLE_MS = 500;
 const NAV_SOFT_TIMEOUT_MS = 5_000;
@@ -31,6 +35,22 @@ export class TabManager {
     this.lastTabsJson = null;
     this.tabsTimer = null;
     this.recentNav = new Map(); // tabId -> {url, at} dedupe onUpdated/onCommitted
+    this.debugger = new DebuggerSessions(adapter, {
+      sendEvent: this.sendEvent,
+      log: this.log,
+      timers: this.timers,
+    });
+  }
+
+  // welcome.policy (protocol §2): debugger idle-detach interval (§6).
+  setPolicy(policy) {
+    this.debugger.setPolicy(policy);
+  }
+
+  // chrome.debugger.onDetach (background glue): DevTools takeover, user
+  // cancel, tab closed (protocol §5 attach event reasons).
+  onDebuggerDetach(tabId, reason) {
+    this.debugger.onExternalDetach(tabId, reason);
   }
 
   // Marks and claims share storage.session's lifetime: after an SW restart
@@ -101,7 +121,7 @@ export class TabManager {
     if (tabId == null) throw new ExtError('not_claimed', `no claim for site ${site}`);
     const tab = await this.adapter.getTab(tabId);
     if (!tab || siteForUrl(tab.url) !== site) {
-      await this.dropClaim(site, tabId);
+      await this.dropClaim(site, tabId, { detachReason: tab ? 'release' : 'tab_gone' });
       throw new ExtError('tab_gone', `claimed tab for ${site} is gone`);
     }
     return tab;
@@ -112,7 +132,9 @@ export class TabManager {
   // restore autoDiscardable when the page stays open, then emit `tab closed`
   // with the last marked URL. Used by close/close_tab/open-fresh, claim
   // switching, off-site navigation and vanished claim tabs alike.
-  async dropClaim(site, tabId, { close = false, emitClosed = true } = {}) {
+  async dropClaim(site, tabId, { close = false, emitClosed = true, detachReason = 'release' } = {}) {
+    // Ending a claim ends its debugger session too (refs die with it, §6).
+    await this.debugger.detachSite(site, detachReason);
     await this.loadState();
     const lastUrl = this.marks[String(tabId)]?.url || '';
     if (this.claims.get(site) === tabId) {
@@ -173,7 +195,7 @@ export class TabManager {
     for (const [site, id] of [...this.claims]) {
       if (id === tabId) {
         wasClaim = true;
-        await this.dropClaim(site, tabId);
+        await this.dropClaim(site, tabId, { detachReason: 'tab_gone' });
       }
     }
     if (!wasClaim) await this.unmark(tabId);
@@ -190,6 +212,7 @@ export class TabManager {
       return;
     }
     this.recentNav.set(tabId, { url, at: now });
+    this.debugger.invalidateRefs(tabId); // refs die on navigation (§6)
     await this.loadState();
     for (const [site, id] of [...this.claims]) {
       if (id === tabId) {
@@ -376,6 +399,7 @@ export class TabManager {
       throw new ExtError('invalid_params', `navigate url is not a ${site} page`);
     }
     const tab = await this.requireClaimedTab(site);
+    this.debugger.invalidateRefs(tab.id);
     const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
     await this.adapter.updateTab(tab.id, { url });
     const landed = await committed;
@@ -385,6 +409,7 @@ export class TabManager {
 
   async reload({ site }) {
     const tab = await this.requireClaimedTab(site);
+    this.debugger.invalidateRefs(tab.id);
     const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
     await this.adapter.reloadTab(tab.id);
     const landed = await committed;
@@ -395,16 +420,48 @@ export class TabManager {
   async status() {
     return {
       tabs: await this.tabsPayload(),
-      attachedSites: [], // debugger attach arrives in stage 3
+      attachedSites: this.debugger.attachedSites(),
       evalVia: { ...this.evalVia }, // last eval path per site (§4)
     };
   }
 
+  // ---- stage 3 debugger primitives (protocol §4, debugger.js) ----
+
+  async snapshot(params) {
+    const tab = await this.requireClaimedTab(params?.site);
+    return this.debugger.snapshot(params.site, tab.id, params);
+  }
+
+  async click(params) {
+    const tab = await this.requireClaimedTab(params?.site);
+    return this.debugger.click(params.site, tab.id, params);
+  }
+
+  async press(params) {
+    const tab = await this.requireClaimedTab(params?.site);
+    return this.debugger.press(params.site, tab.id, params);
+  }
+
+  async fill(params) {
+    const tab = await this.requireClaimedTab(params?.site);
+    return this.debugger.fill(params.site, tab.id, params);
+  }
+
+  async upload(params) {
+    const tab = await this.requireClaimedTab(params?.site);
+    return this.debugger.upload(params.site, tab.id, params);
+  }
+
   handlers() {
-    return {
+    const raw = {
       eval: (p) => this.eval(p),
       navigate: (p) => this.navigate(p),
       reload: (p) => this.reload(p),
+      snapshot: (p) => this.snapshot(p),
+      click: (p) => this.click(p),
+      press: (p) => this.press(p),
+      fill: (p) => this.fill(p),
+      upload: (p) => this.upload(p),
       status: () => this.status(),
       open: (p) => this.open(p),
       close: (p) => this.close(p),
@@ -413,6 +470,22 @@ export class TabManager {
       release: (p) => this.release(p),
       prune: (p) => this.prune(p),
     };
+    // Idle detach counts *any* request for the tab, eval included (§6):
+    // every site-scoped handler resets that site's idle timer and holds
+    // the attach while it runs.
+    const wrapped = {};
+    for (const [method, handler] of Object.entries(raw)) {
+      wrapped[method] = async (params) => {
+        const site = params?.site;
+        this.debugger.beginRequest(site);
+        try {
+          return await handler(params);
+        } finally {
+          this.debugger.endRequest(site);
+        }
+      };
+    }
+    return wrapped;
   }
 }
 
