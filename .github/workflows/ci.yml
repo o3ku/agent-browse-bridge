@@ -32,6 +32,10 @@ jobs:
       - name: Check JavaScript syntax
         run: node scripts/check-js.mjs
 
+      # Extension protocol consistency tests against a mock hub (issue #4).
+      - name: Extension mock-hub tests
+        run: node extension/test/mock-hub.mjs
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
