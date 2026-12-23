@@ -18,7 +18,7 @@
 | 审批 / 选择卡片代点（`decide`） | 🟡 | 未在真实 hark 审批上验证（见下文） |
 | Web 控制台：对话 / 配置 / 诊断 / 节点、SSE、主题、响应式 | ✅ | 配置表单可保存，「保存并重启 hub」/「重启 hub」（`POST /api/restart`，🟡 待实机验证）；「重载渠道」是空操作（渠道未移植） |
 | 控制台多 tab 钉选会话（≤8，跨站点/节点）、agent 状态栏、lastPing、需重新登录横幅 | 🟡 | |
-| 附件上传（控制台 multipart）/ 附件下载 / 停止生成（`/api/session/stop`） | 🟡 | |
+| 附件上传（控制台 multipart，附件按钮 / Ctrl+V 粘贴图片与文件 / 拖拽到对话区，图片芯片带缩略图）/ 附件下载 / 停止生成（`/api/session/stop`） | 🟡 | 粘贴/拖拽 v0.3.66，待实机验证 |
 | HTTP API：`/api/ask`、`/api/tasks`、`/api/session/*`、`/api/status`、`/api/config`、`/api/health[/browser]`、SSE | ✅ | `/api/simulate` 未移植，回 501 |
 | 多浏览器（Edge / Helium / Chrome 等 Chromium，`站点@浏览器`） | ✅ | 每浏览器每站点一个标签页，重复标签自动清理 |
 | 多机有向远程访问（访问链接、远程站点读写；PIN 配对 v0.3.61 删除） | ✅ | 见下文「多台机器」；v0.3.59，待实机验证 |
