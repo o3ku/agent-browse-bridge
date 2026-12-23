@@ -781,8 +781,15 @@ fn parse_hello(text: &str) -> (Option<String>, Option<Value>) {
 
 async fn refuse(ws: &mut Ws, code: &str, message: &str, close: u16) -> Result<(), tokio_tungstenite::tungstenite::Error> {
     let frame = json!({ "id": "x-0", "ok": false, "error": { "code": code, "message": message } });
-    ws.send(Message::text(frame.to_string())).await?;
-    ws.close(Some(CloseFrame { code: close.into(), reason: code.to_string().into() })).await
+    // Bounded: a peer that never reads must not pin this task (or, historically, register_lock) forever.
+    let write = async {
+        ws.send(Message::text(frame.to_string())).await?;
+        ws.close(Some(CloseFrame { code: close.into(), reason: code.to_string().into() })).await
+    };
+    match tokio::time::timeout(Duration::from_secs(2), write).await {
+        Ok(r) => r,
+        Err(_) => Ok(()),
+    }
 }
 
 fn on_frame(registry: &Arc<ExtRegistry>, conn: &Conn, text: &str) {
@@ -1254,5 +1261,33 @@ mod ws_tests {
         assert!(err.to_string().contains("解析失败"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "tabs: [unclosed\n  - {{{{");
         assert!(reg.tokens().is_empty(), "the in-memory token was rolled back");
+    }
+
+    #[tokio::test]
+    async fn persist_read_failure_is_not_an_empty_config() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        // Point cfg_path at a directory: read_to_string fails with something other than NotFound.
+        let dir = reg.cfg_path.lock().clone().unwrap().parent().unwrap().to_path_buf();
+        *reg.cfg_path.lock() = Some(dir.clone());
+        let err = reg.create_token("x").err().expect("refuses to treat a read failure as empty");
+        assert!(err.to_string().contains("读取失败"), "{err}");
+        assert!(reg.tokens().is_empty(), "the in-memory token was rolled back");
+        assert!(dir.is_dir(), "nothing was written over the path");
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_never_writes_the_request() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let tok = reg.create_token("v").unwrap();
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, _) = Ext::connect(addr, "edge-x", &tok.key, Some(ORIGIN)).await.unwrap();
+        ext.hello(&tok.key, json!(1)).await;
+        assert_eq!(ext.recv().await["ok"], true);
+        // Deadline already spent before the call starts: timeout, not sent, and nothing on the wire —
+        // a queued non-idempotent click must not execute after the caller gave up.
+        let past = Instant::now() - Duration::from_millis(1);
+        let e = reg.call("edge-x", "muse", "click", json!({ "selector": "#send" }), past).await.err().unwrap();
+        assert_eq!(e.code, "timeout"); assert!(!e.sent);
+        assert!(tokio::time::timeout(Duration::from_millis(200), ext.ws.next()).await.is_err(), "no frame was written");
     }
 }

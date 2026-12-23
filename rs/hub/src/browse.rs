@@ -498,10 +498,12 @@ impl Browse {
                 self.trace(name, t0, true, None);
                 if !tab.is_empty() { self.stuck_since.lock().remove(&tab); }
                 // `Browse::snapshot()` reads the outline as a string; the protocol wraps it as {outline}.
+                // A reply without one is a protocol violation, not an empty page: say so instead of
+                // handing the adapters a silent empty outline to misread as "nothing on the page".
                 if method == "snapshot" {
-                    return match v.get("outline") {
+                    return match v.get("outline").filter(|o| o.is_string()) {
                         Some(o) => Ok(o.clone()),
-                        None => Err(anyhow!("{}", BrowseError::msg(name, "snapshot: extension returned no outline"))),
+                        None => { self.trace(name, t0, false, Some("snapshot reply missing outline")); Err(anyhow!("snapshot: extension reply missing outline")) }
                     };
                 }
                 Ok(v)
