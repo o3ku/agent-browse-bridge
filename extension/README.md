@@ -1,0 +1,34 @@
+# Agent Bridge 扩展（issue #4）
+
+hub 自带的专用扩展，取代 browse.exe relay：扩展用 WebSocket 直连本机 hub
+（`ws://127.0.0.1:3220/api/ext`），驱动日常浏览器里已登录的 muse.ai /
+hark.com 标签页。通信合同见 [docs/ext-protocol.md](../docs/ext-protocol.md)。
+
+## 安装（load-unpacked，不走商店）
+
+1. Edge/Vivaldi 打开扩展管理页，开启开发者模式，「加载已解压的扩展」选本目录
+   （随 Release zip 分发时选 zip 里的 `extension/`）。
+2. 在 hub 控制台生成配对链接，打开扩展选项页粘贴，并填浏览器标签
+   （如 `vivaldi-dell`，须与 hub 配置一致），保存即连接。
+3. 建议把 muse.ai / hark.com 加入浏览器睡眠例外并 pin 住标签页。
+
+扩展 ID 由 manifest 固定 `key` 决定（`oioobjpeceegppmpkkbgbhipgfhcaiip`），
+换目录重装不丢配对；hub 按该 ID 严校验升级请求的 Origin。
+
+## 状态
+
+阶段 1+2（传输 + 只读面）：hello/welcome 握手、ping/pong 保活、退避重连、
+alarms 兜底、tabs 清单、claim/release/open/close/close_tab/prune、
+eval（MAIN world）、navigate/reload、status。
+`snapshot`/`click`/`press`/`fill`/`upload`（debugger 真实输入）是阶段 3，
+当前回 `unknown_method`；页面事件观察器是阶段 4。
+
+## 测试
+
+```sh
+node extension/test/mock-hub.mjs
+```
+
+mock hub 按协议模拟 hub 侧（握手、令牌绑定、同令牌顶旧 4001、ping、
+请求关联），扩展核心逻辑（`src/connection.js`、`src/tabs.js`）与 chrome
+API 解耦，在 node 下直接跑一致性测试。

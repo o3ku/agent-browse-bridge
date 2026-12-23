@@ -12,7 +12,7 @@
 
 ## 1. 传输与帧格式
 
-- 传输：loopback WebSocket，hub 控制台同端口 `/api/ext`。本机不新增任何无鉴权端口；浏览器侧不监听 TCP。hub 校验升级请求 `Origin` 必须是 `chrome-extension://<id>`（http/https/null → 403），防任意本机网页发起升级占握手槽（WebSocket 不受 CORS 约束）。
+- 传输：loopback WebSocket，hub 控制台同端口 `/api/ext`。本机不新增任何无鉴权端口；浏览器侧不监听 TCP。hub 校验升级请求 `Origin` 必须是 `chrome-extension://<id>`（http/https/null → 403），防任意本机网页发起升级占握手槽（WebSocket 不受 CORS 约束）。期望 `<id>` 由 manifest 固定 `key` 推导（SHA-256 前 16 字节映射 a–p），hub 按推导值严格比对，不接受任意扩展 origin。
 - 每帧一个 JSON 文本帧，三种形态：
 
 ```jsonc
@@ -64,11 +64,11 @@
 6. **同 `browserId` 再连**：**令牌相同 → 替换**（hub 向旧连接发 close(code 4001, "superseded") 后接受新连接，claim 按新连接的 `tabs` 重建）——休眠唤醒/SW 重启后旧 TCP 未及时关闭时合法重连不被拒；**令牌不同**（另一 profile 装了同一标签）→ 拒绝后连（`error.code = "duplicate_browser"`），控制台报错提示改标签，避免 claim 在两个 profile 间跳。
 7. **browserId 不映射任何配置站点**（标签打错等）：接受连接，但 hub 日志 + 控制台提示「浏览器 X 已连接但没有站点使用它」，不静默无用；`welcome.sites` 为空数组即此情形。
 
-握手完成前，hub 不下发任何原语请求；**hello 之后、首个 `tabs` 事件到达之前**，hub 只可能下发 `claim`/`open`/`release`。扩展除 `hello` 外不发任何帧（`tabs` 事件在 hello 成功后发）。握手超时 5 s，超时断开。
+**收到首个 `tabs` 事件前，hub 不下发任何请求**（`claim`/`open` 都要先看候选清单）。扩展除 `hello` 外不发任何帧（`tabs` 事件在 hello 成功后发）。握手超时 5 s，超时断开。
 
 ## 3. 标签页 claim
 
-- **claim 的唯一触发源是 `tabs` 事件**（hello 后必发，变化时按 §5 节流重发）。hub 对配置里每个属于该浏览器的站点（`browser_id_for(site) == browserId`）在收到 `tabs` 后（重新）下发 `claim`，优先级：上次记录的 URL 精确匹配 → 带标记的候选（`marked: true`）→ `lastAccessed` 最新；无候选 → 按站点配置 `open`。每个（浏览器, 站点）恰好一个 claim。
+- **claim 的唯一触发源是 `tabs` 事件**（hello 后必发，变化时按 §5 节流重发）。hub 对配置里每个属于该浏览器的站点（`browser_id_for(site) == browserId`）在收到 `tabs` 后（重新）下发 `claim`，优先级：上次记录的 URL 精确匹配 → 带标记的候选（`marked: true`）→ `lastAccessed` 最新；无候选 → 按站点配置 `open`。每个（浏览器, 站点）恰好一个 claim。`claim` 对同一 tab 幂等（no-op）：每次 `tabs` 事件后 hub 可重复下发同一 claim，扩展不重复打标记/不抖动，只在需要换页时才换。
 - `claim` 成功时扩展打标记（见下），并 `chrome.tabs.update(tabId, {autoDiscardable: false})` 防 Sleeping Tabs 丢弃。
 - `open`：该（浏览器, 站点）已有 claim → 直接返回 `{tabId}`（no-op）。无 claim → 先在最新候选清单里按 URL 匹配，匹配到则 `claim` 它；否则 `chrome.tabs.create({url, active: active ?? false})`，**立即打标记并登记为该站点的 claim**（open 隐含 claim，避免与 `prune` 竞争）。`fresh: true` = 先关掉现有 claim 页再新建（`reopen` 语义，供 `require_layout`/`recover` 用）。`restoreWindow: true` 时另 `chrome.windows.update({state: "normal"})` 恢复最小化窗口，供 `require_layout` 用。
 - `close`：关掉当前 claim 页并清标记、清 claim。
@@ -200,7 +200,7 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 ## 10. 安全
 
 - **扩展独立令牌**：与控制台 token、远程访问密钥三者分离；每浏览器一把，复用远程访问密钥的生成/吊销 UX（控制台生成配对链接、options 页粘贴、可单独吊销，见 §0）。令牌只在 `hello` 首帧出现，不进 URL、不进日志；首次 hello 绑定 `browserId`（§2.5）。
-- **升级请求校验**：`/api/ext` 升级请求 `Origin` 必须是 `chrome-extension://<id>`，否则 403（§1）。
+- **升级请求校验**：`/api/ext` 升级请求 `Origin` 必须是 `chrome-extension://<id>`，否则 403（§1）；`<id>` 由 manifest 固定 `key` 推导、严格比对，不接受任意扩展 origin。
 - **权限最小化**：`storage`、`tabs`、`scripting`、`debugger`、`webNavigation`、`alarms`；`host_permissions` 仅 `https://muse.ai/*`、`https://hark.com/*`——协议再通用也开不了别的站点。
 - **无新增暴露面**：不开 `--remote-debugging-port`、不建新 profile、本机不新增无鉴权端口；`/api/ext` 与控制台同端口、令牌鉴权。
 - **帧级防护**：帧上限非对称 1/16 MiB（§1）；握手前除 hello 外的帧直接断开；未知 method 拒绝；`browserId`/`site` 做字符集校验后再进日志与注册表。
