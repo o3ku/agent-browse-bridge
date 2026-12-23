@@ -20,10 +20,14 @@ hark.com 标签页。通信合同见 [docs/ext-protocol.md](../docs/ext-protocol
 阶段 1+2（传输 + 只读面）：hello/welcome 握手、ping/pong 保活、退避重连、
 alarms 兜底、tabs 清单、claim/release/open/close/close_tab/prune、
 eval（MAIN world，页面 CSP 拦截时 nonce 注入兜底，路径见 status.evalVia）、
-navigate/reload、status。manifest 已声明 `debugger`/`tabGroups` 权限
-（阶段 3/5 用，避免更新新增权限时扩展被禁用等重新确认）。
-`snapshot`/`click`/`press`/`fill`/`upload`（debugger 真实输入）是阶段 3，
-当前回 `unknown_method`；页面事件观察器是阶段 4。
+navigate/reload、status。
+阶段 3（debugger 真实输入）：`snapshot`（AX outline + ref，格式见协议
+§4.1）、`click`（ref/selector 都是可信点击，遮挡/不可见回
+`not_actionable`，CDP 失败 DOM 兜底标 `via:"dom"`）、`press`、`fill`、
+`upload`。debugger 按需 attach，空闲 `policy.debuggerIdleDetachMs`
+（默认 8 s，含 eval 在内的任何请求重置计时）后 detach，状态经 `attach`
+事件上报；DevTools 占用 claim 页时这些方法回 `debugger_busy`，关闭
+DevTools 后重试（eval 不受影响）。页面事件观察器是阶段 4。
 
 ## 测试
 
@@ -32,5 +36,5 @@ node extension/test/mock-hub.mjs
 ```
 
 mock hub 按协议模拟 hub 侧（握手、令牌绑定、同令牌顶旧 4001、ping、
-请求关联），扩展核心逻辑（`src/connection.js`、`src/tabs.js`）与 chrome
+请求关联），扩展核心逻辑（`src/connection.js`、`src/tabs.js`、`src/debugger.js`）与 chrome
 API 解耦，在 node 下直接跑一致性测试。

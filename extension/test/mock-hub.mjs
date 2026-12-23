@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Mock hub + protocol consistency tests (issue #4 stage 1+2).
+// Mock hub + protocol consistency tests (issue #4 stages 1-3).
 //
 // The extension core (src/connection.js, src/tabs.js) is transport- and
 // chrome-agnostic, so this file drives it under node with:
@@ -7,7 +7,8 @@
 //     same-token supersede 4001, duplicate_browser, ping, request
 //     correlation) over a fake socket pair — no real WebSocket needed.
 //   - FakeTimers: manual clock for backoff/watchdog/throttle assertions.
-//   - FakeAdapter: in-memory chrome.tabs/scripting/storage.session.
+//   - FakeAdapter: in-memory chrome.tabs/scripting/storage.session plus a
+//     fake chrome.debugger CDP surface for the stage 3 primitives.
 //
 // Run: node extension/test/mock-hub.mjs   (exit 1 on any failure)
 
@@ -15,7 +16,8 @@ import assert from 'node:assert/strict';
 import { HubConnection } from '../src/connection.js';
 import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tabs.js';
 import { createChromeAdapter } from '../src/chrome-adapter.js';
-import { backoffMs, parsePairLink, validBrowserId } from '../src/protocol.js';
+import { METHOD_TIMEOUTS_MS, backoffMs, parsePairLink, validBrowserId } from '../src/protocol.js';
+import { axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
 
 const flush = async () => {
   for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r));
@@ -80,13 +82,14 @@ class FakeClientSocket {
 
 class MockHub {
   // tokens: { [token]: browserId | null } — null binds on first hello (§2.5)
-  constructor({ tokens, pingIntervalMs = 20_000, sites = ['muse', 'hark'], expectedProto = 1, welcomeProtoVersion = 1, holdHello = false }) {
+  constructor({ tokens, pingIntervalMs = 20_000, sites = ['muse', 'hark'], expectedProto = 1, welcomeProtoVersion = 1, holdHello = false, policy = { debuggerIdleDetachMs: 8000, heartbeatMs: 60000 } }) {
     this.tokens = new Map(Object.entries(tokens));
     this.pingIntervalMs = pingIntervalMs;
     this.sites = sites;
     this.expectedProto = expectedProto;
     this.welcomeProtoVersion = welcomeProtoVersion;
     this.holdHello = holdHello;
+    this.policy = policy;
     this.heldSockets = [];
     this.connections = new Map(); // browserId -> {socket, token}
     this.events = [];
@@ -152,7 +155,7 @@ class MockHub {
         pingIntervalMs: this.pingIntervalMs,
         sites: this.sites,
         claims: [],
-        policy: { debuggerIdleDetachMs: 8000, heartbeatMs: 60000 },
+        policy: this.policy,
       },
     }));
   }
@@ -190,6 +193,31 @@ class FakeAdapter {
     this.nextId = Math.max(0, ...this.tabs.keys()) + 1;
     this.session = {};
     this.updateCalls = [];
+    // Fake chrome.debugger state (stage 3).
+    this.dbgAttached = new Set();
+    this.dbgCalls = []; // [method, params]
+    this.dbgAttachError = null;
+    this.dbgAttachGate = null; // optional promise gating attach IPC
+    this.dbgDetachGate = null; // optional promise gating detach IPC
+    this.dbgExtraTargets = []; // extra getTargets() entries (reconcile)
+    this.evalCalls = []; // [tabId, expression]
+    this.selectAllCalls = [];
+    this.axNodes = defaultAxNodes();
+    this.axGate = null; // optional promise gating getFullAXTree
+    this.selectors = new Map([
+      ['body', { nodeId: 2, backend: 20 }],
+      ['#composer', { nodeId: 901, backend: 9010 }],
+      ['#sidebar', { nodeId: 30, backend: 30 }],
+      ['input[type=file]', { nodeId: 900, backend: 9000 }],
+    ]);
+    this.boxQuads = new Map(); // backend -> quad | 'hidden' | Error
+    this.clickProbe = 'ok'; // ok | hidden | disabled | covered
+    this.fillProbeState = { editable: true, readOnly: false, disabled: false, visible: true };
+    this.focusedBackend = null;
+    this.focusFails = false;
+    this.mouseError = null;
+    this.domClicks = [];
+    this.viewport = { w: 1280, h: 800 };
     this.evalImpl = async (tabId, expression) => {
       if (expression === 'undefined') return undefined;
       if (expression === 'boom') throw new Error('ReferenceError: boom');
@@ -225,6 +253,7 @@ class FakeAdapter {
   }
   async restoreWindow() {}
   async executeScript(tabId, expression) {
+    this.evalCalls.push([tabId, expression]);
     return { value: await this.evalImpl(tabId, expression), via: this.evalVia || 'direct' };
   }
   waitNavigation(tabId, timeoutMs) {
@@ -235,8 +264,105 @@ class FakeAdapter {
     }
     return new Promise((resolve) => this.navWaiters.set(tabId, resolve));
   }
+  async debuggerAttach(tabId) {
+    this.dbgCalls.push(['attach', { tabId }]);
+    if (this.dbgAttachGate) await this.dbgAttachGate;
+    if (this.dbgAttachError) throw this.dbgAttachError;
+    this.dbgAttached.add(tabId);
+  }
+  async debuggerDetach(tabId) {
+    this.dbgCalls.push(['detach', { tabId }]);
+    if (this.dbgDetachGate) await this.dbgDetachGate;
+    this.dbgAttached.delete(tabId);
+  }
+  async debuggerGetTargets() {
+    return [
+      ...[...this.dbgAttached].map((tabId) => ({
+        tabId, attached: true, url: this.tabs.get(tabId)?.url || '',
+      })),
+      ...this.dbgExtraTargets,
+    ];
+  }
+  async debuggerSend(tabId, method, params = {}) {
+    this.dbgCalls.push([method, params]);
+    switch (method) {
+      case 'DOM.enable':
+      case 'Accessibility.enable':
+      case 'Page.enable':
+      case 'DOM.scrollIntoViewIfNeeded':
+      case 'Runtime.releaseObject':
+      case 'Input.insertText':
+      case 'Input.dispatchKeyEvent':
+      case 'DOM.setFileInputFiles':
+        return {};
+      case 'Accessibility.getFullAXTree':
+        if (this.axGate) await this.axGate;
+        return { nodes: this.axNodes };
+      case 'DOM.getDocument':
+        return { root: { nodeId: 1 } };
+      case 'DOM.querySelector': {
+        if (params.selector.includes('>>>')) throw new Error('DOM Error while querying');
+        return { nodeId: this.selectors.get(params.selector)?.nodeId || 0 };
+      }
+      case 'DOM.describeNode': {
+        const hit = [...this.selectors.values()].find((v) => v.nodeId === params.nodeId);
+        return { node: { backendNodeId: hit?.backend || 0 } };
+      }
+      case 'DOM.getBoxModel': {
+        const quad = this.boxQuads.get(params.backendNodeId);
+        if (quad instanceof Error) throw quad;
+        if (quad === 'hidden') throw new Error('Could not compute box model.');
+        return { model: { content: quad || [60, 40, 160, 40, 160, 80, 60, 80] } };
+      }
+      case 'Page.getLayoutMetrics':
+        return { cssVisualViewport: { clientWidth: this.viewport.w, clientHeight: this.viewport.h } };
+      case 'DOM.resolveNode':
+        return { object: { objectId: `obj-${params.backendNodeId}` } };
+      case 'Runtime.callFunctionOn': {
+        const backend = Number(String(params.objectId).replace('obj-', ''));
+        const fn = params.functionDeclaration;
+        if (fn.includes('elementFromPoint')) return { result: { value: this.clickProbe } };
+        if (fn.includes('isContentEditable')) {
+          return { result: { value: { ...this.fillProbeState, focused: this.focusedBackend === backend } } };
+        }
+        if (fn.includes('this.select')) {
+          this.selectAllCalls.push(backend);
+          return { result: { value: true } };
+        }
+        if (fn.includes('this.click()')) {
+          this.domClicks.push(backend);
+          return { result: { value: true } };
+        }
+        return { result: { value: null } };
+      }
+      case 'DOM.focus':
+        if (!this.focusFails) this.focusedBackend = params.backendNodeId;
+        return {};
+      case 'Input.dispatchMouseEvent':
+        if (this.mouseError) throw this.mouseError;
+        return {};
+      default:
+        throw new Error(`fake debugger: unhandled ${method}`);
+    }
+  }
+  dbg(method) {
+    return this.dbgCalls.filter(([m]) => m === method).map(([, params]) => params);
+  }
   async sessionGet(key) { return this.session[key]; }
   async sessionSet(key, value) { this.session[key] = value; }
+}
+
+function defaultAxNodes() {
+  return [
+    { nodeId: '1', ignored: false, role: { value: 'WebArea' }, name: { value: 'muse' }, backendDOMNodeId: 10, childIds: ['2', '3', '6', '8'] },
+    { nodeId: '2', ignored: false, role: { value: 'heading' }, name: { value: 'Welcome' }, backendDOMNodeId: 11, childIds: [], properties: [{ name: 'level', value: { value: 1 } }] },
+    { nodeId: '3', ignored: true, role: { value: 'generic' }, name: { value: '' }, childIds: ['4', '5'] },
+    { nodeId: '4', ignored: false, role: { value: 'button' }, name: { value: 'Projects' }, backendDOMNodeId: 12, childIds: [] },
+    { nodeId: '5', ignored: false, role: { value: 'textbox' }, name: { value: 'Message' }, backendDOMNodeId: 13, childIds: [] },
+    { nodeId: '6', ignored: false, role: { value: 'button' }, name: { value: 'Send' }, backendDOMNodeId: 14, childIds: [], properties: [{ name: 'disabled', value: { value: true } }] },
+    { nodeId: '8', ignored: false, role: { value: 'region' }, name: { value: 'Sidebar' }, backendDOMNodeId: 30, childIds: ['9'] },
+    { nodeId: '9', ignored: false, role: { value: 'button' }, name: { value: 'New chat' }, backendDOMNodeId: 31, childIds: [] },
+  ];
 }
 
 function makeExtension({ hub, adapter, config, timers, now, logs }) {
@@ -253,7 +379,7 @@ function makeExtension({ hub, adapter, config, timers, now, logs }) {
     random: () => 0.5, // jitter factor exactly 1.0
     now,
     log: (m) => logs?.push(m),
-    onConnected: () => { tabs.sendTabs(true); },
+    onConnected: (welcome) => { tabs.setPolicy(welcome?.policy); tabs.sendTabs(true); },
   });
   return { tabs, connection };
 }
@@ -344,8 +470,11 @@ await test('hello/welcome, tabs after connect, claim, eval, navigate, status', a
   assert.deepEqual(status.evalVia, { muse: 'direct' });
   assert.equal(status.tabs.length, 1);
 
-  // Stage 3 + unknown methods: unknown_method, connection stays up.
-  await assert.rejects(hub.request('vivaldi-dell', 'snapshot', { site: 'muse' }), (e) => e.code === 'unknown_method');
+  // Stage 3 methods are implemented; truly unknown ones still get
+  // unknown_method and the connection stays up.
+  const snap = await hub.request('vivaldi-dell', 'snapshot', { site: 'muse' });
+  assert.match(snap.outline, /- button "Projects" \[ref=e3\]/);
+  assert.deepEqual((await hub.request('vivaldi-dell', 'status')).attachedSites, ['muse']);
   await assert.rejects(hub.request('vivaldi-dell', 'nope'), (e) => e.code === 'unknown_method');
   assert.equal(connection.state, 'connected');
   connection.stop();
@@ -668,6 +797,25 @@ await test('chrome adapter: InjectionResult.error, CSP nonce fallback, nav soft 
       (e) => e.code === 'eval_error' && e.via === 'direct' && /nope/.test(e.message),
     );
 
+    // Debugger forwarding (stage 3): attach/detach/sendCommand pass through.
+    const dbgCalls = [];
+    globalThis.chrome.debugger = {
+      attach: async (target, version) => dbgCalls.push(['attach', target, version]),
+      detach: async (target) => dbgCalls.push(['detach', target]),
+      sendCommand: async (target, method, params) => { dbgCalls.push(['send', target, method, params]); return { ok: 1 }; },
+      getTargets: async () => [{ tabId: 7, attached: true, url: 'https://muse.ai/' }],
+    };
+    await adapter.debuggerAttach(7);
+    assert.deepEqual(await adapter.debuggerSend(7, 'DOM.enable', {}), { ok: 1 });
+    assert.deepEqual(await adapter.debuggerGetTargets(),
+      [{ tabId: 7, attached: true, url: 'https://muse.ai/' }]);
+    await adapter.debuggerDetach(7);
+    assert.deepEqual(dbgCalls, [
+      ['attach', { tabId: 7 }, '1.3'],
+      ['send', { tabId: 7 }, 'DOM.enable', {}],
+      ['detach', { tabId: 7 }],
+    ]);
+
     // Navigation soft timeout resolves null and removes listeners.
     const soft = adapter.waitNavigation(9, 10);
     assert.equal(listeners.committed.size, 1);
@@ -823,5 +971,431 @@ await test('welcome validation, handshake drop, label hint, superseded release',
   second.connection.stop();
 });
 
+
+// ---- stage 3: debugger primitives (protocol §4/§4.1/§6/§9) ----
+
+async function makeStage3({ idleDetachMs = 5000 } = {}) {
+  const timers = new FakeTimers();
+  const hub = new MockHub({
+    tokens: { ['a'.repeat(64)]: null },
+    pingIntervalMs: 3_600_000, // keep the watchdog out of idle-timer advances
+    policy: { debuggerIdleDetachMs: idleDetachMs, heartbeatMs: 60000 },
+  });
+  const adapter = new FakeAdapter([{ id: 11, url: 'https://muse.ai/thread/1', title: 'Muse' }]);
+  const ext = makeExtension({
+    hub, adapter, timers,
+    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' },
+  });
+  await ext.connection.ensureConnected();
+  await flush();
+  await hub.request('vivaldi-dell', 'claim', { site: 'muse', tabId: 11 });
+  const req = (method, params) => hub.request('vivaldi-dell', method, params);
+  const attachEvents = () => hub.eventsNamed('attach').map((e) => e.params);
+  return { timers, hub, adapter, req, attachEvents, ...ext };
+}
+
+await test('stage3 pure helpers: ax outline grammar, key specs, timeouts', async () => {
+  const { outline, refs } = axOutline(defaultAxNodes(), 200);
+  assert.equal(outline, [
+    '- WebArea "muse" [ref=e1]',
+    '  - heading "Welcome" [level=1] [ref=e2]',
+    '  - button "Projects" [ref=e3]',
+    '  - textbox "Message" [ref=e4]',
+    '  - button "Send" [disabled] [ref=e5]',
+    '  - region "Sidebar" [ref=e6]',
+    '    - button "New chat" [ref=e7]',
+    '',
+  ].join('\n'));
+  assert.equal(refs.get('e3'), 12);
+  assert.equal(axOutline(defaultAxNodes(), 2).outline.split('\n').filter(Boolean).length, 2);
+  const within = axOutline(defaultAxNodes(), 200, 30);
+  assert.match(within.outline, /^- region "Sidebar" \[ref=e1\]\n {2}- button "New chat" \[ref=e2\]\n$/);
+  assert.equal(within.refs.get('e2'), 31);
+  // Quotes/newlines in names cannot break the line grammar (§4.1).
+  const messy = axOutline([
+    { nodeId: '1', role: { value: 'button' }, name: { value: 'Say "hi"\nnow' }, backendDOMNodeId: 5, childIds: [] },
+  ], 200);
+  assert.equal(messy.outline, `- button "Say 'hi' now" [ref=e1]\n`);
+
+  assert.deepEqual(keySpec('Enter'), { key: 'Enter', code: 'Enter', vk: 13, text: '\r' });
+  assert.deepEqual(keySpec('Shift+Tab'), { key: 'Tab', code: 'Tab', vk: 9, modifiers: 8 });
+  assert.equal(keySpec('a').code, 'KeyA');
+  assert.equal(keySpec('5').code, 'Digit5');
+  assert.equal(keySpec('PageDown').vk, 34);
+  for (const bad of ['F5', 'Space', 'A', 'Ctrl+A', '', 13]) {
+    assert.throws(() => keySpec(bad), (e) => e.code === 'invalid_params');
+  }
+  assert.ok(clickPointOnScreen(100, 200, 1280, 800));
+  assert.ok(!clickPointOnScreen(100, 900, 1280, 800));
+  assert.ok(!clickPointOnScreen(Number.NaN, 100, 1280, 800));
+  // Extension-side caps from protocol §4 (upload is 120 s in the doc).
+  assert.equal(METHOD_TIMEOUTS_MS.snapshot, 60_000);
+  assert.equal(METHOD_TIMEOUTS_MS.click, 60_000);
+  assert.equal(METHOD_TIMEOUTS_MS.press, 30_000);
+  assert.equal(METHOD_TIMEOUTS_MS.fill, 60_000);
+  assert.equal(METHOD_TIMEOUTS_MS.upload, 120_000);
+});
+
+await test('snapshot attach + outline/maxItems/within, idle detach, stale_ref', async () => {
+  const { timers, adapter, req, attachEvents, connection } = await makeStage3();
+  const snap = await req('snapshot', { site: 'muse' });
+  assert.match(snap.outline, /- heading "Welcome" \[level=1\] \[ref=e2\]/);
+  assert.deepEqual(adapter.dbg('attach'), [{ tabId: 11 }]);
+  assert.deepEqual(attachEvents(), [{ site: 'muse', attached: true }]);
+  assert.deepEqual((await req('status')).attachedSites, ['muse']);
+
+  const truncated = await req('snapshot', { site: 'muse', maxItems: 2 });
+  assert.equal(truncated.outline.split('\n').filter(Boolean).length, 2);
+  assert.equal(adapter.dbg('attach').length, 1, 'one attach reused across the flow');
+
+  const within = await req('snapshot', { site: 'muse', within: '#sidebar' });
+  assert.match(within.outline, /^- region "Sidebar"/);
+  assert.ok(!within.outline.includes('Projects'), 'within outputs only the subtree');
+  await assert.rejects(req('snapshot', { site: 'muse', within: '#missing' }), (e) => e.code === 'invalid_params');
+  await assert.rejects(req('snapshot', { site: 'muse', maxItems: 0 }), (e) => e.code === 'invalid_params');
+
+  // Idle detach: eval counts as activity and resets the timer (§6).
+  await timers.advance(4000);
+  await req('eval', { site: 'muse', expression: '1+1' });
+  await timers.advance(4000);
+  assert.ok(adapter.dbgAttached.has(11), 'eval reset the idle timer');
+  await timers.advance(1000);
+  assert.ok(!adapter.dbgAttached.has(11), 'detached after full idle interval');
+  assert.deepEqual(attachEvents().at(-1), { site: 'muse', attached: false, reason: 'idle_detach' });
+  assert.deepEqual((await req('status')).attachedSites, []);
+
+  // Refs die with the attach; clicking one must not re-attach to fail.
+  const attaches = adapter.dbg('attach').length;
+  await assert.rejects(req('click', { site: 'muse', ref: 'e2' }), (e) => e.code === 'stale_ref');
+  assert.equal(adapter.dbg('attach').length, attaches);
+  connection.stop();
+});
+
+await test('idle detach never fires mid-request', async () => {
+  const { timers, adapter, req, connection } = await makeStage3();
+  // Even the first attach (session created mid-request) must not
+  // idle-detach while its own snapshot is still running.
+  let releaseGate;
+  adapter.axGate = new Promise((r) => { releaseGate = r; });
+  const pending = req('snapshot', { site: 'muse' });
+  await flush();
+  await timers.advance(30_000); // past idle, under the 60 s method cap
+  assert.ok(adapter.dbgAttached.has(11), 'in-flight request holds the attach');
+  releaseGate();
+  adapter.axGate = null;
+  await pending;
+  await timers.advance(5000);
+  assert.ok(!adapter.dbgAttached.has(11), 'idle timer runs from request end');
+  connection.stop();
+});
+
+await test('click: trusted coords, covered/hidden/outside, DOM fallback', async () => {
+  const { adapter, req, connection } = await makeStage3();
+  await req('snapshot', { site: 'muse' });
+
+  // Ref click: scroll + box centre (110,60) + move/press/release.
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), {});
+  assert.deepEqual(adapter.dbg('DOM.scrollIntoViewIfNeeded').at(-1), { backendNodeId: 12 });
+  assert.deepEqual(
+    adapter.dbg('Input.dispatchMouseEvent').map((p) => [p.type, p.x, p.y]),
+    [['mouseMoved', 110, 60], ['mousePressed', 110, 60], ['mouseReleased', 110, 60]],
+  );
+
+  // Selector click resolves through DOM.querySelector + describeNode.
+  adapter.selectors.set('#send', { nodeId: 902, backend: 9020 });
+  assert.deepEqual(await req('click', { site: 'muse', selector: '#send' }), {});
+  assert.deepEqual(adapter.dbg('DOM.getBoxModel').at(-1), { backendNodeId: 9020 });
+
+  // Occlusion / visibility / viewport failures are not_actionable (§9).
+  adapter.clickProbe = 'covered';
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'not_actionable' && /covered/.test(e.message));
+  adapter.clickProbe = 'hidden';
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'not_actionable' && /hidden/.test(e.message));
+  adapter.clickProbe = 'ok';
+  adapter.boxQuads.set(12, 'hidden');
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'not_actionable' && /hidden/.test(e.message));
+  adapter.boxQuads.set(12, [60, 900, 160, 900, 160, 940, 60, 940]); // below the fold
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'not_actionable' && /hidden/.test(e.message));
+  adapter.boxQuads.delete(12);
+
+  // CDP mouse failure before press -> DOM click fallback, via:"dom".
+  adapter.mouseError = new Error('Input.dispatchMouseEvent failed');
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), { via: 'dom' });
+  assert.deepEqual(adapter.domClicks, [12]);
+  adapter.mouseError = null;
+
+  await assert.rejects(req('click', { site: 'muse', ref: 'e99' }), (e) => e.code === 'stale_ref');
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3', selector: '#send' }), (e) => e.code === 'invalid_params');
+  await assert.rejects(req('click', { site: 'muse', selector: '#missing' }), (e) => e.code === 'invalid_params');
+  await assert.rejects(req('click', { site: 'muse' }), (e) => e.code === 'invalid_params');
+  connection.stop();
+});
+
+await test('press: focus, key codes, body/no-target, invalid keys', async () => {
+  const { adapter, req, connection } = await makeStage3();
+  await req('snapshot', { site: 'muse' });
+
+  assert.deepEqual(await req('press', { site: 'muse', selector: '#composer', key: 'Enter' }), {});
+  assert.deepEqual(adapter.dbg('DOM.focus').at(-1), { backendNodeId: 9010 });
+  assert.deepEqual(adapter.dbg('Input.dispatchKeyEvent').slice(-2), [
+    { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' },
+    { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 },
+  ]);
+
+  await req('press', { site: 'muse', ref: 'e4', key: 'Shift+Tab' });
+  assert.deepEqual(adapter.dbg('DOM.focus').at(-1), { backendNodeId: 13 });
+  assert.equal(adapter.dbg('Input.dispatchKeyEvent').at(-2).modifiers, 8);
+  assert.equal(adapter.dbg('Input.dispatchKeyEvent').at(-2).key, 'Tab');
+
+  await req('press', { site: 'muse', key: 'a' });
+  assert.equal(adapter.dbg('Input.dispatchKeyEvent').at(-2).code, 'KeyA');
+  await req('press', { site: 'muse', key: '5' });
+  assert.equal(adapter.dbg('Input.dispatchKeyEvent').at(-2).code, 'Digit5');
+
+  // selector "body" never focuses (§4).
+  const focusCalls = adapter.dbg('DOM.focus').length;
+  await req('press', { site: 'muse', selector: 'body', key: 'Escape' });
+  assert.equal(adapter.dbg('DOM.focus').length, focusCalls);
+
+  // Unresolvable selector (composer not mounted / unparseable) must not
+  // block the key (§4 "可解析则先 focus"); stale ref still fails below.
+  assert.deepEqual(await req('press', { site: 'muse', selector: '#not-mounted', key: 'Enter' }), {});
+  assert.equal(adapter.dbg('Input.dispatchKeyEvent').at(-2).key, 'Enter');
+  assert.deepEqual(await req('press', { site: 'muse', selector: '>>>bad', key: 'Escape' }), {});
+  assert.equal(adapter.dbg('Input.dispatchKeyEvent').at(-2).key, 'Escape');
+
+  const keyCalls = adapter.dbg('Input.dispatchKeyEvent').length;
+  await assert.rejects(req('press', { site: 'muse', key: 'F5' }), (e) => e.code === 'invalid_params');
+  await assert.rejects(req('press', { site: 'muse', ref: 'e99', key: 'Enter' }), (e) => e.code === 'stale_ref');
+  assert.equal(adapter.dbg('Input.dispatchKeyEvent').length, keyCalls, 'no key dispatched on failure');
+  connection.stop();
+});
+
+await test('fill: insertText verbatim + submit Enter, force/editable rules; upload', async () => {
+  const { timers, adapter, req, connection } = await makeStage3();
+  await req('snapshot', { site: 'muse' });
+
+  assert.deepEqual(
+    await req('fill', { site: 'muse', selector: '#composer', value: 'line1\nline2', submit: true, force: false }),
+    {},
+  );
+  assert.deepEqual(adapter.dbg('Input.insertText').at(-1), { text: 'line1\nline2' });
+  assert.deepEqual(adapter.dbg('Input.dispatchKeyEvent').slice(-2), [
+    { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' },
+    { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 },
+  ]);
+
+  // No submit -> no Enter.
+  const keyCalls = adapter.dbg('Input.dispatchKeyEvent').length;
+  await req('fill', { site: 'muse', ref: 'e4', value: 'hi', submit: false, force: false });
+  assert.equal(adapter.dbg('Input.dispatchKeyEvent').length, keyCalls);
+
+  // Hidden target: rejected without force, allowed with force (§4).
+  adapter.fillProbeState = { editable: true, readOnly: false, disabled: false, visible: false };
+  await assert.rejects(
+    req('fill', { site: 'muse', selector: '#composer', value: 'x', submit: false, force: false }),
+    (e) => e.code === 'not_actionable' && /hidden/.test(e.message),
+  );
+  // force replaces existing content: select-all + Backspace before insert.
+  const callsBeforeForce = adapter.dbgCalls.length;
+  await req('fill', { site: 'muse', selector: '#composer', value: 'x', submit: false, force: true });
+  assert.deepEqual(adapter.selectAllCalls, [9010]);
+  const forceSeq = adapter.dbgCalls.slice(callsBeforeForce)
+    .map(([m, p]) => (m === 'Input.dispatchKeyEvent' ? `${m}:${p.key}` : m));
+  assert.ok(forceSeq.indexOf('Input.dispatchKeyEvent:Backspace') >= 0
+    && forceSeq.indexOf('Input.dispatchKeyEvent:Backspace') < forceSeq.indexOf('Input.insertText'),
+  'Backspace dispatched before insertText under force');
+  // Non-force fill does not clear.
+  adapter.fillProbeState = { editable: true, readOnly: false, disabled: false, visible: true };
+  await req('fill', { site: 'muse', selector: '#composer', value: 'y', submit: false, force: false });
+  assert.deepEqual(adapter.selectAllCalls, [9010], 'no select-all without force');
+
+  // Not editable / readOnly fails even with force.
+  adapter.fillProbeState = { editable: false, readOnly: false, disabled: false, visible: true };
+  await assert.rejects(
+    req('fill', { site: 'muse', selector: '#composer', value: 'x', submit: false, force: true }),
+    (e) => e.code === 'not_actionable',
+  );
+  adapter.fillProbeState = { editable: true, readOnly: true, disabled: false, visible: true };
+  await assert.rejects(
+    req('fill', { site: 'muse', selector: '#composer', value: 'x', submit: false, force: true }),
+    (e) => e.code === 'not_actionable',
+  );
+  adapter.fillProbeState = { editable: true, readOnly: false, disabled: false, visible: true };
+  await assert.rejects(req('fill', { site: 'muse', selector: '#composer', value: 42 }), (e) => e.code === 'invalid_params');
+
+  // Upload: default selector, nodeId resolution, absolute paths only.
+  assert.deepEqual(await req('upload', { site: 'muse', files: ['C:\\tmp\\a.png', 'D:\\b.txt'] }), {});
+  assert.deepEqual(adapter.dbg('DOM.setFileInputFiles').at(-1), { files: ['C:\\tmp\\a.png', 'D:\\b.txt'], nodeId: 900 });
+  adapter.selectors.set('#file2', { nodeId: 903, backend: 9030 });
+  await req('upload', { site: 'muse', files: ['/tmp/a.png'], selector: '#file2' });
+  assert.deepEqual(adapter.dbg('DOM.setFileInputFiles').at(-1), { files: ['/tmp/a.png'], nodeId: 903 });
+  await assert.rejects(req('upload', { site: 'muse', files: ['relative.png'] }), (e) => e.code === 'invalid_params');
+  await assert.rejects(req('upload', { site: 'muse', files: [] }), (e) => e.code === 'invalid_params');
+
+  // No input yet (hark creates it on demand): click attach button via
+  // MAIN-world eval, wait 800 ms, query again.
+  adapter.selectors.delete('input[type=file]');
+  adapter.evalImpl = async (tabId, expression) => {
+    if (expression.includes('Attach file')) {
+      adapter.selectors.set('input[type=file]', { nodeId: 904, backend: 9040 });
+      return true;
+    }
+    return { tabId, expression };
+  };
+  const evalsBefore = adapter.evalCalls.length;
+  const uploadPending = req('upload', { site: 'muse', files: ['/tmp/a.png'] });
+  await flush();
+  assert.ok(adapter.evalCalls.length > evalsBefore
+    && adapter.evalCalls.at(-1)[1].includes('Add attachment'), 'attach button clicked');
+  await timers.advance(800);
+  assert.deepEqual(await uploadPending, {});
+  assert.deepEqual(adapter.dbg('DOM.setFileInputFiles').at(-1), { files: ['/tmp/a.png'], nodeId: 904 });
+
+  // Still nothing after the fallback click: invalid_params.
+  const missingPending = req('upload', { site: 'muse', files: ['/tmp/a.png'], selector: '#missing' });
+  const missingAssert = assert.rejects(missingPending, (e) => e.code === 'invalid_params');
+  await flush();
+  await timers.advance(800);
+  await missingAssert;
+  connection.stop();
+});
+
+await test('debugger_busy, external detach, release/navigation/tab-gone reasons', async () => {
+  const { adapter, req, attachEvents, tabs, connection } = await makeStage3();
+
+  // DevTools holds the tab: debugger_busy with the close-DevTools hint,
+  // and the eval path is unaffected (§6).
+  adapter.dbgAttachError = new Error('Another debugger is already attached to the tab with id: 11.');
+  await assert.rejects(req('snapshot', { site: 'muse' }),
+    (e) => e.code === 'debugger_busy' && /DevTools/.test(e.message));
+  assert.deepEqual(await req('eval', { site: 'muse', expression: '1+1' }), { value: { tabId: 11, expression: '1+1' } });
+  adapter.dbgAttachError = null;
+
+  // DevTools takeover mid-attach: mapped reason, refs stale afterwards.
+  await req('snapshot', { site: 'muse' });
+  tabs.onDebuggerDetach(11, 'replaced_with_devtools');
+  await flush();
+  assert.deepEqual(attachEvents().at(-1), { site: 'muse', attached: false, reason: 'devtools' });
+  assert.deepEqual((await req('status')).attachedSites, []);
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }), (e) => e.code === 'stale_ref');
+
+  // User cancel on the infobar.
+  await req('snapshot', { site: 'muse' });
+  tabs.onDebuggerDetach(11, 'canceled_by_user');
+  await flush();
+  assert.deepEqual(attachEvents().at(-1), { site: 'muse', attached: false, reason: 'canceled_by_user' });
+
+  // Navigation kills refs but keeps the attach (§6).
+  await req('snapshot', { site: 'muse' });
+  await tabs.onTabNavigated(11, 'https://muse.ai/thread/2');
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }), (e) => e.code === 'stale_ref');
+  assert.ok(adapter.dbgAttached.has(11), 'attach survives navigation');
+  await req('snapshot', { site: 'muse' });
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), {});
+
+  // Hub release detaches with reason release.
+  await req('release', { site: 'muse' });
+  assert.deepEqual(attachEvents().at(-1), { site: 'muse', attached: false, reason: 'release' });
+  assert.ok(!adapter.dbgAttached.has(11));
+
+  // Claim tab closed by the user: tab_gone.
+  await req('claim', { site: 'muse', tabId: 11 });
+  await req('snapshot', { site: 'muse' });
+  await adapter.removeTab(11);
+  await tabs.onTabRemoved(11);
+  await flush();
+  assert.deepEqual(attachEvents().at(-1), { site: 'muse', attached: false, reason: 'tab_gone' });
+  connection.stop();
+});
+
+
+await test('PR #7 review: detach race, attaching detach, reconcile, markers', async () => {
+  const { timers, adapter, req, attachEvents, tabs, connection } = await makeStage3();
+
+  // Self-initiated detach echo must not kill the next session: gate the
+  // idle-detach IPC, fire onDetach during it, then snapshot (waits out
+  // the detach, re-attaches cleanly, no canceled_by_user event).
+  await req('snapshot', { site: 'muse' });
+  let releaseDetach;
+  adapter.dbgDetachGate = new Promise((r) => { releaseDetach = r; });
+  const releasePending = timers.advance(5000); // idle detach fires, gated
+  await flush();
+  tabs.onDebuggerDetach(11, 'canceled_by_user'); // echo of our own detach
+  const snapPending = req('snapshot', { site: 'muse' });
+  await flush();
+  assert.equal(adapter.dbg('attach').length, 1, 'new attach waits for in-flight detach');
+  adapter.dbgDetachGate = null;
+  releaseDetach();
+  await releasePending;
+  await snapPending;
+  assert.equal(adapter.dbg('attach').length, 2);
+  assert.ok(adapter.dbgAttached.has(11));
+  assert.ok(!attachEvents().some((e) => e.reason === 'canceled_by_user'),
+    'own detach echo swallowed, not misreported');
+  assert.deepEqual((await req('status')).attachedSites, ['muse']);
+
+  // Same-document navigation keeps refs; document navigation kills them.
+  await tabs.onTabNavigated(11, 'https://muse.ai/thread/2', { sameDocument: true });
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), {},
+    'pushState navigation does not stale refs');
+
+  // Detach during attach IPC: waits, then detaches — no leaked attach.
+  await req('release', { site: 'muse' });
+  await req('claim', { site: 'muse', tabId: 11 });
+  let releaseAttach;
+  adapter.dbgAttachGate = new Promise((r) => { releaseAttach = r; });
+  const snap2 = req('snapshot', { site: 'muse' });
+  await flush();
+  const release2 = req('release', { site: 'muse' });
+  await flush();
+  adapter.dbgAttachGate = null;
+  releaseAttach();
+  await snap2.catch(() => {}); // snapshot may fail once session is gone
+  await release2;
+  await flush();
+  assert.ok(!adapter.dbgAttached.has(11), 'attach completed then detached, not leaked');
+  assert.deepEqual((await req('status')).attachedSites, []);
+
+  // SW-restart reconciliation: leftover muse attach detached, other
+  // sites' targets untouched, unattached targets ignored.
+  adapter.dbgAttached.add(11);
+  adapter.dbgExtraTargets = [
+    { tabId: 99, attached: true, url: 'https://example.com/' },
+    { tabId: 98, attached: false, url: 'https://hark.com/chat' },
+  ];
+  await tabs.reconcileDebugger();
+  assert.ok(!adapter.dbgAttached.has(11), 'leftover muse attach detached');
+  assert.ok(!adapter.dbg('detach').some((p) => p.tabId === 99 || p.tabId === 98),
+    'non-site / unattached targets untouched');
+  adapter.dbgExtraTargets = [];
+
+  // AX markers: token strings and top-level fields.
+  const marked = axOutline([
+    {
+      nodeId: '1', role: { value: 'button' }, name: { value: 'Menu' }, backendDOMNodeId: 5, childIds: [],
+      properties: [
+        { name: 'expanded', value: { value: 'expanded' } },
+        { name: 'pressed', value: { value: 'mixed' } },
+        { name: 'checked', value: { value: 'true' } },
+      ],
+      selected: true,
+    },
+  ], 200);
+  assert.equal(marked.outline,
+    '- button "Menu" [checked] [expanded] [selected] [pressed=mixed] [ref=e1]\n');
+
+  // Unknown attach failure is internal, not debugger_busy.
+  assert.equal(classifyAttachFailure(new Error('Cannot access a chrome:// URL')).code, 'internal');
+  assert.equal(
+    classifyAttachFailure(new Error('Another debugger is already attached')).code,
+    'debugger_busy',
+  );
+  connection.stop();
+});
 
 console.log(`mock-hub: ${passed} test groups passed`);

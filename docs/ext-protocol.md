@@ -109,8 +109,8 @@
 - `navigate`：`chrome.tabs.update` 后，在该 tab `webNavigation.onCommitted`（frameId 0）或 `onHistoryStateUpdated`（同文档）时返回 `{url: 提交后的 URL}`；5 s 内未提交也返回当前 URL（soft）。`reload` 同理。
 - `click`：`ref` 或 `selector` **都是可信点击**（按需 attach → `DOM.scrollIntoViewIfNeeded` + `DOM.getBoxModel` + 视口/遮挡校验 + `Input.dispatchMouseEvent`；selector 先 `DOM.querySelector` 解析为 backendDOMNodeId）。DOM click 只作 CDP 失败时的兜底，且 result 标 `via: "dom"`。被遮挡/不可见 → `not_actionable`（§9）。`click` 因此在 §6 的 attach 列表内。
 - `press`：`key` 集合至少 `Enter, Escape, Tab, Shift+Tab, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, a-z, 0-9`，其它 → `invalid_params`。`ref`/`selector` 可解析则先 focus；`selector: "body"` 不 focus。
-- `fill`：focus → `Input.insertText(value)`（多行原样）→ `submit: true` 对焦点元素 dispatch Enter（keyDown 带 `text: "\r"` + keyUp）；`force: true` 跳过可见/可用检查但仍须可编辑，否则 `not_actionable`。
-- `upload` 按需 attach → `DOM.setFileInputFiles({files, nodeId})`（nodeId 由 selector 解析）。文件由**浏览器进程**直接读取 hub 所在机器上的本机绝对路径——hub 与浏览器恒在同一台机器，内容不经扩展、不过 WS；大小上限沿用现有 32/64 MiB（单文件/总）。
+- `fill`：focus → `Input.insertText(value)`（多行原样）→ `submit: true` 对焦点元素 dispatch Enter（keyDown 带 `text: "\r"` + keyUp）；`force: true` 跳过可见/可用检查但仍须可编辑，否则 `not_actionable`，且 `force` 同时替换原有内容（focus 后全选 + Backspace 再插入，与 relay/旧驱动一致）。
+- `upload` 按需 attach → `DOM.setFileInputFiles({files, nodeId})`（nodeId 由 selector 解析）；selector 解析不到时先在 MAIN world 点附件按钮（`Attach file`/`Add attachment`）等 800 ms 再查一次（hark 的 input 按需创建），仍无才 `invalid_params`。文件由**浏览器进程**直接读取 hub 所在机器上的本机绝对路径——hub 与浏览器恒在同一台机器，内容不经扩展、不过 WS；大小上限沿用现有 32/64 MiB（单文件/总）。
 - `status`：hub 以连接/attach/tabs 事件维护状态，`status` 只在「诊断」刷新时调用，不随控制台 2 s 轮询。
 - `close_tab` 供控制台「关闭遗留页」用（现 `POST /api/tabs/close`）；只关 muse/hark host 的页，其它 host → `invalid_params`。
 

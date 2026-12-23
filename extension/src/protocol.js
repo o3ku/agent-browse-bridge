@@ -3,7 +3,7 @@
 // (extension/test/mock-hub.mjs).
 
 export const PROTO_VERSION = 1;
-export const EXT_VERSION = '0.1.0';
+export const EXT_VERSION = '0.2.0';
 export const DEFAULT_HUB_URL = 'ws://127.0.0.1:3220/api/ext';
 
 // Frame caps are asymmetric (protocol §1): hub -> extension carries only
@@ -35,11 +35,6 @@ export const METHOD_TIMEOUTS_MS = {
   release: 5_000,
   prune: 10_000,
 };
-
-// Stage 3 primitives: known to the protocol, not implemented yet. They are
-// answered with unknown_method (the version-skew code) so the hub can tell
-// the user to update the extension instead of treating it as a page error.
-export const STAGE3_METHODS = ['snapshot', 'click', 'press', 'fill', 'upload'];
 
 export class ExtError extends Error {
   constructor(code, message) {
