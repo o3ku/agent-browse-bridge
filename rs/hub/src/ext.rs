@@ -1084,7 +1084,7 @@ impl ExtRegistry {
                 "url": t.get("url").cloned().unwrap_or(Value::Null),
                 "title": t.get("title").cloned().unwrap_or(Value::Null),
                 "browser": &*c.browser_id,
-                "group": claims.iter().find(|(_, id)| Some(*id) == t.get("tabId").and_then(|v| v.as_i64())).map(|(f, _)| f.clone()).unwrap_or_default(),
+                "group": claims.iter().find(|(_, id)| t.get("tabId").and_then(|v| v.as_i64()) == Some(**id)).map(|(f, _)| f.clone()).unwrap_or_default(),
             })).collect::<Vec<_>>()
         }).collect();
         let mut v = json!({
