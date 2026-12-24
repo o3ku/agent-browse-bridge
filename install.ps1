@@ -100,15 +100,17 @@ if (-not $src) {
 Step 1 "Installing files to $Dir  (-Dir to change)"
 if ($src -ne $Dir) {
   New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-  foreach ($item in 'agent-bridge.exe','page','public','AgentBridge.vbs') {
+  foreach ($item in 'agent-bridge.exe','page','public','extension','AgentBridge.vbs') {
     $from = Join-Path $src $item; $to = Join-Path $Dir $item
+    # extension/ ships since 0.3.67 (issue #4); an older zip is not incomplete, it just has none.
+    if ($item -eq 'extension' -and -not (Test-Path $from)) { Say "note: this Release has no extension/ folder (pre-0.3.67)"; continue }
     if (-not (Test-Path $from)) { Fail "missing $item next to install.ps1 (not a complete Release zip?)" }
     # Directories: copy CONTENTS (*), not the folder itself. Copy-Item <dir> <existing dir> -Recurse nests it as
     # <existing dir><dir> and leaves the old files in place — that is how page/ and public/ never got updated.
     if (Test-Path $from -PathType Container) {
       New-Item -ItemType Directory -Path $to -Force | Out-Null
       Get-ChildItem $from -Force | ForEach-Object { Copy-Item $_.FullName $to -Recurse -Force }
-      foreach ($nest in 'page','public') { $n = Join-Path $to $nest; if (Test-Path $n) { Remove-Item $n -Recurse -Force } }   # leftovers from older runs
+      foreach ($nest in 'page','public','extension') { $n = Join-Path $to $nest; if (Test-Path $n) { Remove-Item $n -Recurse -Force } }   # leftovers from older runs
     } else { Copy-Item $from $to -Force }
   }
   $tpl = Template-In $src
