@@ -42,7 +42,7 @@ const SUPERSEDED_RETRY_MS = 5 * 60_000;
 
 export class HubConnection {
   // opts:
-  //   getConfig: async () => ({ hubUrl, token?, browserId?, pairedHost?, browserKind?, paused? })
+  //   getConfig: async () => ({ hubUrl, token?, browserId?, pairedHost?, browserKind?, paused?, pairRequested? })
   //   savePairing: async ({ token, browserId, hubUrl, pairedHost }) => void  // pair_result landed
   //   clearPairing: async () => void  // token revoked/invalid/address changed: back to pairing
   //   loadRetryState: async () => ({ retryNotBefore, state, detail } | null)
@@ -325,12 +325,14 @@ export class HubConnection {
       config = await this.getConfig();
       if (stale()) return;
       if (!config || config.paused) {
-        this.setState('unpaired', '已断开配对：在选项页点「重新配对」');
+        this.setState('unpaired', '已断开配对：在选项页点「配对/连接」');
         return;
       }
       // Paired (stored token + hub-assigned browserId + pairedHost matching the
-      // current address) -> hello; otherwise the auto-pair flow: pair_request
-      // and wait for the console to confirm (§2.1). A token is only valid for
+      // current address) -> hello and auto-reconnect. Unpaired extensions do
+      // NOT connect on their own (April 2026-12-24): pair_request only after
+      // the user fills the hub address in options and clicks 配对/连接, which
+      // persists pairRequested. A token is only valid for
       // the host:port it was paired with (§10): changing the hub address means
       // disconnecting from the old hub, clearing the old pairing and asking the
       // new address afresh — never hello-ing the old token to a new host. A
@@ -340,12 +342,17 @@ export class HubConnection {
       this.currentHubUrl = config.hubUrl;
       this.pairing = !(config.token && validBrowserId(config.browserId)
         && config.pairedHost && host && config.pairedHost === host);
+      const pairRequested = !!config.pairRequested;
       if (this.pairing && config.token) {
         if (config.pairedHost && host && config.pairedHost !== host) {
-          this.log(`hub 地址已变更（${config.pairedHost} -> ${host}），清除旧配对后向新地址重新配对`);
+          this.log(`hub 地址已变更（${config.pairedHost} -> ${host}），清除旧配对`);
         }
         await this.clearPairing();
         if (stale()) return;
+      }
+      if (this.pairing && !pairRequested) {
+        this.setState('unpaired', '未配对：在扩展选项页填写 hub 地址并点「配对/连接」');
+        return;
       }
       gen = ++this.generation;
       this.setState('connecting', config.hubUrl);
@@ -702,11 +709,10 @@ export class HubConnection {
     const message = truncateMessage(frame.error?.message || code);
     this.emitLog('warn', 'connection', `hello 被拒绝：${code} ${message}`);
     if (code === 'unauthorized') {
-      // Token invalid/revoked/bound elsewhere: clear it and go back to the
-      // pairing flow; the console confirms the new token (§2.1). Wait for
-      // the hub's close (grace-timed) before the immediate reconnect.
+      // Token invalid/revoked/bound elsewhere: clear it and stop. Re-pairing
+      // is manual now — the user clicks 配对/连接 in options (§2.1).
       this.reconnectNow = true;
-      this.setState('waiting', '令牌无效，正在重新配对…');
+      this.setState('waiting', '令牌无效，已清除；在选项页点「配对/连接」重新配对');
       this.pairingWrite = this.clearPairing().catch(() => {});
       try { socket.close(1000, 'hello refused'); } catch { /* ignore */ }
       this.armCloseGrace(gen, socket);

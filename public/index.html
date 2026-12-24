@@ -897,7 +897,7 @@
     </div>
     <div class="setsec" id="set-ext">
       <h2>专用扩展</h2>
-      <p class="hint">浏览器「加载已解压的扩展」选 <code>extension/</code> 后自动请求配对，在主界面顶部或「连接与端口 → 站点」确认。</p>
+      <p class="hint">浏览器「加载已解压的扩展」选 <code>extension/</code>，在扩展选项页填 hub 地址点「配对/连接」后，在主界面顶部或「连接与端口 → 站点」确认。</p>
       <div id="extPairMsg"></div>
       <div id="extBrowsers"></div>
     </div>
@@ -1263,7 +1263,7 @@
   let overviewHint = '正在读取会话…';
   let listVersion = 0;
   let tasksFails = 0, tasksTimer = 0;
-  const NO_SITES_HINT = '暂无节点：在浏览器加载专用扩展后，它会发起配对，在此确认即可';
+  const NO_SITES_HINT = '暂无节点：在扩展选项页填 hub 地址点「配对/连接」，在此确认即可';
   // Low-frequency refresh (60 s) so new/renamed chats appear without a manual reload; failures retry
   // with backoff (5 s doubling to 60 s) instead of waiting for the next minute tick.
   function scheduleTasks(delay) {
@@ -2443,22 +2443,26 @@
     catch (e) { setPairMsg('拒绝失败：' + e.message, true); toast('拒绝失败：' + e.message, 'error'); }
     finally { pairBusy.delete(id); renderPairBoxes(extInfo?.pendingPairs || []); }
   }
-  async function revokeExtToken(id) {
+  function revokeExtToken(id) {
     const k = (extInfo?.tokens || []).find((x) => x.id === id);
-    if (!k) return;
+    if (!k) { toast('吊销失败：令牌列表已变化，正在刷新', 'error'); loadExt(true); return; }
     const last = (extInfo?.tokens || []).length <= 1;
-    const warn = '吊销 ' + (k.label || id) + ' 的配对令牌？正在用它的浏览器会立即断开，并自动重新请求配对。'
+    const warn = '吊销 ' + (k.label || id) + ' 的配对令牌？正在用它的浏览器会立即断开，重新配对需在扩展选项页手动点「配对/连接」。'
       + (last ? '这是最后一个浏览器：它自动生成的站点会被移除，driver 回到未设置（Browse），重启后生效。'
               : '它自动生成的站点会被移除（手写站点保留），重启后站点列表更新。');
-    if (!confirm(warn)) return;
-    try {
-      const r = await api('POST', '/api/ext/tokens/revoke', { id });
-      toast('已吊销' + (r.lastBrowser ? '，已回到 Browse（driver 未设置）' : ''));
-      await loadExt(true);
-      if (r.restartNeeded) await confirmRestart(r.lastBrowser
-        ? '最后一个浏览器已撤销，自动站点已移除、driver 已回到 Browse（未设置），重启 hub 后生效。'
-        : '该浏览器的自动站点已移除，重启 hub 后站点列表更新。');
-    } catch (e) { toast('吊销失败：' + e.message, 'error'); }
+    // Custom dialog, not native confirm(): confirm can be suppressed or
+    // hidden behind the settings modal, which reads as "click did nothing".
+    confirmDialog({ title: '吊销配对', text: warn, ok: '吊销', danger: true, onOk: async () => {
+      try {
+        const r = await api('POST', '/api/ext/tokens/revoke', { id });
+        if (!r || r.ok !== true) throw new Error('hub 未确认吊销');
+        toast('已吊销' + (r.lastBrowser ? '，已回到 Browse（driver 未设置）' : ''));
+        await loadExt(true); renderSites();
+        if (r.restartNeeded) await confirmRestart(r.lastBrowser
+          ? '最后一个浏览器已撤销，自动站点已移除、driver 已回到 Browse（未设置），重启 hub 后生效。'
+          : '该浏览器的自动站点已移除，重启 hub 后站点列表更新。');
+      } catch (e) { toast('吊销失败：' + e.message, 'error'); await loadExt(true); }
+    } });
   }
   // Pending cards must appear without reopening settings: poll while visible (scheduleExt backs off on failure).
   loadExt();
@@ -2717,13 +2721,12 @@
   let siteBusy = false;
   function renderSites() {
     const box = $('#siteList'); if (!box) return;
-    const tabs = (cfg && cfg.tabs && typeof cfg.tabs === 'object') ? cfg.tabs : null;
-    const auto = new Set((cfg && cfg.extension && cfg.extension.autoTabs) || extInfo?.autoTabs || []);
+    // Sites area shows paired extension nodes only (April 2026-12-24):
+    // rename/revoke per node, no per-site rows, no delete-site.
     const browsers = extInfo?.browsers || [];
     const toks = extInfo?.tokens || [];
-    const keys = [...new Set([...Object.keys(tabs || {}), ...allSiteKeys()])].sort(siteOrder);
     const nodeRows = browsers.map((b) => {
-      const tok = toks.find((k) => k.browser === b.id);
+      const tok = toks.find((k) => k.browser === b.id) || toks.find((k) => !k.browser && k.label === b.id);
       return '<div class="linkrow"><span class="dot ' + (b.connected ? 'ok' : 'err') + '"></span>'
         + '<b class="mono">' + esc(b.id) + '</b>'
         + '<span class="hint">' + (b.connected ? '已连接 · 扩展 ' + esc(b.extVersion || '?') : '已配对 · 未连接') + ' · 站点 ' + esc((b.sites || []).join(', ') || '-') + '</span>'
@@ -2731,21 +2734,18 @@
         + (tok ? '<button class="ghost sm" data-revokeext="' + esc(tok.id) + '">吊销</button>' : '')
         + '</div>';
     }).join('');
-    if (!keys.length && !nodeRows) { setHtml(box, '<p class="hint">' + esc(NO_SITES_HINT) + '</p>'); return; }
-    const html = nodeRows + keys.map((k) => {
-      const inCfg = !!(tabs && k in tabs);
-      const ag = agentStateOf(k);
-      const src = auto.has(k) ? '配对自动生成' : inCfg ? 'config tabs' : '运行中站点';
-      return '<div class="linkrow" title="' + esc(k) + '"><span class="adot ' + ag.kind + '"></span>'
-        + '<span>' + esc(siteName(k)) + '</span>'
-        + '<span class="hint">' + esc(ag.short) + '</span>'
-        + (inCfg ? '<button class="ghost sm" data-delsite="' + esc(k) + '"' + (siteBusy ? ' disabled' : '') + '>删除站点</button>' : '')
-        + '</div>';
-    }).join('');
-    if (setHtml(box, html)) {
-      box.querySelectorAll('[data-delsite]').forEach((b) => b.onclick = () => deleteSite(b.dataset.delsite));
-      box.querySelectorAll('[data-renamenode]').forEach((b) => b.onclick = () => renameNode(b.dataset.renamenode));
-      box.querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
+    setHtml(box, nodeRows || '<p class="hint">暂无已配对节点：在扩展选项页填 hub 地址点「配对/连接」，在此确认。</p>');
+    // Delegated once, not per-render: setHtml skips unchanged HTML, so
+    // per-render binding could leave a visible button with no handler
+    // (revoke looked dead) after any identical re-render.
+    if (!box.__delegated) {
+      box.__delegated = true;
+      box.addEventListener('click', (e) => {
+        const ren = e.target.closest('[data-renamenode]');
+        const rev = e.target.closest('[data-revokeext]');
+        if (ren) renameNode(ren.dataset.renamenode);
+        else if (rev) revokeExtToken(rev.dataset.revokeext);
+      });
     }
   }
   function renameNode(old) {
@@ -2764,20 +2764,6 @@
       finally { siteBusy = false; renderSites(); }
     } });
   }
-  async function deleteSite(site) {
-    if (siteBusy) return;
-    if (!confirm('删除站点 ' + site + '（' + siteName(site) + '）？\n重启 hub 后从会话列表消失。浏览器里的页面不受影响。')) return;
-    siteBusy = true; renderSites();
-    try {
-      await api('POST', '/api/sites/remove', { site });
-      try { const g = await api('GET', '/api/config'); cfg = g.config; renderForm(); } catch (_) {}
-      renderSites();
-      toast('已删除站点 ' + site);
-      await confirmRestart('站点 ' + site + ' 已从配置删除，重启 hub 后生效。');
-    } catch (e) { toast('删除站点失败：' + e.message, 'error'); }
-    finally { siteBusy = false; renderSites(); }
-  }
-
   // ---- config ----
   // [path, label, type, opts, meta] — meta: {def: 缺省值（渲染/checkbox 用）, ph: 占位提示,
   // optional: 空值不写入 config（删除该键，回到程序缺省）}

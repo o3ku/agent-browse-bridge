@@ -433,21 +433,6 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         let r = deps.browse.call("tabs", json!({"action":"close","tab":tab,"browser":browser}), 15_000).await;
         return Ok(match r { Ok(_) => jresp(StatusCode::OK, json!({"ok":true})), Err(e) => eresp(StatusCode::BAD_GATEWAY, &e.to_string()) });
     }
-    // Remove a site key from config tabs (ghost default sites). Contract:
-    // POST /api/sites/remove {site:"muse"} -> 200 {ok:true, site, removed:true,
-    // restartNeeded:true, sites:[remaining keys]}; absent key -> 404
-    // {ok:false, site, removed:false}; missing/invalid site -> 400 {error}.
-    if method == Method::POST && path == "/api/sites/remove" {
-        let body = match read_body(req).await { Ok(b) => b, Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
-        let Ok(v) = serde_json::from_slice::<Value>(&body) else { return Ok(eresp(StatusCode::BAD_REQUEST, "bad json")) };
-        let Some(site) = v["site"].as_str().filter(|x| !x.trim().is_empty()) else { return Ok(eresp(StatusCode::BAD_REQUEST, "site is required")) };
-        return Ok(match deps.ext.remove_site(site).await {
-            Ok(v) if v["ok"].as_bool() == Some(true) => jresp(StatusCode::OK, v),
-            Ok(v) => jresp(StatusCode::NOT_FOUND, v),
-            Err((status, msg)) => eresp(status, &msg),
-        });
-    }
-
     // ---- session API ----
     if method == Method::POST && path.starts_with("/api/session/") {
         let op = path.trim_start_matches("/api/session/").to_string();

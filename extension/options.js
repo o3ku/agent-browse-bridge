@@ -47,7 +47,7 @@ async function load() {
   await refreshStatus();
 }
 
-document.getElementById('save').addEventListener('click', async () => {
+async function saveAddress(pair) {
   errorBox.textContent = '';
   let hubUrl;
   try {
@@ -58,19 +58,25 @@ document.getElementById('save').addEventListener('click', async () => {
   }
   // Changing the hub address disconnects from the old hub and clears the old
   // pairing (protocol §10): the token is only valid for the host:port it was
-  // paired with and must never be hello-ed to a different host. The new
-  // address gets a fresh pair_request for its console to confirm. Removing
-  // the pairing before writing the new address keeps every intermediate
-  // storage state token-free. Same address: pairing is kept.
+  // paired with and must never be hello-ed to a different host. Removing the
+  // pairing before writing the new address keeps every intermediate storage
+  // state token-free. Same address: pairing is kept. Saving alone never
+  // connects an unpaired extension — only 配对/连接 sets pairRequested.
   const stored = await chrome.storage.local.get(['hubUrl', 'token', 'pairedHost']);
   const pairedHost = stored.pairedHost || null; // no pairedHost = pre-binding token: re-pair too
   if (stored.token && pairedHost !== hostOfHubUrl(hubUrl)) {
-    await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
-    errorBox.textContent = '地址已变更：已断开旧 hub 并清除旧配对，正在向新地址请求配对（在新 hub 控制台确认）';
+    await chrome.storage.local.remove(['token', 'browserId', 'pairedHost', 'pairRequested']);
+    errorBox.textContent = pair
+      ? '地址已变更：已断开旧 hub 并清除旧配对，正在向新地址请求配对（在新 hub 控制台确认）'
+      : '地址已变更：已断开旧 hub 并清除旧配对；点「配对/连接」向新地址请求配对';
   }
-  await chrome.storage.local.set({ hubUrl, paused: false });
+  await chrome.storage.local.set({ hubUrl, paused: false, ...(pair ? { pairRequested: true } : {}) });
+  if (pair) await chrome.runtime.sendMessage({ type: 'reconnect' }).catch(() => {});
   setTimeout(refreshStatus, 600);
-});
+}
+
+document.getElementById('pair').addEventListener('click', () => saveAddress(true));
+document.getElementById('save').addEventListener('click', () => saveAddress(false));
 
 document.getElementById('repair').addEventListener('click', async () => {
   errorBox.textContent = '';
@@ -80,14 +86,14 @@ document.getElementById('repair').addEventListener('click', async () => {
   // occupied, so the new card may suggest a -2 name) until revoked there.
   errorBox.textContent = '重新配对只清本地令牌：旧令牌仍在 hub 控制台令牌列表里占着旧节点名，不需要了请在那里吊销';
   await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
-  await chrome.storage.local.set({ paused: false });
+  await chrome.storage.local.set({ paused: false, pairRequested: true });
   await chrome.runtime.sendMessage({ type: 'reconnect' }).catch(() => {});
   setTimeout(refreshStatus, 600);
 });
 
 document.getElementById('unpair').addEventListener('click', async () => {
   errorBox.textContent = '';
-  await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
+  await chrome.storage.local.remove(['token', 'browserId', 'pairedHost', 'pairRequested']);
   await chrome.storage.local.set({ paused: true });
   setTimeout(refreshStatus, 600);
 });

@@ -33,7 +33,7 @@ hub (Rust)                                 browser（Edge / Vivaldi）
 └────────────────────────────┘            └──────────────────────────────────┘
 ```
 
-- **连接方向**：扩展 → hub（扩展不能监听 TCP）。hub 在控制台同一端口开 `/api/ext`，用独立的**扩展令牌**鉴权（不是控制台 token；未配对扩展自动连默认地址发 `pair_request`，控制台确认后 hub 经该连接下发长期密钥（不做 6 位一次性码、无配对链接粘贴，见 ext-protocol.md §2.1），存 `chrome.storage.local`，可吊销）。
+- **连接方向**：扩展 → hub（扩展不能监听 TCP）。hub 在控制台同一端口开 `/api/ext`，用独立的**扩展令牌**鉴权（不是控制台 token；未配对扩展在用户于选项页点「配对/连接」后才连 hub 发 `pair_request`，控制台确认后 hub 经该连接下发长期密钥（不做 6 位一次性码、无配对链接粘贴，见 ext-protocol.md §2.1），存 `chrome.storage.local`，可吊销）。
 - **协议**：每帧一个 JSON：请求 `{id, method, params}`、响应 `{id, ok, result|error}`、事件 `{event, params}`（`claim`/`release` 是 hub→扩展的请求；hub→扩展事件只有 `ping`）。每个浏览器一条连接；每标签页的串行化（tab chain）仍在 hub 侧，与现在一致。
 - **保活**：MV3 service worker 空闲 30 s 会被杀，但 **WebSocket 收发会重置计时**（Chrome 116+）。hub 每 20 s 发 ping；断线后 SW 指数退避重连，`chrome.alarms` 作兜底唤醒。连接断开期间 hub 把该浏览器标为 offline，`ensure_tab` 等重连。
 
@@ -66,7 +66,7 @@ hub (Rust)                                 browser（Edge / Vivaldi）
 
 - **不开调试端口**：浏览器对 localhost 暴露面为零新增；能被驱动的只有扩展声明的能力，而且只经 hub 的 `/api/ext`，须持扩展令牌。
 - **权限最小化**：`storage`、`tabs`、`scripting`、`debugger`、`webNavigation`，`host_permissions` 只写 muse.ai / hark.com → 协议再通用也开不了别的站点。
-- **配对**：自动发现 + 控制台确认（ext-protocol.md §2.1）：扩展发 `pair_request`，控制台卡片确认（可改节点名、看来源 IP）后 hub 下发 `rand_hex(32)` 长期密钥；待确认限流 + 超时，拒绝长退避。hub 为每个浏览器签发独立密钥，可单独吊销，吊销后扩展自动重新请求配对。信任边界 = 持有扩展令牌的本机进程能驱动 muse/hark 标签页——与今天的控制台 token 等价，严格小于 CDP 的「任何本机进程」。
+- **配对**：手动发起 + 控制台确认（ext-protocol.md §2.1）：扩展发 `pair_request`，控制台卡片确认（可改节点名、看来源 IP）后 hub 下发 `rand_hex(32)` 长期密钥；待确认限流 + 超时，拒绝长退避。hub 为每个浏览器签发独立密钥，可单独吊销，吊销后扩展停在未配对，重新配对需手动点「配对/连接」。信任边界 = 持有扩展令牌的本机进程能驱动 muse/hark 标签页——与今天的控制台 token 等价，严格小于 CDP 的「任何本机进程」。
 - `chrome.debugger` 的提示条只在 attach 期间出现（用户可见，页面不可见）。
 
 ## 6. 与 Browse 的取舍

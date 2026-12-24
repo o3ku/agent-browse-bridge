@@ -32,7 +32,7 @@
 </head>
 <body>
 <h1>Agent Bridge</h1>
-<p>扩展会自动连接 hub 并请求配对，在 hub 控制台主界面顶部确认即可（或设置 → 专用扩展），无需粘贴任何链接。配对后驱动已登录的 muse.ai / hark.com 标签页。</p>
+<p>填写 hub 地址并点「配对/连接」后，扩展才向该 hub 请求配对，在 hub 控制台主界面顶部确认即可（或设置 → 专用扩展），无需粘贴任何链接。未配对时扩展不会自动连接任何地址；配对后自动重连，驱动已登录的 muse.ai / hark.com 标签页。</p>
 
 <label>hub 地址</label>
 <div class="row">
@@ -41,7 +41,8 @@
 </div>
 <div class="hint">默认本机 127.0.0.1:3220；hub 改过端口或在另一台机器上时才需要改（填能连通 hub 的地址：局域网/虚拟网卡 IP 或主机名）。<b>改地址 = 与旧 hub 断开、清除旧配对</b>，向新地址重新请求配对（令牌只对配对时的地址有效，不会发给新地址）。</div>
 
-<button id="save">保存地址</button>
+<button id="pair">配对/连接</button>
+<button id="save" class="secondary">保存地址</button>
 <button id="repair" class="secondary">重新配对</button>
 <button id="unpair" class="secondary">断开配对</button>
 <div id="error"></div>

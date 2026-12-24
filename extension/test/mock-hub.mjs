@@ -483,6 +483,7 @@ function makeExtension({ hub, adapter, config, timers, now, logs, logEvents, ret
       config.token = null;
       config.browserId = null;
       config.pairedHost = null;
+      config.pairRequested = false;
     },
     // Persisted retry wait: per-extension store by default (separate
     // browsers have separate storage); pass a shared retryStore to
@@ -666,21 +667,20 @@ await test('drop -> exponential backoff reconnect', async () => {
   connection.stop();
 });
 
-await test('unauthorized hello -> token cleared, back to pairing (no fast loop)', async () => {
+await test('unauthorized hello -> token cleared, manual re-pair only (no auto pair_request)', async () => {
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['e'.repeat(64)]: null } });
   const config = { hubUrl: 'ws://x/api/ext', token: 'f'.repeat(64), browserId: 'vivaldi-dell', browserKind: 'vivaldi' };
   const { connection } = makeExtension({ hub, adapter: new FakeAdapter(), timers, config });
   await connection.ensureConnected();
   await flush();
-  // Bad token: cleared, one pair_request pending on the console, then it
-  // waits there — no reconnect churn while pending.
+  // Bad token: cleared and stops — re-pairing is manual (options click).
   assert.equal(config.token, null);
-  assert.equal(connection.state, 'pairing');
-  assert.equal(hub.pendingPairs.length, 1);
-  assert.equal(hub.connectCount, 2, 'hello attempt + pair_request');
+  assert.equal(connection.state, 'unpaired');
+  assert.equal(hub.pendingPairs.length, 0);
+  assert.equal(hub.connectCount, 1, 'hello attempt only, no automatic pair_request');
   await timers.advance(60_000);
-  assert.equal(hub.connectCount, 2);
+  assert.equal(hub.connectCount, 1);
   connection.stop();
 });
 
@@ -1110,8 +1110,8 @@ await test('welcome validation, handshake drop, label hint, superseded release',
   assert.ok(logs.some((m) => /握手未完成/.test(m)));
   ext3.connection.stop();
 
-  // A token with an unusable browserId (old link flow leftover) is dropped
-  // and the extension falls back to auto-pairing instead of getting stuck.
+  // A token with an unusable browserId (old link flow leftover) is dropped;
+  // the extension then waits for a manual 配对/连接 instead of auto-pairing.
   const hub4 = new MockHub({ tokens: {} });
   const config4 = { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'bad id!', browserKind: 'edge' };
   const ext4 = makeExtension({
@@ -1120,8 +1120,8 @@ await test('welcome validation, handshake drop, label hint, superseded release',
   await ext4.connection.ensureConnected();
   await flush();
   assert.equal(config4.token, null, 'stale token cleared');
-  assert.equal(ext4.connection.state, 'pairing');
-  assert.equal(hub4.pendingPairs.length, 1);
+  assert.equal(ext4.connection.state, 'unpaired');
+  assert.equal(hub4.pendingPairs.length, 0);
   ext4.connection.stop();
 
   // Superseded side may retry once after ~5 minutes (alarms cadence).
@@ -1149,11 +1149,21 @@ await test('welcome validation, handshake drop, label hint, superseded release',
 });
 
 
-await test('auto-pairing: request, console approve, hello; reject backs off; revoke re-pairs', async () => {
-  // Unpaired: pair_request with kind/version/requestId, waits in `pairing`.
+await test('manual pairing: no auto-connect; click requests, approve hellos; reject backs off; revoke waits for click', async () => {
+  // Unpaired without the options click: never connects, not even to localhost.
+  {
+    const hub0 = new MockHub({ tokens: {} });
+    const ext0 = makeExtension({ hub: hub0, adapter: new FakeAdapter(), timers: new FakeTimers(), config: { hubUrl: 'ws://127.0.0.1:3220/api/ext', token: null, browserId: null, browserKind: 'edge' } });
+    await ext0.connection.ensureConnected();
+    await flush();
+    assert.equal(ext0.connection.state, 'unpaired');
+    assert.equal(hub0.connectCount, 0, 'unpaired extension must not auto-connect to the local hub');
+    ext0.connection.stop();
+  }
+  // After the click (pairRequested): pair_request, waits in `pairing`.
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: {} });
-  const config = { hubUrl: 'ws://127.0.0.1:3220/api/ext', token: null, browserId: null, browserKind: 'edge' };
+  const config = { hubUrl: 'ws://127.0.0.1:3220/api/ext', token: null, browserId: null, browserKind: 'edge', pairRequested: true };
   const ext = makeExtension({ hub, adapter: new FakeAdapter(), timers, config });
   await ext.connection.ensureConnected();
   await flush();
@@ -1173,20 +1183,21 @@ await test('auto-pairing: request, console approve, hello; reject backs off; rev
     'extension acked after persisting (hub counts the token delivered only then)');
   assert.equal(ext.connection.state, 'connected');
   assert.equal(hub.connectCount, 2, 'pair connection + hello connection');
-  // Revoked while connected (hub closes 4003): token cleared, back to pairing.
+  // Revoked while connected (hub closes 4003): token cleared, waits for a
+  // manual 配对/连接 — no automatic pair_request.
   hub.connections.get('edge-dell').socket.serverClose(4003, 'token revoked');
   hub.tokens.delete(token);
   await flush();
   assert.equal(config.token, null);
-  assert.equal(ext.connection.state, 'pairing');
-  assert.equal(hub.pendingPairs.length, 1);
+  assert.equal(ext.connection.state, 'unpaired');
+  assert.equal(hub.pendingPairs.length, 0);
   ext.connection.stop();
 
   // Explicit rejection: no immediate re-request (console spam guard), retry
   // only after the long pair backoff.
   const timers2 = new FakeTimers();
   const hub2 = new MockHub({ tokens: {} });
-  const config2 = { hubUrl: 'ws://x/api/ext', token: null, browserId: null, browserKind: 'vivaldi' };
+  const config2 = { hubUrl: 'ws://x/api/ext', token: null, browserId: null, browserKind: 'vivaldi', pairRequested: true };
   const ext2 = makeExtension({ hub: hub2, adapter: new FakeAdapter(), timers: timers2, config: config2 });
   await ext2.connection.ensureConnected();
   await flush();
@@ -1214,7 +1225,7 @@ await test('auto-pairing: request, console approve, hello; reject backs off; rev
   ext3.connection.stop();
 
   // Hello with a revoked token (hub restarted after revoke): unauthorized
-  // clears the token and goes straight back to pairing, no slow-retry stall.
+  // clears the token and waits for a manual re-pair.
   const timers4 = new FakeTimers();
   const hub4 = new MockHub({ tokens: {} });
   const config4 = { hubUrl: 'ws://x/api/ext', token: 'b'.repeat(64), browserId: 'edge-dell', browserKind: 'edge' };
@@ -1222,15 +1233,15 @@ await test('auto-pairing: request, console approve, hello; reject backs off; rev
   await ext4.connection.ensureConnected();
   await flush();
   assert.equal(config4.token, null);
-  assert.equal(ext4.connection.state, 'pairing');
-  assert.equal(hub4.pendingPairs.length, 1);
+  assert.equal(ext4.connection.state, 'unpaired');
+  assert.equal(hub4.pendingPairs.length, 0);
   ext4.connection.stop();
 });
 
 
 // P1 (PR #9 review): a paired token must never be hello-ed to a different
 // host. Changing the hub address disconnects from the old hub, clears the
-// pairing and pair_requests the new address (§10).
+// pairing; the new address is only pair_requested after a manual click (§10).
 await test('hub address change clears pairing, never hellos old token to new host', async () => {
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['a'.repeat(64)]: 'edge-dell' } });
@@ -1249,8 +1260,8 @@ await test('hub address change clears pairing, never hellos old token to new hos
   await flush();
   assert.equal(config.token, null, 'old pairing cleared on address change');
   assert.equal(config.pairedHost, null);
-  assert.equal(ext.connection.state, 'pairing', 'new address gets a fresh pair_request');
-  assert.equal(hub.pendingPairs.length, 1);
+  assert.equal(ext.connection.state, 'unpaired', 'new address waits for manual 配对/连接');
+  assert.equal(hub.pendingPairs.length, 0);
   assert.ok(!hub.hellos.some((h) => h.url.includes('192.168.1.5')),
     'no hello (with the old token) was ever sent to the new host');
   ext.connection.stop();
@@ -1266,7 +1277,7 @@ await test('hub address change clears pairing, never hellos old token to new hos
   await ext2.connection.ensureConnected();
   await flush();
   assert.equal(config2.token, null);
-  assert.equal(ext2.connection.state, 'pairing');
+  assert.equal(ext2.connection.state, 'unpaired');
   assert.equal(hub2.hellos.length, 0);
   ext2.connection.stop();
 });
@@ -2468,7 +2479,7 @@ await test('audit: persisted retry wait survives SW recycle, alarm cannot punch 
   // (new HubConnection, same persisted store) both respect the wait.
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: {} });
-  const config = { hubUrl: 'ws://x/api/ext', token: null, browserId: null, browserKind: 'edge' };
+  const config = { hubUrl: 'ws://x/api/ext', token: null, browserId: null, browserKind: 'edge', pairRequested: true };
   const retryStore = {};
   const now = () => 1_000_000 + timers.now;
   const first = makeExtension({
@@ -3154,7 +3165,7 @@ await test('log panel collection: connection state, dispatch errors, attach/deta
   const pairEvents = [];
   const ext2 = makeExtension({
     hub: hub2, adapter: new FakeAdapter(), timers: timers2, logEvents: pairEvents,
-    config: { hubUrl: 'ws://127.0.0.1:3220/api/ext', token: null, browserId: null, browserKind: 'edge' },
+    config: { hubUrl: 'ws://127.0.0.1:3220/api/ext', token: null, browserId: null, browserKind: 'edge', pairRequested: true },
   });
   await ext2.connection.ensureConnected();
   await flush();

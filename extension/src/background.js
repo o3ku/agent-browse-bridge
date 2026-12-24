@@ -42,18 +42,19 @@ function logEvent(level, category, msg) {
 }
 const log = (msg) => logEvent('warn', 'sw', msg);
 
-// Auto-pairing (protocol §2.1): no token yet is a normal state — the
-// connection sends pair_request to the stored hub address (default
-// ws://127.0.0.1:3220/api/ext, or the last address that paired) and the hub
-// console confirms. `paused` is the options page's explicit 断开.
+// Manual pairing (protocol §2.1): an unpaired extension stays offline
+// until the user fills the hub address in options and clicks 配对/连接
+// (pairRequested). Paired extensions auto-reconnect. `paused` is the
+// options page's explicit 断开.
 async function getConfig() {
-  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId', 'pairedHost', 'paused', 'pairRequestId']);
+  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId', 'pairedHost', 'paused', 'pairRequested', 'pairRequestId']);
   return {
     hubUrl: stored.hubUrl || DEFAULT_HUB_URL,
     token: stored.token || null,
     browserId: stored.browserId || null,
     pairedHost: stored.pairedHost || null,
     paused: !!stored.paused,
+    pairRequested: !!stored.pairRequested,
     pairRequestId: stored.pairRequestId || null,
     browserKind: detectBrowserKind(navigator.userAgent, navigator.userAgentData?.brands),
   };
@@ -91,7 +92,9 @@ const connection = new HubConnection({
   savePairRequestId: async (pairRequestId) => { await chrome.storage.local.set({ pairRequestId }); },
   saveBrowserId: async (browserId) => { await chrome.storage.local.set({ browserId }); },
   clearPairing: async () => {
-    await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
+    // Also drops pairRequested: revoke/invalid/address-change returns to
+    // manual pairing, never an automatic pair_request.
+    await chrome.storage.local.remove(['token', 'browserId', 'pairedHost', 'pairRequested']);
   },
   // Retry waits (pair rejection / slow retry / superseded) survive SW
   // recycling in storage.local, so the 1-minute alarm cannot punch
@@ -185,7 +188,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.hubUrl || changes.token || changes.browserId || changes.pairedHost || changes.paused) {
+  if (changes.hubUrl || changes.token || changes.browserId || changes.pairedHost || changes.paused || changes.pairRequested) {
     connection.restart().catch((e) => log(e.message));
   }
 });

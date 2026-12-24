@@ -509,39 +509,6 @@ impl ExtRegistry {
         Ok(json!({ "ok": true, "restartNeeded": out.changed, "lastBrowser": last, "browser": tok.browser }))
     }
 
-    /// Remove one site key from config `tabs` (console delete entry for ghost
-    /// sites the user never added). Contract: POST /api/sites/remove
-    /// `{site}` -> `{ok:true, site, removed:true, restartNeeded:true, sites:[…]}`
-    /// (404 `{ok:false}` when the key is absent). Adapters are built at
-    /// startup, so the site leaves the console only after a restart.
-    pub async fn remove_site(&self, site: &str) -> std::result::Result<Value, (StatusCode, String)> {
-        let site = site.trim();
-        if site.is_empty() || site.len() > 128 {
-            return Err((StatusCode::BAD_REQUEST, "site 必填（config.yaml tabs 的键，如 muse 或 muse@vivaldi-dell）".to_string()));
-        }
-        let _g = self.register_lock.lock().await;
-        let _p = self.persist_lock.lock();
-        let path = self.cfg_path.lock().clone().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "config path unknown".to_string()))?;
-        let text = std::fs::read_to_string(&path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("config.yaml 读取失败：{e}")))?;
-        let mut root: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("config.yaml 解析失败，拒绝改写（{e}）")))?;
-        let map = root.as_mapping_mut().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "config.yaml 顶层不是映射，拒绝改写".to_string()))?;
-        let removed = map.get_mut("tabs").and_then(|t| t.as_mapping_mut()).is_some_and(|tabs| tabs.remove(site).is_some());
-        if !removed { return Ok(json!({ "ok": false, "site": site, "removed": false })); }
-        self.auto_tabs.lock().retain(|t| t != site);
-        let ext_cfg = self.extension_cfg();
-        if ext_cfg.tokens.is_empty() && ext_cfg.auto_tabs.is_empty() && !ext_cfg.auto_driver && ext_cfg.local_browsers.is_empty() { map.remove("extension"); }
-        else { map.insert("extension".into(), serde_yaml::to_value(&ext_cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?); }
-        let sites: Vec<String> = map.get("tabs").and_then(|t| t.as_mapping()).map(|t| t.keys().filter_map(|k| k.as_str().map(String::from)).collect()).unwrap_or_default();
-        let tmp = path.with_extension("yaml.tmp-ext");
-        std::fs::write(&tmp, serde_yaml::to_string(&root).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
-            .and_then(|_| std::fs::rename(&tmp, &path))
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        self.sites.lock().retain(|b| b.site != site);
-        *self.status_cache.lock() = None;
-        (self.log)(format!("ext: 站点 {site} 已从 config.yaml 删除（重启 hub 后从控制台消失）"));
-        Ok(json!({ "ok": true, "site": site, "removed": true, "restartNeeded": true, "sites": sites }))
-    }
-
     /// Rename a paired node (console 站点列表). Token, tabs keys, autoTabs,
     /// localBrowsers and defaultBrowser move together in one config write;
     /// the old name stays as `prevBrowser` so the extension (online or
@@ -2862,7 +2829,7 @@ mod ws_tests {
     }
 
     #[tokio::test]
-    async fn ghost_bare_sites_removed_on_pair_and_site_remove_api() {
+    async fn ghost_bare_sites_removed_on_pair() {
         let (reg, _g) = registry(Duration::from_secs(3600));
         // Install-template shape: bare muse/hark + defaultBrowser vivaldi
         // expands to vivaldi-<hub machine>, never paired. Pairing edge-c
@@ -2874,13 +2841,6 @@ mod ws_tests {
         assert!(prov.added_tabs.contains(&"muse@edge-c".to_string()));
         let yaml = cfg_yaml(&reg);
         assert!(!yaml.contains("\n  muse: muse") && yaml.contains("muse@edge-c"), "{yaml}");
-        // remove_site contract: present -> removed+restartNeeded; absent -> ok:false.
-        let v = reg.remove_site("muse@edge-c").await.unwrap();
-        assert_eq!(v["ok"], true); assert_eq!(v["restartNeeded"], true);
-        assert!(!cfg_yaml(&reg).contains("muse@edge-c"));
-        let v = reg.remove_site("muse@edge-c").await.unwrap();
-        assert_eq!(v["ok"], false); assert_eq!(v["removed"], false);
-        assert!(reg.remove_site("  ").await.is_err());
     }
 
     #[tokio::test]

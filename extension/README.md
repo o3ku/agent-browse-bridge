@@ -8,7 +8,7 @@ hark.com 标签页。通信合同见 [docs/ext-protocol.md](../docs/ext-protocol
 
 1. Edge/Vivaldi 打开扩展管理页，开启开发者模式，「加载已解压的扩展」选本目录
    （随 Release zip 分发时选 zip 里的 `extension/`）。
-2. 扩展装好会自动连本机 hub（`127.0.0.1:3220`）请求配对；到 hub 控制台
+2. 打开扩展选项页，填 hub 地址（本机默认 `127.0.0.1:3220`）点「配对/连接」；到 hub 控制台
    控制台主界面顶部（或「设置 → 专用扩展」）确认待配对卡片（可改节点名，默认
    `edge-<机器名>`，须与 hub 配置一致）即可，无需粘贴链接。hub 改过端口或
    在局域网另一台机器上时，在扩展选项页改 IP/端口——改地址即与旧 hub
@@ -22,7 +22,7 @@ hark.com 标签页。通信合同见 [docs/ext-protocol.md](../docs/ext-protocol
 
 扩展 ID 由 manifest 固定 `key` 决定（`oioobjpeceegppmpkkbgbhipgfhcaiip`），
 换目录重装不丢配对；hub 按该 ID 严校验升级请求的 Origin。令牌被吊销后
-扩展会自动重新请求配对；选项页可断开/重新配对。
+重新配对需在选项页手动点「配对/连接」；选项页可断开/重新配对。
 
 ## 状态
 
