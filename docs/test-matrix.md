@@ -1,7 +1,7 @@
 # 系统测试矩阵
 
 CI 三层：`scripts/check-js.mjs`（语法+版本防漂移）、`extension/test/mock-hub.mjs`
-（扩展协议/状态机，51 组）、`test/console_contract.mjs`（控制台接线契约）、
+（扩展协议/状态机，52 组）、`test/console_contract.mjs`（控制台接线契约）、
 Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-12-24 要求
 覆盖的接口协议与状态变化流程；「缺口」是当前只能实机验证的部分，不假装已覆盖。
 

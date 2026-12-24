@@ -99,24 +99,23 @@ impl MuseAdapter {
         let tries = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         self.base().wait_for(|| async {
             let n = tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let hit = self.ctx.browse.eval(&self.ctx.tab_id, r#"!!document.querySelector('[data-hatch-composer-root] textarea, textarea[aria-label="Message"], [role="textbox"][aria-label="Message"]')"#).await.map(|v| v.as_bool().unwrap_or(false)).unwrap_or(false);
+            let hit = self.ctx.browse.eval_quick(&self.ctx.tab_id, r#"!!document.querySelector('[data-hatch-composer-root] textarea, textarea[aria-label="Message"], [role="textbox"][aria-label="Message"]')"#).await.map(|v| v.as_bool().unwrap_or(false)).unwrap_or(false);
             if hit { return Ok(true); }
-            if n % 20 == 0 { return Ok(ref_of(&self.ctx.browse.snapshot(&self.ctx.tab_id).await?, "textbox", "Message").is_some()); }
+            if n % 20 == 0 { return Ok(ref_of(&self.ctx.browse.snapshot_budget(&self.ctx.tab_id, 5_000).await?, "textbox", "Message").is_some()); }
             Ok(false)
         }, 30_000, false).await?;
         Ok(())
     }
 
     async fn current_thread_name(&self) -> Result<Option<String>> {
-        let row = self.ctx.browse.eval(&self.ctx.tab_id, r#"(() => { const r = document.querySelector('[data-testid="hatch-thread-row"][aria-current="page"], [data-testid="hatch-thread-row"][current="page"], [data-testid="hatch-thread-row"][aria-selected="true"]'); if (!r) return ''; const t = r.querySelector('[title]'); const a = t ? (t.getAttribute('title') || '').trim() : ''; return a || (r.textContent || '').replace(/\s+/g, ' ').trim(); })()"#).await.unwrap_or(Value::Null);
+        // Hot path (status poll + open verify): eval only, never snapshot.
+        // The old snapshot fallback (30 s budget) ran on every poll while
+        // the sidebar was collapsed, occupied the extension site queue
+        // long after the hub gave up, and stalled switches 20-25 s.
+        let js = r#"(() => { const r = document.querySelector('[data-testid="hatch-thread-row"][aria-current="page"], [data-testid="hatch-thread-row"][current="page"], [data-testid="hatch-thread-row"][aria-selected="true"]'); if (r) { const t = r.querySelector('[title]'); const a = t ? (t.getAttribute('title') || '').trim() : ''; const v = a || (r.textContent || '').replace(/\s+/g, ' ').trim(); if (v) return v; } const h = document.querySelector('h1, h2'); return h ? (h.textContent || '').trim() : ''; })()"#;
+        let row = self.ctx.browse.eval_quick(&self.ctx.tab_id, js).await.unwrap_or(Value::Null);
         let row = row.as_str().unwrap_or("").trim().to_string();
-        if !row.is_empty() { return Ok(Some(row)); }
-        let o = self.ctx.browse.snapshot(&self.ctx.tab_id).await.unwrap_or_default();
-        let url = self.base().url().await.unwrap_or_default();
-        static H1: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"heading "([^"]+)" \[level=1\]"#).unwrap());
-        static H2: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"heading "([^"]+)" \[level=2\]"#).unwrap());
-        let _ = url;
-        Ok(H1.captures(&o).or_else(|| H2.captures(&o)).map(|c| c[1].to_string()))
+        Ok(if row.is_empty() { None } else { Some(row) })
     }
 
     async fn last_user_id(&self) -> String {
@@ -148,7 +147,7 @@ impl MuseAdapter {
             composer: !!document.querySelector('[data-hatch-composer-root] textarea, textarea[aria-label="Message"], [role="textbox"]'),
             headings: [...document.querySelectorAll('h1, h2')].map((h) => (h.textContent || '').trim()).filter(Boolean).slice(0, 4),
             chats, buttons: btns.slice(0, 12) }); })()"#;
-        let raw = self.ctx.browse.eval(&self.ctx.tab_id, js).await.unwrap_or(Value::Null);
+        let raw = self.ctx.browse.eval_quick(&self.ctx.tab_id, js).await.unwrap_or(Value::Null);
         raw.as_str().map(|t| serde_json::from_str(t).unwrap_or(Value::Null)).unwrap_or(raw)
     }
 
@@ -171,11 +170,11 @@ impl MuseAdapter {
           if (!hit) return '';
           hit.click();
           return label(hit); })()"#;
-        self.ctx.browse.eval(&self.ctx.tab_id, js).await.map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_default()
+        self.ctx.browse.eval_quick(&self.ctx.tab_id, js).await.map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_default()
     }
 
     async fn panel_outline(&self) -> Result<String> {
-        let mut outline = self.ctx.browse.snapshot(&self.ctx.tab_id).await?;
+        let mut outline = self.ctx.browse.snapshot_budget(&self.ctx.tab_id, 10_000).await.unwrap_or_default();
         static OPEN: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"heading "(?:Side chats|Start a side chat)"|button "(?:Side chat options|Main chat)"|status "Loading side chats""#).unwrap());
         static READY: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"heading "(?:Side chats|Start a side chat)""#).unwrap());
         static LOADING: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"status "Loading side chats""#).unwrap());
@@ -204,7 +203,7 @@ impl MuseAdapter {
                 if !clicked { break; }
                 // Give the panel a moment to render rows, then re-snapshot for refs.
                 let _ = self.base().wait_for(|| async { Ok(self.panel_state().await["rows"].as_u64().unwrap_or(0) > 0) }, 3_000, true).await;
-                outline = self.ctx.browse.snapshot(&self.ctx.tab_id).await.unwrap_or(outline);
+                outline = self.ctx.browse.snapshot_budget(&self.ctx.tab_id, 10_000).await.unwrap_or(outline);
                 if OPEN.is_match(&outline) || self.panel_state().await["rows"].as_u64().unwrap_or(0) > 0 { break; }
                 if round == 0 { (self.ctx.log)("muse panel: expand click did not surface rows; retrying once".into()); }
             }
@@ -221,7 +220,7 @@ impl MuseAdapter {
         }
         let ready = |s: &str| READY.is_match(s) && !LOADING.is_match(s);
         if !ready(&outline) {
-            let ok = self.base().wait_for(|| async { let s = self.ctx.browse.snapshot(&self.ctx.tab_id).await?; let r = READY.is_match(&s) || (!LOADING.is_match(&s) && self.ctx.browse.eval(&self.ctx.tab_id, "document.querySelectorAll('[data-testid=\"hatch-thread-row\"]').length").await?.as_f64().unwrap_or(0.0) > 0.0); Ok(r) }, 8_000, true).await.unwrap_or(false);
+            let ok = self.base().wait_for(|| async { let s = self.ctx.browse.snapshot_budget(&self.ctx.tab_id, 5_000).await?; let r = READY.is_match(&s) || (!LOADING.is_match(&s) && self.ctx.browse.eval(&self.ctx.tab_id, "document.querySelectorAll('[data-testid=\"hatch-thread-row\"]').length").await?.as_f64().unwrap_or(0.0) > 0.0); Ok(r) }, 8_000, true).await.unwrap_or(false);
             if !ok {
                 // Heading never appeared but rows are readable: degrade instead of failing the caller.
                 let st = self.panel_state().await;
@@ -416,7 +415,7 @@ impl SiteAdapter for MuseAdapter {
 
     async fn activity(&self) -> Result<Activity> {
         let js = self.base().page("activity", &[("CHOICES", (*self.choices()?).clone())])?;
-        let raw = self.ctx.browse.eval(&self.ctx.tab_id, &js).await?;
+        let raw = self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?;
         let a: ActivityRaw = serde_json::from_value(raw)?;
         Ok(Activity { text: a.text, busy: a.busy, blocked: if a.blocked.is_empty() { None } else { Some(a.blocked) }, awaiting: if a.awaiting == "choice" || a.awaiting == "approval" { Some(a.awaiting) } else { None } })
     }
@@ -443,10 +442,19 @@ impl SiteAdapter for MuseAdapter {
     async fn list_tasks(&self) -> Result<Vec<Task>> {
         // Listing also works on a read-only thread. Its missing composer must not trigger a reload or navigation.
         self.ctx.browse.ensure_tab(self.tab_opts()).await?;
-        self.panel_outline().await?;
         let js = self.base().page("list_tasks", &[])?;
-        let raw = self.ctx.browse.eval(&self.ctx.tab_id, &js).await?;
-        let d: ListRows = serde_json::from_value(raw.clone()).or_else(|_| serde_json::from_str(raw.as_str().unwrap_or("{}")))?;
+        let read_rows = |raw: Value| -> Result<ListRows> {
+            Ok(serde_json::from_value(raw.clone()).or_else(|_| serde_json::from_str(raw.as_str().unwrap_or("{}")))?)
+        };
+        let mut d = read_rows(self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?)?;
+        if d.rows.is_empty() && !d.empty {
+            // No rows readable (collapsed sidebar / panel not rendered):
+            // only then pay panel_outline's snapshot + expand dance. The
+            // old order snapshotted on every list, stalling switches that
+            // refreshed the list behind a 20-25 s accessibility read.
+            self.panel_outline().await?;
+            d = read_rows(self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?)?;
+        }
         if d.filtered { bail!("Muse 侧栏正在搜索，请清空站点的搜索框后刷新"); }
         if !d.empty && !d.rows.iter().any(|r| !r.title.is_empty() && r.title != "Main chat") { bail!("Muse 侧栏尚未加载完成，请稍后刷新"); }
         let names: Vec<String> = d.rows.iter().map(|r| r.title.clone()).collect();
@@ -690,7 +698,7 @@ impl SiteAdapter for MuseAdapter {
     /// One eval instead of five (url, thread name, activity, signature — see page/muse/probe.js).
     async fn probe(&self) -> Result<Probe> {
         let js = self.base().page("probe", &[("CHOICES", (*self.choices()?).clone())])?;
-        let raw = self.ctx.browse.eval(&self.ctx.tab_id, &js).await?;
+        let raw = self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?;
         let parsed: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
         let url = parsed["url"].as_str().unwrap_or("").to_string();
         let a: ActivityRaw = serde_json::from_value(parsed["activity"].clone())?;

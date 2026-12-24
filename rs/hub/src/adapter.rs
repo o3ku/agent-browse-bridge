@@ -151,7 +151,11 @@ impl<'a> Base<'a> {
         })
     }
     pub async fn url(&self) -> Result<String> {
-        self.eval_string("location.href").await
+        let v = self.ctx.browse.eval_quick(&self.ctx.tab_id, "location.href").await?;
+        Ok(match v {
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        })
     }
     /// Resolves true when pred() holds; on timeout throws, or resolves false when `soft`. 250 ms polls.
     pub async fn wait_for<F, Fut>(&self, mut pred: F, timeout_ms: u64, soft: bool) -> Result<bool>

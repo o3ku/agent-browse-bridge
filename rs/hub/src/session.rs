@@ -62,6 +62,11 @@ pub struct Sessions {
     offline_until: Mutex<HashMap<SiteId, Instant>>,
     /// Whole-map current-task cache (5 s): status polls every 2 s, the showing task changes only on open/create.
     current_cache: Mutex<Option<(Instant, HashMap<SiteId, Option<Task>>)>>,
+    /// Single-flight guards for status probes: polls every 2 s must not
+    /// pile page evals onto the per-tab chain while one probe is still
+    /// running (that queue is what a chat switch waits behind).
+    current_busy: Arc<tokio::sync::Mutex<()>>,
+    activities_busy: Arc<tokio::sync::Mutex<()>>,
     prevent_sleep: bool,
 }
 
@@ -69,7 +74,7 @@ impl Sessions {
     pub fn new(hub: Arc<Hub>) -> Arc<Self> { Self::with_prevent_sleep(hub, true) }
 
     pub fn with_prevent_sleep(hub: Arc<Hub>, prevent_sleep: bool) -> Arc<Self> {
-        Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(None), prevent_sleep })
+        Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(None), current_busy: Arc::new(tokio::sync::Mutex::new(())), activities_busy: Arc::new(tokio::sync::Mutex::new(())), prevent_sleep })
     }
 
     /// Tasks of one site; served from cache for 60 s unless `refresh`. Concurrent refreshes share one page read.
@@ -113,6 +118,9 @@ impl Sessions {
 
     /// What each site instance is doing right now, read-only page evals cached 1.5 s (the console polls status every 2 s).
     pub async fn activities(&self) -> HashMap<SiteId, Activity> {
+        let Ok(_probe_guard) = self.activities_busy.clone().try_lock_owned() else {
+            return self.activity_cache.lock().iter().map(|(k, (_, v))| (k.clone(), v.clone())).collect();
+        };
         let mut out = HashMap::new();
         let sites = self.hub.sites();
         let mut futs = Vec::new();
@@ -163,6 +171,9 @@ impl Sessions {
         if let Some((at, m)) = self.current_cache.lock().as_ref() {
             if at.elapsed() < Duration::from_millis(1500) { return m.clone(); }
         }
+        let Ok(_probe_guard) = self.current_busy.clone().try_lock_owned() else {
+            return self.current_cache.lock().as_ref().map(|(_, m)| m.clone()).unwrap_or_default();
+        };
         // Sites in parallel: each leg is a page eval on its own tab.
         let pairs: Vec<(SiteId, Option<Task>)> = futures::future::join_all(self.hub.sites().into_iter().map(|site| async move {
             if self.offline_until.lock().get(&site).is_some_and(|t| Instant::now() < *t) {
@@ -210,7 +221,9 @@ impl Sessions {
             let cached = self.task_cache.lock().get(&r.site)
                 .and_then(|(_, t)| t.iter().find(|t| task_identity(t).as_deref() == Some(id)).cloned());
             let task = match cached {
-                Some(c) => c,
+                // A cached row without its href must not send open down the
+                // sidebar-click path: identity is known, use canonical URL.
+                Some(mut c) => { c.id = id.to_string(); c.url = Some(url); c }
                 None => Task { id: id.to_string(), name: r.name.clone(), kind: if family_of(&r.site) == "hark" { TaskKind::Project } else { TaskKind::Side }, url: Some(url) },
             };
             return Ok((task, adapter));
@@ -640,6 +653,7 @@ mod stress_tests {
         name_unknown: bool, // sidebar collapsed / home: probe name = URL
         open_delay_ms: u64,
         opens: usize,
+        opened_urls: Vec<Option<String>>,
     }
     struct Fake {
         site: SiteId,
@@ -686,7 +700,7 @@ mod stress_tests {
         async fn open_task(&self, t: &Task) -> Result<()> {
             let delay = { let mut st = self.st.lock();
                 if st.offline { bail!("not_connected: extension offline"); }
-                st.opens += 1; st.open_delay_ms };
+                st.opens += 1; st.opened_urls.push(t.url.clone()); st.open_delay_ms };
             if delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
             let mut st = self.st.lock();
             // Page lands on the task as the site knows it now (renamed
@@ -827,6 +841,21 @@ mod stress_tests {
         // Other chats unaffected after the delete.
         let out = s.open(&r("aaa", "Alpha")).await.unwrap();
         assert!(out.showing && out.messages[0].text == "content of aaa");
+    }
+
+    #[tokio::test]
+    async fn cached_task_without_url_opens_by_canonical_url() {
+        let (s, fake, _bus) = make();
+        // List row captured without its href (collapsed panel): id known,
+        // url missing. Open must navigate by canonical URL, not fall back
+        // to the sidebar-click path that stalls on panel snapshots.
+        let mut cached = task("bbb", "Beta");
+        cached.url = None;
+        s.task_cache.lock().insert("muse@node".into(), (Instant::now(), vec![cached]));
+        let out = s.open(&r("bbb", "Beta")).await.unwrap();
+        assert!(out.showing && out.messages[0].text == "content of bbb");
+        assert_eq!(fake.st.lock().opened_urls,
+            vec![Some("https://muse.ai/thread/bbb".to_string())]);
     }
 
     #[tokio::test]

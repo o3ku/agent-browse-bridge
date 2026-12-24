@@ -523,7 +523,13 @@ impl Browse {
     }
 
     pub async fn snapshot(&self, tab: &str) -> Result<String> {
-        Ok(self.call("snapshot", json!({"tab":tab,"maxItems":200}), 30_000).await?.as_str().unwrap_or("").to_string())
+        self.snapshot_budget(tab, 30_000).await
+    }
+    /// Snapshot with a caller budget: hot paths (panel outline during a
+    /// switch) must not let one slow accessibility-tree read (observed
+    /// 20-25 s on muse) stall the whole switch behind it.
+    pub async fn snapshot_budget(&self, tab: &str, timeout_ms: u64) -> Result<String> {
+        Ok(self.call("snapshot", json!({"tab":tab,"maxItems":200}), timeout_ms).await?.as_str().unwrap_or("").to_string())
     }
 
     pub async fn click(&self, tab: &str, target: &str) -> Result<Value> {
@@ -559,6 +565,13 @@ impl Browse {
     /// evals (attachment download phases) use eval_long.
     pub async fn eval(&self, tab: &str, expression: &str) -> Result<Value> {
         self.eval_budget(tab, expression, 30_000).await
+    }
+    /// Small read-only evals on hot paths (url/probe/activity/list/current
+    /// name): 8 s is generous for page-local JS, and a hung one must fail
+    /// fast instead of occupying the per-tab chain (and the extension's
+    /// per-site queue) for 30 s while a switch waits behind it.
+    pub async fn eval_quick(&self, tab: &str, expression: &str) -> Result<Value> {
+        self.eval_budget(tab, expression, 8_000).await
     }
     pub async fn eval_long(&self, tab: &str, expression: &str) -> Result<Value> {
         self.eval_budget(tab, expression, 120_000).await

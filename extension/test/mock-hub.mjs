@@ -1019,6 +1019,22 @@ await test('navigate prefers SPA anchor click over full reload', async () => {
   assert.equal(adapter.updateCalls.length, updatesBefore, 'no tabs.update full reload');
 });
 
+await test('navigate SPA attempt hung falls back to full navigation', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{ id: 63, url: 'https://muse.ai/' }]);
+  adapter.timers = timers;
+  // Anchor-click eval never settles (hung/discarded page): navigate must
+  // cap the SPA attempt and revive via tabs.update, not stall the queue.
+  adapter.evalImpl = async () => new Promise(() => {});
+  const tabs = new TabManager(adapter, { sendEvent: () => true, timers });
+  await tabs.claim({ site: 'muse', tabId: 63 });
+  const pending = tabs.navigate({ site: 'muse', url: 'https://muse.ai/thread/9' });
+  await flush();
+  await timers.advance(2_500);
+  await flush();
+  assert.deepEqual(await pending, { url: 'https://muse.ai/thread/9', via: 'full' });
+});
+
 await test('dispatch timeout, oversized outbound, proto_mismatch slow retry', async () => {
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });

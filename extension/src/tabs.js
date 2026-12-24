@@ -702,7 +702,7 @@ export class TabManager {
     });
   }
 
-  async navigate({ site, url }) {
+  async navigate({ site, url }, context) {
     if (typeof url !== 'string' || siteForUrl(url) !== site) {
       throw new ExtError('invalid_params', `navigate url is not a ${site} page`);
     }
@@ -716,7 +716,7 @@ export class TabManager {
     // (pushState changes the URL even when the router ignores it, which
     // would fake landing). No anchor / no landing => full navigation,
     // the last-resort path with the reload cost.
-    const spa = await this.trySpaNavigate(tab, url).catch(() => null);
+    const spa = await this.trySpaNavigate(tab, url, context).catch(() => null);
     if (spa) return { url: spa, via: 'spa' };
     const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
     await this.adapter.updateTab(tab.id, { url });
@@ -725,7 +725,7 @@ export class TabManager {
     return { url: landed || current?.url || url, via: 'full' };
   }
 
-  async trySpaNavigate(tab, url) {
+  async trySpaNavigate(tab, url, context) {
     const target = new URL(url);
     const current = await this.adapter.getTab(tab.id);
     if (!current?.url || new URL(current.url).origin !== target.origin) return null;
@@ -735,12 +735,20 @@ export class TabManager {
       if (!a) return '';
       a.click();
       return a.href; })()`;
-    const outcome = await this.adapter.executeScript(tab.id, expr);
+    // The anchor click is page-local and instant when the page is alive;
+    // a hung/discarded page must not hold navigate (and the site queue
+    // behind it) for the full method cap — cap the attempt, then fall
+    // through to full navigation which revives the tab.
+    const outcome = await Promise.race([
+      this.adapter.executeScript(tab.id, expr),
+      new Promise((r) => this.timers.setTimeout(() => r(null), 2_500)),
+    ]);
     if (typeof outcome?.value !== 'string' || !outcome.value) return null;
     // Router landing: poll the tab URL briefly (SPA route change is fast;
     // a full reload here would mean the anchor was not router-intercepted,
     // which still lands — via the document, accepted as landed).
     for (let i = 0; i < 30; i++) {
+      if (context?.abandoned) return null;
       await new Promise((r) => this.timers.setTimeout(r, 100));
       const t = await this.adapter.getTab(tab.id);
       if (t?.url && new URL(t.url).pathname === target.pathname) return t.url;
@@ -827,7 +835,7 @@ export class TabManager {
   handlers() {
     const raw = {
       eval: (p, c) => this.eval(p, c),
-      navigate: (p) => this.navigate(p),
+      navigate: (p, c) => this.navigate(p, c),
       reload: (p) => this.reload(p),
       snapshot: (p) => this.snapshot(p),
       click: (p) => this.click(p),
@@ -869,7 +877,23 @@ export class TabManager {
         };
         if (!QUEUED.has(method) || !site) return run();
         const prev = this.siteQueues.get(site) || Promise.resolve();
-        const next = prev.then(run, run);
+        const runBounded = async () => {
+          const signal = context?.signal;
+          if (!signal) return run();
+          // Dispatch deadline passed: unblock the queue even if the
+          // handler itself is still stuck in the page (snapshot/navigate
+          // observed holding it 20-25 s). The handler's late result is
+          // dropped by dispatch; the next request re-checks page state.
+          return Promise.race([
+            run(),
+            new Promise((_, reject) => {
+              if (signal.aborted) reject(new ExtError('timeout', `${method} abandoned by hub deadline`));
+              else signal.addEventListener?.('abort', () =>
+                reject(new ExtError('timeout', `${method} abandoned by hub deadline`)), { once: true });
+            }),
+          ]);
+        };
+        const next = prev.then(runBounded, runBounded);
         this.siteQueues.set(site, next.catch(() => {}));
         return next;
       };
