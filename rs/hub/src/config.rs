@@ -114,6 +114,14 @@ pub struct RemoteNodeCfg {
 #[serde(default, rename_all = "camelCase")]
 pub struct ExtensionCfg {
     pub tokens: Vec<ExtTokenCfg>,
+    /// Site keys pair approval auto-provisioned (`muse@<node>` …), so rollback/revoke can remove exactly
+    /// the auto-added tabs and never a hand-written site. Absent in configs from before auto-provisioning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_tabs: Vec<String>,
+    /// Pair approval set `driver: extension` itself (driver was unset): revoking the last browser then
+    /// removes it again, back to Browse. A hand-written `driver: extension` is not marked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_driver: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -146,6 +154,24 @@ pub fn machine_name() -> String {
     if clean.is_empty() { "pc".to_string() } else { clean.chars().take(48).collect() }
 }
 
+/// Expand a browser label from config (`defaultBrowser` or a site `@suffix`) to the browserId routing
+/// expects: a bare product (`edge`) or legacy `edge-this-computer` means this machine's browser and
+/// becomes `edge-<machine>`; anything else is a complete node name routed as-is (trimmed). One
+/// implementation for `browser_id_for` and pair-approval coverage, so "already covered" can never
+/// disagree with where the site actually routes.
+pub fn expand_browser_id(raw: &str) -> String {
+    let raw = raw.trim();
+    let host = machine_name();
+    if let Some(product) = raw.strip_suffix("-this-computer") {
+        return format!("{}-{host}", product.to_ascii_lowercase());
+    }
+    if BROWSER_PRODUCTS.contains(&raw.to_ascii_lowercase().as_str()) {
+        format!("{}-{host}", raw.to_ascii_lowercase())
+    } else {
+        raw.to_string()
+    }
+}
+
 impl Config {
     pub fn load(path: &PathBuf) -> anyhow::Result<Config> {
         let text = std::fs::read_to_string(path)?;
@@ -164,10 +190,17 @@ impl Config {
     pub fn sites(&self) -> Vec<String> {
         self.tabs.keys().cloned().collect()
     }
-    /// `driver: extension` routes every page call to the dedicated extension (issue #4); anything else,
-    /// including an unset value, is the Browse relay.
+    /// `driver: extension` routes every page call to the dedicated extension (issue #4). An unset driver
+    /// with a paired token also means extension (pairing is the opt-in); an explicit `browse` (or any
+    /// other value, which warns) is the Browse relay and is never overridden.
     pub fn driver_is_extension(&self) -> bool {
-        self.driver.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("extension"))
+        match self.driver.as_deref().map(str::trim) {
+            Some(d) if d.eq_ignore_ascii_case("extension") => true,
+            // Unset driver + a paired extension = extension (simplification: pairing is the opt-in;
+            // an explicit `driver: browse` is never overridden).
+            None | Some("") => self.extension.as_ref().is_some_and(|e| e.tokens.iter().any(|t| !t.key.trim().is_empty())),
+            _ => false,
+        }
     }
     /// Startup warning for a `driver:` value that is neither browse nor extension (the old CDP driver
     /// was removed in v0.3.65); the hub then behaves as browse.
@@ -187,15 +220,7 @@ impl Config {
     /// form means "this machine's <product>", and gets `-<COMPUTERNAME lowercase>` appended.
     pub fn browser_id_for(&self, site: &str) -> Option<String> {
         let raw = crate::types::browser_of(site).map(|b| b.to_string()).or_else(|| self.default_browser.clone())?;
-        let host = machine_name();
-        if let Some(product) = raw.strip_suffix("-this-computer") {
-            return Some(format!("{product}-{host}"));
-        }
-        if BROWSER_PRODUCTS.contains(&raw.to_ascii_lowercase().as_str()) {
-            Some(format!("{}-{host}", raw.to_ascii_lowercase()))
-        } else {
-            Some(raw)
-        }
+        Some(expand_browser_id(&raw))
     }
 }
 
@@ -266,6 +291,9 @@ mod tests {
         assert_eq!(c.browser_id_for("muse@edge-5"), Some("edge-5".to_string()));
         assert_eq!(c.browser_id_for("muse@c"), Some("c".to_string()));
         assert_eq!(c.browser_id_for("muse@vivaldi"), Some(format!("vivaldi-{host}")));
+        assert_eq!(expand_browser_id("edge"), format!("edge-{host}"));
+        assert_eq!(expand_browser_id("Edge-this-computer"), format!("edge-{host}"));
+        assert_eq!(expand_browser_id(" edge-5 "), "edge-5");
         assert_eq!(site_slug("muse@helium-this-computer"), "muse-helium-this-computer");
         assert_eq!(site_slug("hark"), "hark");
     }
@@ -299,7 +327,16 @@ mod tests {
         assert!(!c.driver_is_extension());
         let ext: Config = serde_yaml::from_str("driver: extension\nextension:\n  tokens:\n    - id: a\n      label: vivaldi\n      key: k\n      createdAt: 1\n").unwrap();
         assert!(ext.driver_is_extension() && ext.driver_warning().is_none());
+        // Unset driver + paired token = extension; explicit browse is never overridden.
+        let auto: Config = serde_yaml::from_str("extension:\n  tokens:\n    - id: a\n      label: edge-x\n      key: k\n      createdAt: 1\n").unwrap();
+        assert!(auto.driver_is_extension());
+        let explicit: Config = serde_yaml::from_str("driver: browse\nextension:\n  tokens:\n    - id: a\n      label: edge-x\n      key: k\n      createdAt: 1\n").unwrap();
+        assert!(!explicit.driver_is_extension());
         assert_eq!(ext.extension.as_ref().unwrap().tokens[0].label, "vivaldi");
+        let marked: Config = serde_yaml::from_str("extension:\n  tokens: []\n  autoTabs: [muse@edge-x]\n  autoDriver: true\n").unwrap();
+        let me = marked.extension.as_ref().unwrap();
+        assert_eq!(me.auto_tabs, vec!["muse@edge-x".to_string()]);
+        assert!(me.auto_driver);
         assert!(!w.iter().any(|m| m.contains("someFutureKey")), "unknown keys stay silent: {w:?}");
     }
 }

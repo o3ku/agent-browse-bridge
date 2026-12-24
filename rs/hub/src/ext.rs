@@ -23,7 +23,7 @@
 //! is served only on the console-token route `GET /api/ext`; [`ExtRegistry::status_json`] is what
 //! `/api/status` exposes — reachable with a directed remote key — and therefore carries neither.
 use crate::browse::BrowseError;
-use crate::config::{machine_name, Config, ExtTokenCfg, BROWSER_PRODUCTS};
+use crate::config::{expand_browser_id, machine_name, Config, ExtensionCfg, ExtTokenCfg, BROWSER_PRODUCTS};
 use crate::federate::{ct_eq, rand_hex};
 use crate::hub::Bus;
 use crate::types;
@@ -87,6 +87,21 @@ pub fn ext_cap_ms(method: &str) -> u64 {
         _ => 5_000,
     }
 }
+/// Remove auto-provisioned site keys from the config `tabs` map; a tab whose value the user changed
+/// away from the family name is theirs now and stays. Returns whether anything was removed.
+fn remove_auto_tabs(map: &mut serde_yaml::Mapping, keys: &[String]) -> bool {
+    let Some(tabs) = map.get_mut("tabs").and_then(|t| t.as_mapping_mut()) else { return false };
+    let mut removed = false;
+    for key in keys {
+        let family = types::family_of(key);
+        if tabs.get(key.as_str()).and_then(|v| v.as_str()) == Some(family) {
+            tabs.remove(key.as_str());
+            removed = true;
+        }
+    }
+    removed
+}
+
 fn family_host(family: &str) -> Option<&'static str> {
     match family { "muse" => Some("muse.ai"), "hark" => Some("hark.com"), _ => None }
 }
@@ -275,11 +290,41 @@ impl Conn {
     }
 }
 
+/// What one config write changed beyond the token list: pair approval auto-provisions sites/driver
+/// (unless an explicit non-extension `driver:` says otherwise), rollback/revoke undo exactly those
+/// auto items. `changed` = the running hub needs a restart for the config change to take effect.
+#[derive(Clone, Default)]
+struct Provision {
+    changed: bool,
+    added_tabs: Vec<String>,
+    driver_added: bool,
+    /// Explicit non-extension driver in config (`browse`, `cdp`, …): pairing provisioned nothing.
+    explicit_driver: Option<String>,
+}
+
+enum PersistOp {
+    /// Token list only (hello bind, test token).
+    Plain,
+    /// Pair approval for this node name: auto-provision unless explicit driver.
+    Paired(String),
+    /// Delivery failed after approval: undo that approval's auto tabs/driver.
+    Rollback(Provision),
+    /// Token revoked: drop that browser's auto tabs; the last browser also drops `driver: extension`.
+    Revoke { browser: Option<String>, last: bool },
+}
+
 pub struct ExtRegistry {
     pub log: Arc<dyn Fn(String) + Send + Sync>,
     pub bus: Option<Arc<Bus>>,
     pub on_call: Option<Arc<dyn Fn(&str, u64, bool, Option<&str>) + Send + Sync>>,
     tokens: Mutex<Vec<ExtTokenCfg>>,
+    /// Auto-provisioned site keys / driver flag (config `extension.autoTabs` / `autoDriver`): provenance
+    /// so rollback and revoke remove only what pairing added, never hand-written config.
+    auto_tabs: Mutex<Vec<String>>,
+    auto_driver: Mutex<bool>,
+    /// Raw `driver:` string in config.yaml as last read/written (None = unset or non-string); the
+    /// console guide needs it to tell "explicit browse" from "restart pending". Console-only.
+    config_driver: Mutex<Option<String>>,
     cfg_path: Mutex<Option<PathBuf>>,
     port: Mutex<u16>,
     driver: Mutex<String>,
@@ -305,7 +350,8 @@ impl ExtRegistry {
     pub fn new(log: Arc<dyn Fn(String) + Send + Sync>, bus: Option<Arc<Bus>>) -> Arc<Self> {
         Arc::new(Self {
             log, bus, on_call: None,
-            tokens: Mutex::new(Vec::new()), cfg_path: Mutex::new(None), port: Mutex::new(3220), driver: Mutex::new("browse".into()),
+            tokens: Mutex::new(Vec::new()), auto_tabs: Mutex::new(Vec::new()), auto_driver: Mutex::new(false),
+            config_driver: Mutex::new(None), cfg_path: Mutex::new(None), port: Mutex::new(3220), driver: Mutex::new("browse".into()),
             register_lock: tokio::sync::Mutex::new(()), persist_lock: parking_lot::Mutex::new(()),
             conns: Mutex::new(HashMap::new()), sites: Mutex::new(Vec::new()), last_urls: Mutex::new(HashMap::new()),
             status_cache: Arc::default(), generation: AtomicU64::new(1), ping_interval: Mutex::new(Duration::from_millis(PING_INTERVAL_MS)),
@@ -321,6 +367,9 @@ impl ExtRegistry {
     /// one claim: the first binding wins and the other gets a log line.
     pub fn init(&self, cfg: &Config, cfg_path: PathBuf, port: u16, driver: &str) {
         *self.tokens.lock() = cfg.extension.as_ref().map(|e| e.tokens.clone()).unwrap_or_default().into_iter().filter(|t| !t.key.trim().is_empty()).collect();
+        *self.auto_tabs.lock() = cfg.extension.as_ref().map(|e| e.auto_tabs.clone()).unwrap_or_default();
+        *self.auto_driver.lock() = cfg.extension.as_ref().is_some_and(|e| e.auto_driver);
+        *self.config_driver.lock() = cfg.driver.clone();
         *self.cfg_path.lock() = Some(cfg_path);
         *self.port.lock() = port;
         *self.driver.lock() = driver.to_string();
@@ -343,6 +392,16 @@ impl ExtRegistry {
     // ---- tokens (the console-only API in web.rs wraps these) ----
 
     pub fn tokens(&self) -> Vec<ExtTokenCfg> { self.tokens.lock().clone() }
+    /// The whole managed `extension:` section (tokens + auto-provision provenance), for the console
+    /// config overlay: a config save must not drop the markers or resurrect revoked tokens.
+    pub fn extension_cfg(&self) -> ExtensionCfg {
+        ExtensionCfg { tokens: self.tokens(), auto_tabs: self.auto_tabs.lock().clone(), auto_driver: *self.auto_driver.lock() }
+    }
+    /// Live pending pair requests (restart guard: restarting drops them; they re-request after).
+    pub fn pending_count(&self) -> usize {
+        let now = Instant::now();
+        self.pending_pairs.lock().iter().filter(|p| p.expires_at > now).count()
+    }
     /// Test-only since auto-pairing: production tokens are minted by `approve_pair` only.
     #[cfg(test)]
     pub fn create_token(&self, label: &str) -> Result<ExtTokenCfg> {
@@ -352,17 +411,25 @@ impl ExtRegistry {
         *self.status_cache.lock() = None;
         Ok(t)
     }
-    /// Revoke: links handed out stop working; a browser connected with this token is closed (4003). Under the
+    /// Revoke: the browser connected with this token is closed (4003) and re-requests pairing. The
+    /// browser's auto-provisioned tabs go with it (hand-written sites stay); revoking the LAST browser
+    /// also removes `driver: extension` — back to Browse (driver unset, so a later pairing can
+    /// auto-provision again) instead of an extension driver with nobody to drive. Under the
     /// registration lock so a hello that validated the token a moment ago cannot register after this.
-    pub async fn revoke_token(&self, id: &str) -> Result<bool> {
+    /// Returns `{ok, restartNeeded, lastBrowser, browser}`; `ok:false` = no such token.
+    pub async fn revoke_token(&self, id: &str) -> Result<Value> {
         let _g = self.register_lock.lock().await;
         let before = self.tokens.lock().clone();
+        let Some(tok) = before.iter().find(|x| x.id == id).cloned() else { return Ok(json!({ "ok": false })) };
+        let last = before.iter().filter(|x| x.id != id).count() == 0;
         self.tokens.lock().retain(|x| x.id != id);
-        if self.tokens.lock().len() == before.len() { return Ok(false); }
-        if let Err(e) = self.persist() { *self.tokens.lock() = before; return Err(e); }
+        let out = match self.persist_op(PersistOp::Revoke { browser: tok.browser.clone(), last }) {
+            Ok(p) => p,
+            Err(e) => { *self.tokens.lock() = before; return Err(e); }
+        };
         for c in self.conns.lock().values() { if &*c.token_id == id { c.close(CLOSE_UNAUTHORIZED, "token revoked"); } }
         *self.status_cache.lock() = None;
-        Ok(true)
+        Ok(json!({ "ok": true, "restartNeeded": out.changed, "lastBrowser": last, "browser": tok.browser }))
     }
 
     // ---- auto-pairing (protocol §2.1): pending requests + console decision ----
@@ -444,7 +511,7 @@ impl ExtRegistry {
         if BROWSER_PRODUCTS.contains(&name.as_str()) || name.ends_with("-this-computer") {
             return Err((StatusCode::BAD_REQUEST, format!("节点名 {name} 会被路由规则改写为本机浏览器名，令牌将无法对上：请用完整节点名，如 {name}-<机器名> 或 edge-5")));
         }
-        let (pending, tok) = {
+        let (pending, tok, provision) = {
             let _g = self.register_lock.lock().await;
             // Find + conflict-check + remove under one pending lock: a concurrent reject/expiry must not
             // shift the index and hand this token to a different waiting connection.
@@ -459,12 +526,12 @@ impl ExtRegistry {
             };
             let tok = ExtTokenCfg { id: rand_hex(8), label: name.clone(), key: rand_hex(32), created_at: now_ms(), browser: Some(name.clone()) };
             self.tokens.lock().push(tok.clone());
-            if let Err(e) = self.persist() {
+            let provision = match self.persist_op(PersistOp::Paired(name.clone())) { Ok(p) => p, Err(e) => {
                 self.tokens.lock().retain(|x| x.id != tok.id);
-                self.pending_pairs.lock().push(pending); // still confirmable once the config is writable
+                self.pending_pairs.lock().push(pending); // still confirmable once the config is fixed/writable
                 return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-            }
-            (pending, tok)
+            } };
+            (pending, tok, provision)
         };
         let (ack_tx, ack_rx) = oneshot::channel();
         let sent = pending.tx.send(PairDecision::Approved { token: tok.key.clone(), browser: name.clone(), ack: ack_tx }).is_ok();
@@ -472,13 +539,14 @@ impl ExtRegistry {
         let delivered = sent && matches!(tokio::time::timeout(ack_budget, ack_rx).await, Ok(Ok(true)));
         if !delivered {
             // The extension never stored the token (socket died, or no pair_ack
-            // after persisting): unbind the name again.
+            // after persisting): unbind the name again and undo the auto tabs/driver
+            // this approval added, so a failed pairing leaves config as it was.
             let _g = self.register_lock.lock().await;
             self.tokens.lock().retain(|x| x.id != tok.id);
-            if let Err(e) = self.persist() {
-                // Memory rolled back but config.yaml still holds the token: it
-                // will resurrect on restart and keep the name occupied. Say so
-                // loudly, with the token id, so it can be revoked by hand.
+            if let Err(e) = self.persist_op(PersistOp::Rollback(provision.clone())) {
+                // Memory rolled back but config.yaml still holds the token (and any
+                // auto tabs/driver): it will resurrect on restart and keep the name
+                // occupied. Say so loudly, with the token id, so it can be revoked by hand.
                 let msg = format!("ext: 配对回滚保存失败（令牌 {} 节点 {name}）：重启后该令牌会从 config.yaml 回来并占着节点名，请到控制台令牌列表吊销它：{e}", tok.id);
                 (self.log)(msg.clone());
                 if let Some(bus) = &self.bus { bus.log("warn", msg); }
@@ -487,7 +555,9 @@ impl ExtRegistry {
         }
         *self.status_cache.lock() = None;
         (self.log)(format!("ext: 配对确认，节点 {name}（来源 {}）", pending.source_ip));
-        Ok(json!({ "ok": true, "browser": name }))
+        Ok(json!({ "ok": true, "browser": name, "restartNeeded": provision.changed,
+            "provisioned": provision.explicit_driver.is_none(), "explicitDriver": provision.explicit_driver,
+            "addedTabs": provision.added_tabs }))
     }
 
     /// Console rejects: the extension backs off long before re-requesting (§2.1), so this is not a ban —
@@ -523,8 +593,26 @@ impl ExtRegistry {
     /// Persist tokens into config.yaml's `extension:` section, preserving every other key. A file that does
     /// not parse is an error (never overwritten with a bare `extension:` section); writes are serialized and
     /// land through a temp file + rename so a crash mid-write leaves the previous file intact.
-    fn persist(&self) -> Result<()> {
+    fn persist(&self) -> Result<()> { self.persist_op(PersistOp::Plain).map(|_| ()) }
+
+    /// One config write: the token list + auto-provision provenance, plus the op's tab/driver changes.
+    /// On any error the in-memory provenance/driver state is restored, so memory never claims a config
+    /// change the file does not have (callers restore the token list the same way).
+    fn persist_op(&self, op: PersistOp) -> Result<Provision> {
         let _g = self.persist_lock.lock();
+        let snap = (self.auto_tabs.lock().clone(), *self.auto_driver.lock(), self.config_driver.lock().clone());
+        match self.persist_op_inner(op) {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                *self.auto_tabs.lock() = snap.0;
+                *self.auto_driver.lock() = snap.1;
+                *self.config_driver.lock() = snap.2;
+                Err(e)
+            }
+        }
+    }
+
+    fn persist_op_inner(&self, op: PersistOp) -> Result<Provision> {
         let path = self.cfg_path.lock().clone().ok_or_else(|| anyhow!("config path unknown"))?;
         // Only a missing file counts as "empty"; a permission / IO / encoding error must never be taken for
         // a blank config that then gets overwritten with a bare `extension:` section.
@@ -538,13 +626,112 @@ impl ExtRegistry {
         };
         if !matches!(root, serde_yaml::Value::Mapping(_)) { anyhow::bail!("config.yaml 顶层不是映射，拒绝改写"); }
         let map = root.as_mapping_mut().unwrap();
+        let mut out = Provision::default();
+        // Raw driver as the file has it now; ops below may change it. A non-string driver is never
+        // silently overwritten: pairing refuses (the user fixes the line), other ops leave it alone.
+        let driver_val = map.get("driver").cloned();
+        let mut final_driver: Option<String> = driver_val.as_ref().and_then(|v| v.as_str()).map(|x| x.to_string());
+        match &op {
+            PersistOp::Plain => {}
+            PersistOp::Paired(paired) => {
+                if let Some(v) = &driver_val {
+                    if v.as_str().is_none() {
+                        anyhow::bail!("config.yaml 的 driver 不是字符串，拒绝配对写入（不会静默覆盖）：改成 driver: extension / browse 或删掉该行后重试");
+                    }
+                }
+                if let Some(t) = map.get("tabs") {
+                    let Some(tabs) = t.as_mapping() else {
+                        anyhow::bail!("config.yaml 的 tabs 不是映射，拒绝配对写入：修好 tabs 后重试");
+                    };
+                    if tabs.iter().any(|(k, v)| k.as_str().is_none() || v.as_str().is_none()) {
+                        anyhow::bail!("config.yaml 的 tabs 键/值不是字符串，拒绝配对写入：修好 tabs 后重试");
+                    }
+                }
+                if let Some(d) = map.get("defaultBrowser") {
+                    if d.as_str().is_none() {
+                        anyhow::bail!("config.yaml 的 defaultBrowser 不是字符串，拒绝配对写入：修好后重试");
+                    }
+                }
+                let explicit = final_driver.as_deref().map(str::trim)
+                    .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("extension"))
+                    .map(|d| d.to_string());
+                if let Some(d) = explicit {
+                    // Explicit browse (or an unknown driver, which behaves as browse): pairing still
+                    // mints the token, but adds no tabs, sets no driver, needs no restart — and the
+                    // result says so instead of promising sites that will never appear.
+                    out.explicit_driver = Some(d);
+                } else {
+                    let default_browser = map.get("defaultBrowser").and_then(|v| v.as_str()).map(|x| x.to_string());
+                    let tabs = map.entry("tabs".into()).or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+                    let tabs = tabs.as_mapping_mut().expect("tabs validated as a mapping above");
+                    for family in ["muse", "hark"] {
+                        // Covered = some site of this family already routes to this browser, with the
+                        // same expansion routing uses: bare `muse` + `defaultBrowser: edge` covers
+                        // `edge-<machine>`, as does `muse@edge` / `muse@edge-this-computer`.
+                        let covered = tabs.keys().filter_map(|k| k.as_str()).any(|k| {
+                            types::family_of(k) == family && match types::browser_of(k) {
+                                Some(b) => expand_browser_id(b) == *paired,
+                                None => default_browser.as_deref().is_some_and(|d| expand_browser_id(d) == *paired),
+                            }
+                        });
+                        if !covered {
+                            let key = format!("{family}@{paired}");
+                            tabs.insert(key.clone().into(), family.into());
+                            out.added_tabs.push(key.clone());
+                            let mut auto = self.auto_tabs.lock();
+                            if !auto.contains(&key) { auto.push(key); }
+                        }
+                    }
+                    if final_driver.as_deref().map(str::trim).is_none_or(|d| d.is_empty()) {
+                        map.insert("driver".into(), "extension".into());
+                        out.driver_added = true;
+                        *self.auto_driver.lock() = true;
+                        final_driver = Some("extension".into());
+                    }
+                    out.changed = !out.added_tabs.is_empty() || out.driver_added;
+                }
+            }
+            PersistOp::Rollback(prov) => {
+                out.changed = remove_auto_tabs(map, &prov.added_tabs);
+                self.auto_tabs.lock().retain(|t| !prov.added_tabs.contains(t));
+                if prov.driver_added {
+                    if final_driver.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("extension")) {
+                        map.remove("driver");
+                        final_driver = None;
+                        out.changed = true;
+                    }
+                    *self.auto_driver.lock() = false;
+                }
+            }
+            PersistOp::Revoke { browser, last } => {
+                let doomed: Vec<String> = self.auto_tabs.lock().iter()
+                    .filter(|t| *last || browser.as_deref().is_some_and(|b| types::browser_of(t) == Some(b)))
+                    .cloned().collect();
+                out.changed = remove_auto_tabs(map, &doomed);
+                self.auto_tabs.lock().retain(|t| !doomed.contains(t));
+                if *last {
+                    *self.auto_driver.lock() = false;
+                    // Back to Browse: drop `driver: extension` (auto-set or hand-written — with no
+                    // paired browser left it only strands the hub). Unset, not `browse`, so the next
+                    // pairing auto-provisions again. An explicit browse/unknown driver stays.
+                    if final_driver.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("extension")) {
+                        map.remove("driver");
+                        final_driver = None;
+                        out.changed = true;
+                    }
+                }
+            }
+        }
         let tokens = self.tokens.lock().clone();
-        if tokens.is_empty() { map.remove("extension"); }
-        else { map.insert("extension".into(), serde_yaml::to_value(crate::config::ExtensionCfg { tokens })?); }
+        let auto_tabs = self.auto_tabs.lock().clone();
+        let auto_driver = *self.auto_driver.lock();
+        if tokens.is_empty() && auto_tabs.is_empty() && !auto_driver { map.remove("extension"); }
+        else { map.insert("extension".into(), serde_yaml::to_value(ExtensionCfg { tokens, auto_tabs, auto_driver })?); }
         let tmp = path.with_extension("yaml.tmp-ext");
         std::fs::write(&tmp, serde_yaml::to_string(&root)?)?;
         std::fs::rename(&tmp, &path)?;
-        Ok(())
+        *self.config_driver.lock() = final_driver;
+        Ok(out)
     }
 
     // ---- registry ----
@@ -776,6 +963,11 @@ impl ExtRegistry {
         let sites = self.sites.lock().clone();
         let mut ids = self.browsers();
         for b in self.conns.lock().keys() { if !ids.contains(b) { ids.push(b.clone()); } }
+        // A paired browser with no site binding (awaiting restart, or explicit browse) still shows:
+        // "connected but unbound" and "paired but offline" are states the console must tell apart.
+        for t in self.tokens.lock().iter() {
+            if let Some(b) = &t.browser { if !ids.contains(b) { ids.push(b.clone()); } }
+        }
         let browsers: Vec<Value> = ids.iter().map(|b| {
             let my_sites: Vec<String> = sites.iter().filter(|s| &s.browser == b).map(|s| s.site.clone()).collect();
             match self.conn(b) {
@@ -796,6 +988,8 @@ impl ExtRegistry {
             // No key material here any more: tokens are minted on pair approval and delivered over the
             // extension's own connection, never shown in the console.
             v["port"] = json!(*self.port.lock());
+            v["configDriver"] = json!(self.config_driver.lock().clone());
+            v["autoTabs"] = json!(self.auto_tabs.lock().clone());
             v["tokens"] = Value::Array(self.tokens.lock().iter().map(|t| json!({ "id": t.id, "label": t.label, "createdAt": t.created_at, "browser": t.browser })).collect());
             let now = Instant::now();
             v["pendingPairs"] = Value::Array(self.pending_pairs.lock().iter().filter(|p| p.expires_at > now).map(|p| json!({
@@ -1445,6 +1639,26 @@ mod ws_tests {
         async fn tabs(&mut self, tabs: Value) { self.send(json!({ "event": "tabs", "params": { "tabs": tabs } })).await; }
     }
 
+    /// Full pair flow: pair_request -> console approve under `name` -> pair_ack. Returns approve JSON.
+    async fn pair_and_approve(reg: &Arc<ExtRegistry>, addr: std::net::SocketAddr, name: &str) -> Value {
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("edge", "req-helper").await;
+        assert_eq!(ext.recv().await["result"]["pending"], true);
+        let id = reg.console_json()["pendingPairs"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+        let approve = tokio::spawn({ let r = reg.clone(); let n = name.to_string(); async move { r.approve_pair(&id, &n).await } });
+        assert_eq!(ext.recv().await["event"], "pair_result");
+        ext.pair_ack("req-helper").await;
+        let approved = approve.await.unwrap().unwrap();
+        assert_eq!(ext.recv_close().await, CLOSE_PAIRED);
+        approved
+    }
+    fn cfg_yaml(reg: &Arc<ExtRegistry>) -> String {
+        std::fs::read_to_string(reg.cfg_path.lock().clone().unwrap()).unwrap()
+    }
+    fn write_cfg(reg: &Arc<ExtRegistry>, text: &str) {
+        std::fs::write(reg.cfg_path.lock().clone().unwrap(), text).unwrap();
+    }
+
     /// The hub's call runs on its own task so the test can play the extension's side of the exchange.
     fn call(reg: &Arc<ExtRegistry>, method: &'static str, params: Value, ms: u64) -> tokio::task::JoinHandle<std::result::Result<Value, ExtError>> {
         let r = reg.clone();
@@ -1589,6 +1803,12 @@ mod ws_tests {
         ext.pair_ack("req-1").await;
         let approved = approve.await.unwrap().unwrap();
         assert_eq!(approved["browser"], "edge-x");
+        assert_eq!(approved["restartNeeded"], true, "auto-provisioned tabs need a restart to appear");
+        let yaml = std::fs::read_to_string(reg.cfg_path.lock().clone().unwrap()).unwrap();
+        assert!(yaml.contains("muse@edge-x") && yaml.contains("hark@edge-x") && yaml.contains("driver: extension"), "pairing auto-provisions sites + driver: {yaml}");
+        assert!(yaml.contains("autoTabs") && yaml.contains("autoDriver: true"), "provenance recorded: {yaml}");
+        assert_eq!(approved["provisioned"], true);
+        assert_eq!(approved["addedTabs"], json!(["muse@edge-x", "hark@edge-x"]));
         assert_eq!(ext.recv_close().await, CLOSE_PAIRED);
         assert_eq!(reg.console_json()["pendingPairs"], json!([]), "card consumed by approval");
         assert_eq!(reg.tokens()[0].browser.as_deref(), Some("edge-x"), "token bound at mint time");
@@ -1598,9 +1818,16 @@ mod ws_tests {
         assert_eq!(ext.recv().await["ok"], true);
         assert!(reg.connected());
         // Revoke closes it (4003); the extension side then re-pairs (mock-hub covers that half).
+        // Last browser: its auto tabs and the auto driver go too — back to Browse.
         let tok_id = reg.tokens()[0].id.clone();
-        assert!(reg.revoke_token(&tok_id).await.unwrap());
+        let revoked = reg.revoke_token(&tok_id).await.unwrap();
+        assert_eq!(revoked["ok"], true);
+        assert_eq!(revoked["lastBrowser"], true);
+        assert_eq!(revoked["restartNeeded"], true);
         assert_eq!(ext.recv_close().await, CLOSE_UNAUTHORIZED);
+        let yaml = cfg_yaml(&reg);
+        assert!(!yaml.contains("muse@edge-x") && !yaml.contains("driver:") && !yaml.contains("autoTabs"),
+            "revoking the last browser undoes auto tabs + driver: {yaml}");
     }
 
     #[tokio::test]
@@ -1688,7 +1915,117 @@ mod ws_tests {
         let (status, _) = approve.await.unwrap().unwrap_err();
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(reg.tokens().is_empty(), "unacked token rolled back, name free again");
+        let yaml = cfg_yaml(&reg);
+        assert!(!yaml.contains("muse@edge-x") && !yaml.contains("driver:") && !yaml.contains("extension:"),
+            "failed pairing leaves config as it was (auto tabs/driver undone): {yaml}");
         assert_eq!(ext.recv_close().await, CLOSE_PAIRED);
+    }
+
+    #[tokio::test]
+    async fn pair_coverage_recognizes_expanded_bare_tabs() {
+        // defaultBrowser: edge + bare tabs already route to edge-<machine>: no duplicate muse@ tabs.
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        write_cfg(&reg, "defaultBrowser: edge\ntabs:\n  muse: muse\n  hark: hark\n");
+        let addr = spawn_hub(reg.clone()).await;
+        let name = format!("edge-{}", machine_name());
+        let approved = pair_and_approve(&reg, addr, &name).await;
+        assert_eq!(approved["addedTabs"], json!([]), "bare tabs + defaultBrowser expansion covers both families");
+        assert_eq!(approved["restartNeeded"], true, "driver still auto-set, restart to switch");
+        let yaml = cfg_yaml(&reg);
+        assert!(!yaml.contains(&format!("muse@{name}")) && yaml.contains("driver: extension"), "{yaml}");
+        // Suffix form muse@edge / hark@edge-this-computer expands the same way.
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        write_cfg(&reg, "tabs:\n  muse@edge: muse\n  hark@edge-this-computer: hark\n  muse@vivaldi: muse\n");
+        let addr = spawn_hub(reg.clone()).await;
+        let approved = pair_and_approve(&reg, addr, &name).await;
+        assert_eq!(approved["addedTabs"], json!([]), "bare/legacy suffixes expand to this machine");
+    }
+
+    #[tokio::test]
+    async fn pair_explicit_browse_provisions_nothing() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        write_cfg(&reg, "driver: browse\ntabs:\n  muse: muse\n");
+        let addr = spawn_hub(reg.clone()).await;
+        let approved = pair_and_approve(&reg, addr, "edge-x").await;
+        assert_eq!(approved["provisioned"], false);
+        assert_eq!(approved["explicitDriver"], "browse");
+        assert_eq!(approved["restartNeeded"], false, "explicit browse: no tabs, no driver change, no restart");
+        let yaml = cfg_yaml(&reg);
+        assert!(!yaml.contains("muse@edge-x") && yaml.contains("driver: browse"), "{yaml}");
+        assert_eq!(reg.tokens().len(), 1, "token still minted");
+        // Revoking it (last) must not touch the explicit browse driver.
+        let tok_id = reg.tokens()[0].id.clone();
+        let revoked = reg.revoke_token(&tok_id).await.unwrap();
+        assert_eq!(revoked["restartNeeded"], false);
+        assert!(cfg_yaml(&reg).contains("driver: browse"));
+    }
+
+    #[tokio::test]
+    async fn pair_refuses_non_string_driver_and_bad_tabs() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        write_cfg(&reg, "driver: 123\ntabs:\n  muse: muse\n");
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("edge", "req-bad").await;
+        assert_eq!(ext.recv().await["result"]["pending"], true);
+        let id = reg.console_json()["pendingPairs"][0]["id"].as_str().unwrap().to_string();
+        let (status, msg) = reg.approve_pair(&id, "edge-x").await.unwrap_err();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(msg.contains("不是字符串"), "{msg}");
+        assert!(reg.tokens().is_empty(), "nothing minted over a malformed driver");
+        assert_eq!(reg.console_json()["pendingPairs"].as_array().unwrap().len(), 1, "still confirmable after fixing config");
+        assert!(cfg_yaml(&reg).contains("driver: 123"), "non-string driver never silently overwritten");
+        drop(ext);
+        // tabs that is not a mapping: same refusal, no partial write.
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        write_cfg(&reg, "tabs: muse\n");
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("edge", "req-bad2").await;
+        assert_eq!(ext.recv().await["result"]["pending"], true);
+        let id = reg.console_json()["pendingPairs"][0]["id"].as_str().unwrap().to_string();
+        let (_, msg) = reg.approve_pair(&id, "edge-x").await.unwrap_err();
+        assert!(msg.contains("tabs"), "{msg}");
+        assert_eq!(cfg_yaml(&reg), "tabs: muse\n");
+    }
+
+    #[tokio::test]
+    async fn revoke_and_rename_do_not_accumulate_auto_tabs() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let addr = spawn_hub(reg.clone()).await;
+        pair_and_approve(&reg, addr, "edge-x").await;
+        pair_and_approve(&reg, addr, "vivaldi-y").await;
+        let yaml = cfg_yaml(&reg);
+        assert!(yaml.contains("muse@edge-x") && yaml.contains("muse@vivaldi-y"), "{yaml}");
+        // Revoke one of two: only its auto tabs go, driver stays extension.
+        let tok_x = reg.tokens().iter().find(|t| t.browser.as_deref() == Some("edge-x")).unwrap().id.clone();
+        let revoked = reg.revoke_token(&tok_x).await.unwrap();
+        assert_eq!(revoked["lastBrowser"], false);
+        assert_eq!(revoked["restartNeeded"], true);
+        let yaml = cfg_yaml(&reg);
+        assert!(!yaml.contains("muse@edge-x") && yaml.contains("muse@vivaldi-y") && yaml.contains("driver: extension"), "{yaml}");
+        // Rename re-pair after revoking the last: old name's tabs never pile up.
+        let tok_y = reg.tokens()[0].id.clone();
+        reg.revoke_token(&tok_y).await.unwrap();
+        pair_and_approve(&reg, addr, "edge-renamed").await;
+        let yaml = cfg_yaml(&reg);
+        assert!(yaml.contains("muse@edge-renamed") && !yaml.contains("vivaldi-y") && !yaml.contains("edge-x"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn revoke_last_keeps_handwritten_tabs_but_returns_to_browse() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        write_cfg(&reg, "driver: extension\ntabs:\n  muse@edge-x: muse\n  hark@edge-x: hark\n");
+        let addr = spawn_hub(reg.clone()).await;
+        let approved = pair_and_approve(&reg, addr, "edge-x").await;
+        assert_eq!(approved["addedTabs"], json!([]));
+        assert_eq!(approved["restartNeeded"], false, "already provisioned by hand: nothing to restart for");
+        let tok_id = reg.tokens()[0].id.clone();
+        let revoked = reg.revoke_token(&tok_id).await.unwrap();
+        assert_eq!(revoked["restartNeeded"], true, "driver removal needs a restart");
+        let yaml = cfg_yaml(&reg);
+        assert!(yaml.contains("muse@edge-x") && yaml.contains("hark@edge-x"), "hand-written tabs stay: {yaml}");
+        assert!(!yaml.contains("driver:"), "last browser gone: back to Browse (driver unset): {yaml}");
     }
 
     #[tokio::test]
@@ -1809,7 +2146,7 @@ mod ws_tests {
         d.hello(&t1.key, json!(1)).await;
         assert_eq!(d.recv().await["error"]["code"], "unauthorized");
         // Revoking the token closes the live connection (4003) and persists the removal.
-        assert!(reg.revoke_token(&t1.id).await.unwrap());
+        assert_eq!(reg.revoke_token(&t1.id).await.unwrap()["ok"], true);
         assert_eq!(c.recv_close().await, CLOSE_UNAUTHORIZED);
         assert!(reg.tokens().iter().all(|t| t.id != t1.id));
         let yaml = std::fs::read_to_string(reg.cfg_path.lock().clone().unwrap()).unwrap();

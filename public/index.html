@@ -466,7 +466,6 @@
   #statusBtn { display:inline-flex; align-items:center; gap:6px; border:0; background:transparent; color:var(--mut); font:inherit; font-size:12px; padding:6px 8px; border-radius:999px; cursor:pointer; }
   #statusBtn:hover { background:var(--hover); }
   #statusBtn .dot { margin:0; }
-  #statusBtn:not(.bad) #runtime { display:none; }
   #statusBtn.bad { color:var(--err); }
   #verDot { width:7px; height:7px; border-radius:50%; background:var(--acc); }
   #sysMenu { position:absolute; right:0; top:calc(100% + 6px); z-index:80; min-width:240px; padding:5px; background:var(--panel); border:1px solid var(--line); border-radius:12px; box-shadow:var(--sh); display:flex; flex-direction:column; }
@@ -975,16 +974,17 @@
     <div class="setsec" id="set-peers">
       <h2>远程节点</h2>
       <p class="hint setlead">本节点 <span class="mono" id="fedNode">…</span> · 地址 <code id="fedAddr">?</code></p>
-      <h3>远程节点（我控制的）</h3>
+      <h3>远程节点（我控制的）<span class="hint"> · 旧方式，单 hub 连各机扩展后可不用</span></h3>
       <p class="hint">粘贴对方生成的<b>远程访问链接</b>即可控制它——单向的：它因此<b>不能</b>反过来控制本机。</p>
       <div class="frow"><input id="remoteLink" type="text" placeholder="http://192.168.1.5:3220/#remote=…" autocomplete="off" spellcheck="false" aria-label="远程访问链接"><button class="primary" id="remoteAddBtn">添加</button></div>
       <table id="remotes"><thead><tr><th>名称</th><th>版本</th><th>地址</th><th></th></tr></thead><tbody></tbody></table>
-      <h3>本机远程访问（谁能控制我）</h3>
+      <h3>本机远程访问（谁能控制我）<span class="hint"> · 旧方式</span></h3>
       <p class="hint">为每台主控机器生成一条链接（标签填机器名），到那台机器上粘贴添加。持有链接者只能读写本机会话，<b>不能改配置、重启或管理密钥</b>；吊销/轮换后旧链接立即失效。链接含密钥，不要外发。</p>
       <div class="frow wrap"><input id="accessLabel" type="text" placeholder="主控端标签，如 b" autocomplete="off" aria-label="主控端标签"><input id="accessHost" type="text" placeholder="本机局域网地址" autocomplete="off" spellcheck="false" aria-label="链接中的本机地址"><button class="primary" id="accessGenBtn">生成链接</button></div>
       <div id="accessKeys"></div>
       <h3>专用扩展（本机浏览器驱动，issue #4）</h3>
-      <p class="hint">在浏览器里「加载已解压的扩展」选 Release 里的 <code>extension/</code> 即可：扩展会自动连本机 hub 并请求配对，在下方确认（可改节点名，须与 <code>config.yaml</code> 里这台机器的浏览器标签一致，如 <code>edge-&lt;机器名&gt;</code>；局域网另一台机器的浏览器用完整节点名，如 <code>muse@edge-5</code>（后缀原样路由）），令牌由 hub 直接下发到扩展，不用粘贴任何链接。<code>config.yaml</code> 里 <code>driver: extension</code> 后页面调用才走扩展。每把令牌绑定一个浏览器，可单独吊销；吊销后扩展会自动重新请求配对。</p>
+      <p class="hint">在浏览器里「加载已解压的扩展」选 Release 里的 <code>extension/</code> 即可：扩展会自动连本机 hub 并请求配对，在下方确认（可改节点名，须与 <code>config.yaml</code> 里这台机器的浏览器标签一致，如 <code>edge-&lt;机器名&gt;</code>；局域网另一台机器的浏览器用完整节点名，如 <code>muse@edge-5</code>（后缀原样路由）），令牌由 hub 直接下发到扩展，不用粘贴任何链接。确认配对后站点与 <code>driver: extension</code> 会自动写入配置（显式 <code>driver: browse</code> 除外）。每把令牌绑定一个浏览器，可单独吊销；吊销后扩展会自动重新请求配对。</p>
+      <div id="extGuide"></div>
       <div id="extPending"></div>
       <div id="extBrowsers"></div>
       <div id="extTokens"></div>
@@ -1081,7 +1081,7 @@
     const r = await fetch(path, { method, headers: { authorization: 'Bearer ' + TOKEN, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
     const j = await r.json().catch(() => ({}));
     if (r.status === 401 && !path.startsWith('/api/events')) deny('未授权', '访问令牌无效或已变更。');
-    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    if (!r.ok) { const e = new Error(j.error || ('HTTP ' + r.status)); e.status = r.status; e.body = j; throw e; }
     return j;
   };
   const apiForm = async (path, formData) => {
@@ -2354,11 +2354,57 @@
     $('#extPending').querySelectorAll('[data-approvepair]').forEach((b) => b.onclick = () => approvePair(b.dataset.approvepair, b));
     $('#extPending').querySelectorAll('[data-rejectpair]').forEach((b) => b.onclick = () => rejectPair(b.dataset.rejectpair, b));
     const browsers = extInfo?.browsers || [];
-    const rows = browsers.length ? browsers.map((b) => `<div class="linkrow"><span class="dot ${b.connected ? 'ok' : 'err'}"></span><b class="mono">${esc(b.id)}</b><span class="hint">${b.connected ? `扩展 ${esc(b.extVersion || '?')} · 协议 ${esc(String(b.protoVersion ?? '?'))} · ${ago(b.sinceSec || 0)}` : '未连接'} · 站点 ${esc((b.sites || []).join(', ') || '-')}${b.connected ? ` · ${Object.keys(b.claims || {}).length} 个 claim` : ''}</span></div>`).join('') : '<p class="hint">还没有配置站点使用扩展（<code>tabs:</code> 里的站点需要 <code>defaultBrowser</code> 或 <code>@浏览器</code> 后缀）</p>';
+    const conn = browsers.filter((b) => b.connected);
+    // Guide truth is site binding, not mere connection: a paired browser with no sites is awaiting a
+    // restart (or explicit browse), and a bound-but-offline browser is not "done" either.
+    const bound = browsers.filter((b) => (b.sites || []).length);
+    const boundConn = bound.filter((b) => b.connected);
+    const boundDown = bound.filter((b) => !b.connected);
+    const unboundConn = conn.filter((b) => !(b.sites || []).length);
+    const cfgDriver = (extInfo?.configDriver || '').trim();
+    const explicitDriver = cfgDriver && cfgDriver.toLowerCase() !== 'extension' ? cfgDriver : '';
+    const toks0 = extInfo?.tokens || [];
+    const bundled = extInfo?.bundledExtVersion || '';
+    const verCmp = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) { if ((x[i]||0) !== (y[i]||0)) return (x[i]||0) - (y[i]||0); } return 0; };
+    const stale = bundled ? conn.filter((b) => b.extVersion && verCmp(b.extVersion, bundled) < 0) : [];
+    const step = (done, text) => `<div class="linkrow"><span>${done ? '✓' : '○'}</span><span class="${done ? 'hint' : ''}">${text}</span></div>`;
+    const guide3 = boundConn.length && !boundDown.length && !unboundConn.length
+      ? [true, '站点已绑定并连接：' + boundConn.map((b) => b.id).join('/')]
+      : boundConn.length && boundDown.length
+        ? [false, '部分连接：' + boundConn.map((b) => b.id).join('/') + ' 已连接，' + boundDown.map((b) => b.id).join('/') + ' 未连接（打开那个浏览器）']
+        : boundConn.length && unboundConn.length
+          ? [false, '已连接 ' + boundConn.map((b) => b.id).join('/') + '；' + unboundConn.map((b) => b.id).join('/') + ' 已配对，重启 hub 后绑定生效']
+          : unboundConn.length && explicitDriver
+          ? [false, '已配对 ' + unboundConn.map((b) => b.id).join('/') + '，但 driver: ' + explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在上方「连接」改 driver 为 extension（或清空）并重启后生效']
+          : unboundConn.length
+            ? [false, '已配对并连接 ' + unboundConn.map((b) => b.id).join('/') + '，站点已写入配置，重启 hub 后绑定生效并出现在顶栏']
+            : boundDown.length
+              ? [false, '站点已绑定 ' + boundDown.map((b) => b.id).join('/') + '，浏览器未连接（打开浏览器，扩展会自动连上）']
+              : pending.length
+                ? [false, explicitDriver ? '在下方确认配对（driver: ' + explicitDriver + ' 显式设置，不自动生成站点）' : '在下方确认配对（站点自动生成，确认后询问是否重启生效）']
+                : toks0.length
+                  ? [false, '已配对，等待浏览器连接（打开浏览器；若刚改过配置，重启 hub 后生效）']
+                  : [false, '确认配对后站点自动生成，重启生效后节点出现在顶栏'];
+    setHtml($('#extGuide'),
+      step(!!extInfo?.extensionPresent, '扩展目录就绪（下方可打开）') +
+      step(conn.length > 0 || pending.length > 0 || toks0.length > 0, '浏览器加载已解压扩展后自动请求配对') +
+      step(guide3[0], esc(guide3[1])) +
+      (stale.length ? `<div class="linkrow"><span class="dot err"></span><b>扩展版本旧</b><span class="hint">${esc(stale.map((b) => b.id + ' ' + b.extVersion).join('、'))}，随 hub 的是 ${esc(bundled)}：打开目录后在浏览器扩展页点刷新</span><button class="ghost sm" id="extOpenDir">打开扩展目录</button></div>` : ''));
+    const rows = browsers.length ? browsers.map((b) => `<div class="linkrow"><span class="dot ${b.connected ? 'ok' : 'err'}"></span><b class="mono">${esc(b.id)}</b><span class="hint">${b.connected ? `扩展 ${esc(b.extVersion || '?')} · 协议 ${esc(String(b.protoVersion ?? '?'))} · ${ago(b.sinceSec || 0)}` : '未连接'} · 站点 ${esc((b.sites || []).join(', ') || '-')}${b.connected ? ` · ${Object.keys(b.claims || {}).length} 个 claim` : ''}</span></div>`).join('') : '<p class="hint">还没有已配对的浏览器：加载扩展后它会自动请求配对，确认后站点自动生成（显式 <code>driver: browse</code> 除外）</p>';
     const dir = extInfo?.extensionDir || '';
-    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '在浏览器的「加载已解压的扩展」里选它，装好后自动请求配对' : '<span style="color:var(--err)">这个安装里没有 extension/ ——从 Release zip 复制过来，或重跑 install.ps1 -Driver extension'}</span></span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button></div>` : '';
-    setHtml(box, dirRow + rows + `<p class="hint">期望 Origin <code>${esc(extInfo?.expectedOrigin || '')}</code>${status?.relay?.driver === 'extension' ? '' : ' · 当前 <code>driver:</code> 不是 extension，页面调用仍走 Browse relay'}</p>`);
+    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '在浏览器的「加载已解压的扩展」里选它，装好后自动请求配对' : '<span style="color:var(--err)">这个安装里没有 extension/ ——从 Release zip 复制过来，或重跑 install.ps1 -Driver extension'}</span></span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button><button class="ghost sm" id="extOpenDir2">打开目录</button></div>` : '';
+    const runDriver = extInfo?.driver || status?.relay?.driver || '';
+    const driverNote = explicitDriver
+      ? ` · 配置 <code>driver: ${esc(explicitDriver)}</code>（显式），页面走 Browse relay，配对不自动生成站点`
+      : cfgDriver.toLowerCase() === 'extension' && runDriver !== 'extension'
+        ? ' · 配置已是 <code>driver: extension</code>，重启 hub 后生效（当前仍走 Browse relay）'
+        : runDriver === 'extension' && cfgDriver.toLowerCase() !== 'extension'
+          ? ' · 配置已回到 Browse（driver 未设置），重启 hub 后生效（当前仍走扩展）'
+          : runDriver === 'extension' ? '' : ' · 当前走 Browse relay，配对确认后自动切扩展（重启生效）';
+    setHtml(box, dirRow + rows + `<p class="hint">期望 Origin <code>${esc(extInfo?.expectedOrigin || '')}</code>${driverNote}</p>`);
     const cb = $('#extCopyDir'); if (cb) cb.onclick = async () => { const ok = await copyText(dir); toast(ok ? '路径已复制' : '复制失败', ok ? undefined : 'error'); };
+    const ob2 = $('#extOpenDir2'); if (ob2) ob2.onclick = async () => { try { await api('POST', '/api/ext/open-dir'); } catch (e) { toast('打开失败：' + e.message, 'error'); } };
+    const ob = $('#extOpenDir'); if (ob) ob.onclick = async () => { try { await api('POST', '/api/ext/open-dir'); } catch (e) { toast('打开失败：' + e.message, 'error'); } };
     const toks = extInfo?.tokens || [];
     setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser && k.browser !== k.label ? '已绑定 ' + esc(k.browser) : k.browser ? '已配对' : '未使用（旧配对链接令牌）'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">还没有已配对的浏览器</p>');
     $('#extTokens').querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
@@ -2372,6 +2418,22 @@
     if (fresh.length) toast(`${fresh[0].browserKind || ''} 浏览器请求配对（来源 ${fresh[0].sourceIp || '?'}），在设置 → 远程节点 → 专用扩展确认`);
     renderExt();
   }
+  // Restart is never automatic: name what is in flight (replying sites / MCP calls / pending pairs)
+  // and let the user choose now vs next restart. The server re-checks MCP/pending at restart time
+  // (409), so a call starting after this check still cannot be cut silently.
+  async function confirmRestart(reason) {
+    await loadStatus(); await loadExt();
+    const busySites = (status?.sites || []).map((x) => x.site).filter((site) => status?.activity?.[site]?.busy);
+    const reasons = [
+      ...(busySites.length ? [busySites.join('/') + ' 回复中'] : []),
+      ...(status?.mcpInFlight ? ['MCP 调用 ' + status.mcpInFlight + ' 个进行中'] : []),
+      ...((extInfo?.pendingPairs || []).length ? ['待确认配对 ' + extInfo.pendingPairs.length + ' 个（重启后会重新请求；要改名重配可先取消，确认新配对后再重启一次）'] : []),
+    ];
+    const msg = reason + (reasons.length ? '\n检测到进行中：' + reasons.join('、') + '，重启会中断它们。' : '')
+      + '\n现在重启 hub？约 10 秒恢复；取消则下次重启时生效。';
+    if (!confirm(msg)) { toast('已取消重启，改动将在下次重启 hub 后生效'); return; }
+    restartHub(reasons.length > 0);
+  }
   async function approvePair(id, btn) {
     const input = document.querySelector(`[data-pairname="${CSS.escape(id)}"]`);
     const name = input?.value.trim() || '';
@@ -2379,8 +2441,15 @@
     btn.disabled = true;
     try {
       const r = await api('POST', '/api/ext/pair/approve', { id, name });
-      toast('已配对：' + r.browser);
       await loadExt();
+      if (r.explicitDriver) {
+        toast('已配对：' + r.browser + '，但 driver: ' + r.explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在设置「连接」改 driver 为 extension（或清空）并重启后生效', 'error');
+      } else if (r.restartNeeded) {
+        toast('已配对：' + r.browser + '，站点已写入配置');
+        await confirmRestart('配对站点已写入配置，重启 hub 后绑定生效并出现在顶栏。');
+      } else {
+        toast('已配对：' + r.browser + '，站点已绑定，无需重启');
+      }
     } catch (e) { toast('配对失败：' + e.message, 'error'); btn.disabled = false; }
   }
   async function rejectPair(id, btn) {
@@ -2390,8 +2459,20 @@
   }
   async function revokeExtToken(id) {
     const k = (extInfo?.tokens || []).find((x) => x.id === id);
-    if (!k || !confirm('吊销 ' + (k.label || id) + ' 的配对令牌？正在用它的浏览器会立即断开，并自动重新请求配对。')) return;
-    try { await api('POST', '/api/ext/tokens/revoke', { id }); toast('已吊销'); await loadExt(); } catch (e) { toast('吊销失败：' + e.message, 'error'); }
+    if (!k) return;
+    const last = (extInfo?.tokens || []).length <= 1;
+    const warn = '吊销 ' + (k.label || id) + ' 的配对令牌？正在用它的浏览器会立即断开，并自动重新请求配对。'
+      + (last ? '这是最后一个浏览器：它自动生成的站点会被移除，driver 回到未设置（Browse），重启后生效。'
+              : '它自动生成的站点会被移除（手写站点保留），重启后站点列表更新。');
+    if (!confirm(warn)) return;
+    try {
+      const r = await api('POST', '/api/ext/tokens/revoke', { id });
+      toast('已吊销' + (r.lastBrowser ? '，已回到 Browse（driver 未设置）' : ''));
+      await loadExt();
+      if (r.restartNeeded) await confirmRestart(r.lastBrowser
+        ? '最后一个浏览器已撤销，自动站点已移除、driver 已回到 Browse（未设置），重启 hub 后生效。'
+        : '该浏览器的自动站点已移除，重启 hub 后站点列表更新。');
+    } catch (e) { toast('吊销失败：' + e.message, 'error'); }
   }
   // Pending cards must appear without reopening settings: poll while visible.
   setInterval(() => { if (document.visibilityState === 'visible' && !DENIED && !REMOTE_MODE) loadExt(); }, 5000);
@@ -2468,10 +2549,37 @@
       if (forceRemote) setTimeout(() => { if (document.visibilityState === 'visible') loadStatus(); }, 900);
       noteTabActivity(s); renderChatTabs();
       renderAgentBar();
-      $('#hdot').className = 'dot ' + (s.relay?.connected ? 'ok' : 'err');
-      $('#statusBtn').classList.toggle('bad', !s.relay?.connected);
-      $('#runtime').textContent = s.relay?.connected ? '' : '未连接';
-      $('#statusBtn').title = (s.relay?.connected ? '已连接' : 'relay 未连接') + ' · 运行 ' + ago(s.uptimeSec);
+      // One-line truth: site binding decides, not mere connection; partial is partial; a pending
+      // pair is a suffix, never a mask over a healthy (or broken) connection state.
+      const pend = (extInfo?.pendingPairs || []).length;
+      let topText, topOk;
+      if (s.relay?.driver === 'extension') {
+        const bs = s.relay?.browsers || [];
+        const bound = bs.filter((b) => (b.sites || []).length);
+        const bConn = bound.filter((b) => b.connected).map((b) => b.id);
+        const bDown = bound.filter((b) => !b.connected).map((b) => b.id);
+        const unbound = bs.filter((b) => b.connected && !(b.sites || []).length).map((b) => b.id);
+        if (bound.length && !bDown.length && !unbound.length) { topText = '已连接 ' + bConn.join('/'); topOk = true; }
+        else if (bConn.length && bDown.length) { topText = '部分连接 ' + bConn.join('/') + '（' + bDown.join('/') + ' 未连接）'; topOk = false; }
+        else if (unbound.length && bConn.length) { topText = '已连接 ' + bConn.join('/') + '；' + unbound.join('/') + ' 已配对，重启后绑定'; topOk = false; }
+        else if (unbound.length) { topText = '扩展已连接 ' + unbound.join('/') + '，未绑定站点（重启或查 driver）'; topOk = false; }
+        else if (bDown.length) { topText = '未连接 ' + bDown.join('/') + '：打开浏览器或查诊断'; topOk = false; }
+        else if (pend) { topText = '待确认配对'; topOk = false; }
+        else { topText = '未连接：装扩展或查诊断'; topOk = false; }
+      } else {
+        const bs = (s.relay?.browsers || []).filter((b) => b && typeof b === 'object' && 'connected' in b);
+        const cIds = bs.filter((b) => b.connected).map((b) => b.id || b.name).filter(Boolean);
+        const dIds = bs.filter((b) => !b.connected).map((b) => b.id || b.name).filter(Boolean);
+        if (s.relay?.connected && cIds.length && dIds.length) { topText = '部分连接 ' + cIds.join('/') + '（' + dIds.join('/') + ' 未连接）'; topOk = false; }
+        else if (s.relay?.connected) { topText = '已连接' + (cIds.length ? ' ' + cIds.join('/') : '（Browse）'); topOk = true; }
+        else if (pend && !bs.length) { topText = '待确认配对'; topOk = false; }
+        else { topText = '未连接：查 Browse relay / 浏览器扩展'; topOk = false; }
+      }
+      if (pend && topText !== '待确认配对') topText += ' · 待确认配对' + (pend > 1 ? ' ' + pend : '');
+      $('#hdot').className = 'dot ' + (topOk ? 'ok' : 'err');
+      $('#statusBtn').classList.toggle('bad', !topOk);
+      $('#runtime').textContent = topText;
+      $('#statusBtn').title = topText + ' · 运行 ' + ago(s.uptimeSec);
       paintVersion(s.version);
       // Persistent banner while a site page sits on a login screen (heartbeat ping: no composer + login URL).
       { const auth = Object.keys(s.authRequired || {}).filter((k) => s.authRequired[k]);
@@ -2627,6 +2735,8 @@
   // optional: 空值不写入 config（删除该键，回到程序缺省）}
   // [path, label, type, opts, meta, group] — rendered under group headings; 高级 starts folded.
   const FIELDS = [
+    ['driver', '页面驱动（空=自动：配对扩展后用扩展）', 'select', ['', 'extension', 'browse'], { optional: true }, '连接'],
+    ['web.host', '监听地址（空=127.0.0.1；局域网填 0.0.0.0）', 'text', null, { optional: true, ph: '127.0.0.1' }, '连接'],
     ['web.port', '控制台端口', 'number', null, null, '控制台与更新'],
     ['web.releaseRepo', '自更新仓库（owner/repo，空=上游）', 'text', null, null, '控制台与更新'],
     ['tracker.pollMs', '轮询间隔 ms', 'number', null, null, '高级'],
@@ -2653,7 +2763,22 @@
       }
       const v = get(cfg, path);
       const l = document.createElement('label'); l.textContent = label; l.htmlFor = 'f_' + path;
-      if (type === 'select') { const s = document.createElement('select'); s.id = 'f_' + path; for (const o of (typeof opts === 'function' ? opts() : opts)) { const op = document.createElement('option'); op.value = o; op.textContent = o; if (o === (v ?? (meta && meta.def))) op.selected = true; s.appendChild(op); } groupBox.append(l, s); continue; }
+      if (type === 'select') { const s = document.createElement('select'); s.id = 'f_' + path;
+        const list = [...(typeof opts === 'function' ? opts() : opts)];
+        // An unknown current value (driver: cdp) or a non-string one (driver: 123) must survive an
+        // unrelated save: show it as its own option instead of silently falling back to '' (which
+        // collect() would write as "delete the key"). Non-string values are preserved untouched.
+        if (v !== undefined && v !== null && typeof v !== 'string') {
+          const op = document.createElement('option'); op.value = '__preserve__';
+          op.textContent = '当前值 ' + JSON.stringify(v) + '（非字符串，保存时保留）'; op.selected = true;
+          s.appendChild(op); s.dataset.preserve = '1';
+        } else {
+          if (typeof v === 'string' && v !== '' && !list.includes(v)) list.push(v);
+          for (const o of list) { const op = document.createElement('option'); op.value = o;
+            op.textContent = o === '' ? '（空）' : (list.indexOf(o) >= 3 && path === 'driver' ? o + '（未知，按 browse）' : o);
+            if (o === (v ?? (meta && meta.def) ?? '')) op.selected = true; s.appendChild(op); }
+        }
+        groupBox.append(l, s); continue; }
       const i = document.createElement('input'); i.id = 'f_' + path;
       if (type === 'checkbox') { i.type = 'checkbox'; i.checked = v === undefined ? !!(meta && meta.def) : !!v; groupBox.append(l, i); continue; }
       i.type = type === 'number' ? 'number' : 'text'; i.autocomplete = 'off';
@@ -2669,6 +2794,7 @@
     const next = JSON.parse(JSON.stringify(cfg ?? {}));
     for (const [path, , type, , meta] of FIELDS) {
       const el = document.getElementById('f_' + path); if (!el) continue;
+      if (el.dataset && el.dataset.preserve) continue; // non-string current value: keep the cloned original
       if (meta && meta.optional && String(el.value).trim() === '') { del(next, path); continue; }
       if (type === 'checkbox') {
         // 与缺省相同且原本没写过就不写，保持 config 干净；改过或原本有值则写明。
@@ -2699,15 +2825,25 @@
   }
   // 重启：POST /api/restart 后 hub 退出，supervisor 约 10s 后拉起。先等它真的下去，再轮询
   // /api/health（公开接口）直到恢复；改了 web.port 时去新端口探，恢复后跳过去（带上 token fragment）。
-  async function restartHub() {
+  async function restartHub(force) {
     const btns = [$('#saveBtn'), $('#saveRestartBtn'), $('#restartBtn')];
     btns.forEach(b => { if (b) b.disabled = true; });
     const newPort = Number(get(cfg, 'web.port')) || null;
     const portChanged = newPort && String(newPort) !== location.port;
     try {
-      const r = await api('POST', '/api/restart');
+      const r = await api('POST', '/api/restart', { force: !!force });
       $('#cfgmsg').textContent = 'hub 重启中…' + (portChanged ? '（新端口 ' + newPort + '）' : '') + (r && r.note ? ' ' + r.note : '');
     } catch (e) {
+      // 409 = busy guard tripped after our check (MCP started / pair arrived in between): name it
+      // and ask once more; only an explicit yes retries with force.
+      if (e.status === 409 && !force) {
+        btns.forEach(b => { if (b) b.disabled = false; });
+        const b = e.body || {};
+        const what = [b.mcpInFlight ? 'MCP 调用 ' + b.mcpInFlight + ' 个进行中' : '', b.pendingPairs ? '待确认配对 ' + b.pendingPairs + ' 个（重启后重新请求）' : ''].filter(Boolean).join('、');
+        if (confirm('hub 正忙：' + what + '，重启会中断。仍要重启？')) return restartHub(true);
+        $('#cfgmsg').textContent = '已取消重启（hub 正忙）。';
+        return;
+      }
       // HTTP 错误（401 等）说明重启没被接受，直接报错；网络层失败可能是响应在 hub 退出时被截断，继续等恢复。
       if (/^HTTP \d/.test(e.message) || e.message === 'unauthorized') {
         btns.forEach(b => { if (b) b.disabled = false; });

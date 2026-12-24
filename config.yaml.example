@@ -20,10 +20,16 @@ defaultBrowser: edge
 # （如 firefox、msedge）按完整节点名原样路由，不再展开。
 # 单 hub 跨机：其它机器只装扩展、options 页填本 hub 局域网 IP（本机需 web.host: 0.0.0.0 + 防火墙），
 # 不必每台跑 hub；跨机上传走分块内容传输，本机浏览器仍走路径直传。
+# driver 不写 = 自动：有已配对扩展时用 extension，没有时用 browse；确认配对会自动补
+# muse@<节点名>/hark@<节点名> 站点（已有站点经 defaultBrowser/后缀展开已覆盖则不重复补）
+# 并写入 driver: extension，重启 hub 后生效（控制台会先询问、查忙碌）。显式 driver: browse
+# 则配对不补站点不改 driver。吊销最后一个浏览器会移除自动站点并删掉 driver 回到 Browse。
 # driver: extension
 # extension:
 #   tokens:
 #     - { id: <id>, label: vivaldi, key: <64位hex>, createdAt: <ms>, browser: vivaldi-dell }
+#   autoTabs: [muse@vivaldi-dell, hark@vivaldi-dell]   # 配对自动补的站点（回滚/吊销时只删这些）
+#   autoDriver: true                                  # driver 是配对自动写入的
 tabs:
   hark: hark                         # 键 = 站点名（可带 @浏览器后缀，如 muse@helium-this-computer）；值目前不使用，relay 标签 id 是键的 slug
   muse: muse
