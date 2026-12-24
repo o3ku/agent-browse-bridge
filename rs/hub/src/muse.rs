@@ -135,6 +135,37 @@ impl MuseAdapter {
         Ok(v.as_f64().unwrap_or(0.0) as usize)
     }
 
+    /// Page state for panel degradation/diagnostics: thread rows are readable via eval even when the
+    /// accessibility snapshot is truncated or the sidebar is collapsed, so they — not the "Chats"
+    /// button — are the ground truth for "the panel is usable".
+    async fn panel_state(&self) -> Value {
+        let js = r#"(() => { const rows = document.querySelectorAll('[data-testid="hatch-thread-row"]').length;
+          const label = (b) => (b.getAttribute('aria-label') || b.textContent || '').replace(/\s+/g, ' ').trim();
+          const btns = [...document.querySelectorAll('button, [role="button"], a')].map(label).filter(Boolean);
+          const chats = btns.filter((t) => /chats|sidebar/i.test(t)).slice(0, 6);
+          return JSON.stringify({ url: location.href, ready: document.readyState, rows,
+            composer: !!document.querySelector('[data-hatch-composer-root] textarea, textarea[aria-label="Message"], [role="textbox"]'),
+            headings: [...document.querySelectorAll('h1, h2')].map((h) => (h.textContent || '').trim()).filter(Boolean).slice(0, 4),
+            chats, buttons: btns.slice(0, 12) }); })()"#;
+        let raw = self.ctx.browse.eval(&self.ctx.tab_id, js).await.unwrap_or(Value::Null);
+        raw.as_str().map(|t| serde_json::from_str(t).unwrap_or(Value::Null)).unwrap_or(raw)
+    }
+
+    /// Eval-click a sidebar-expanding control the snapshot missed (truncated outline, icon-only
+    /// toggle, collapsed sidebar): Chats / side-chats / sidebar toggle by label, else an
+    /// aria-expanded="false" button whose label mentions chat/sidebar/menu. Returns its label.
+    async fn eval_expand_sidebar(&self) -> String {
+        let js = r#"(() => { const label = (b) => (b.getAttribute('aria-label') || b.getAttribute('title') || b.textContent || '').replace(/\s+/g, ' ').trim();
+          const els = [...document.querySelectorAll('button, [role="button"], a')].filter((b) => !b.disabled && b.offsetParent !== null);
+          const hit = els.find((b) => /^(chats|side chats|open chats|show chats)$/i.test(label(b)))
+            || els.find((b) => /(toggle|open|show|expand).*(sidebar|chats)|sidebar/i.test(label(b)))
+            || els.find((b) => b.getAttribute('aria-expanded') === 'false' && /chat|sidebar|menu/i.test(label(b)));
+          if (!hit) return '';
+          hit.click();
+          return label(hit); })()"#;
+        self.ctx.browse.eval(&self.ctx.tab_id, js).await.map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_default()
+    }
+
     async fn panel_outline(&self) -> Result<String> {
         let mut outline = self.ctx.browse.snapshot(&self.ctx.tab_id).await?;
         static OPEN: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"heading "(?:Side chats|Start a side chat)"|button "(?:Side chat options|Main chat)"|status "Loading side chats""#).unwrap());
@@ -142,14 +173,52 @@ impl MuseAdapter {
         static LOADING: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r#"status "Loading side chats""#).unwrap());
         static CHATS_BTN: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r"Chats").unwrap());
         if !OPEN.is_match(&outline) {
-            let r = ref_of_re(&outline, "button", &CHATS_BTN).or_else(|| ref_of(&outline, "link", "Chat"));
-            let Some(r) = r else { bail!("muse: \"Chats\" control not found (is the page rendered?)") };
-            self.ctx.browse.click(&self.ctx.tab_id, &r).await?;
-            outline = self.ctx.browse.snapshot(&self.ctx.tab_id).await?;
+            // Rows already in the DOM (snapshot truncated / heading renamed): usable as-is, no
+            // "Chats" button required — list_tasks/open read rows via eval, not the outline.
+            let st = self.panel_state().await;
+            if st["rows"].as_u64().unwrap_or(0) > 0 {
+                (self.ctx.log)(format!("muse panel: outline lacks the side-chat heading but {} thread row(s) are readable; continuing", st["rows"]));
+                return Ok(outline);
+            }
+            // Collapsed sidebar: trusted click on the snapshot ref first, eval-found toggle second.
+            let mut clicked = false;
+            if let Some(r) = ref_of_re(&outline, "button", &CHATS_BTN).or_else(|| ref_of(&outline, "link", "Chat")) {
+                clicked = self.ctx.browse.click(&self.ctx.tab_id, &r).await.is_ok();
+            }
+            if !clicked {
+                let label = self.eval_expand_sidebar().await;
+                clicked = !label.is_empty();
+                if clicked { (self.ctx.log)(format!("muse panel: expanded sidebar via eval click on \"{label}\"")); }
+            }
+            if clicked {
+                // Give the panel a moment to render rows, then re-snapshot for refs.
+                let _ = self.base().wait_for(|| async { Ok(self.panel_state().await["rows"].as_u64().unwrap_or(0) > 0) }, 3_000, true).await;
+                outline = self.ctx.browse.snapshot(&self.ctx.tab_id).await.unwrap_or(outline);
+            }
+            if !OPEN.is_match(&outline) {
+                let st = self.panel_state().await;
+                if st["rows"].as_u64().unwrap_or(0) > 0 {
+                    (self.ctx.log)(format!("muse panel: no \"Chats\" control, but {} thread row(s) readable; continuing", st["rows"]));
+                    return Ok(outline);
+                }
+                bail!("muse: \"Chats\" control not found and no thread rows readable (url={}, readyState={}, composer={}, headings={:?}, chat/sidebar buttons={:?}, buttons={:?}, outline {} chars)",
+                    st["url"].as_str().unwrap_or("?"), st["ready"].as_str().unwrap_or("?"),
+                    st["composer"].as_bool().unwrap_or(false), st["headings"], st["chats"], st["buttons"], outline.len());
+            }
         }
         let ready = |s: &str| READY.is_match(s) && !LOADING.is_match(s);
         if !ready(&outline) {
-            self.base().wait_for(|| async { let s = self.ctx.browse.snapshot(&self.ctx.tab_id).await?; let r = READY.is_match(&s) || (!LOADING.is_match(&s) && self.ctx.browse.eval(&self.ctx.tab_id, "document.querySelectorAll('[data-testid=\"hatch-thread-row\"]').length").await?.as_f64().unwrap_or(0.0) > 0.0); Ok(r) }, 8_000, false).await?;
+            let ok = self.base().wait_for(|| async { let s = self.ctx.browse.snapshot(&self.ctx.tab_id).await?; let r = READY.is_match(&s) || (!LOADING.is_match(&s) && self.ctx.browse.eval(&self.ctx.tab_id, "document.querySelectorAll('[data-testid=\"hatch-thread-row\"]').length").await?.as_f64().unwrap_or(0.0) > 0.0); Ok(r) }, 8_000, true).await.unwrap_or(false);
+            if !ok {
+                // Heading never appeared but rows are readable: degrade instead of failing the caller.
+                let st = self.panel_state().await;
+                if st["rows"].as_u64().unwrap_or(0) == 0 {
+                    bail!("muse: side-chat panel did not load (url={}, readyState={}, composer={}, headings={:?}, chat/sidebar buttons={:?})",
+                        st["url"].as_str().unwrap_or("?"), st["ready"].as_str().unwrap_or("?"),
+                        st["composer"].as_bool().unwrap_or(false), st["headings"], st["chats"]);
+                }
+                (self.ctx.log)(format!("muse panel: heading wait timed out but {} thread row(s) readable; continuing", st["rows"]));
+            }
         }
         Ok(outline)
     }

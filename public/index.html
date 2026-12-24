@@ -161,6 +161,11 @@
   .pairrow input[type=text] { box-sizing:border-box; height:32px; line-height:30px; padding:0 9px; border:1px solid var(--line); border-radius:8px; background:var(--panel); color:inherit; font:inherit; font-size:13px; flex:0 1 200px; min-width:120px; }
   .pairrow input:focus { outline:none; border-color:var(--acc); }
   .pairmsg { display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:13px; }
+  #siteList .linkrow { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px; }
+  #siteList .linkrow button { margin-left:auto; }
+  #siteList .adot { flex:none; width:8px; height:8px; border-radius:50%; background:var(--mut); }
+  #siteList .adot.idle { background:var(--ok); } #siteList .adot.busy { background:var(--acc); } #siteList .adot.await { background:var(--warn); border-radius:2px; transform:rotate(45deg) scale(.9); }
+  #siteList .adot.blocked, #siteList .adot.auth { background:var(--err); } #siteList .adot.offline { background:transparent; border:1.5px solid var(--mut); width:6px; height:6px; }
   .pairmsg button { margin-left:auto; }
   .sitegroup + .sitegroup { margin-top:6px; border-top:1px solid var(--line); }
   .sitegroup .title { display:flex; align-items:center; gap:7px; padding:9px 7px 5px; font-size:12px; font-weight:600; }
@@ -495,7 +500,7 @@
   .shortcut .adot.idle { background:var(--ok); }
   .shortcut .adot.busy { background:var(--acc); animation:ab-pulse 1.2s ease-in-out infinite; }
   .shortcut .adot.await { background:var(--warn); border-radius:2px; transform:rotate(45deg) scale(.9); }
-  .shortcut .adot.blocked { background:var(--err); }
+  .shortcut .adot.blocked, .shortcut .adot.auth { background:var(--err); }
   .shortcut .adot.offline { background:transparent; border:1.5px solid var(--mut); width:6px; height:6px; }
   .shortcut .provider { width:18px; height:18px; border-radius:5px; font-size:10px; }
   .shortcut .provider.muse { color:#7c5cd6; background:color-mix(in srgb,#7c5cd6 14%,var(--panel)); }
@@ -920,6 +925,8 @@
         <button class="ghost" id="restartBtn" title="不保存，直接重启 hub">重启 hub</button>
         <span class="hint" id="cfgmsg"></span>
       </div>
+      <h3>站点</h3>
+      <div id="siteList"><p class="hint">读取中…</p></div>
       <p class="hint cfgpathline">配置文件 <code id="cfgpath"></code></p>
     </div>
     <div class="setsec" id="set-ext">
@@ -1092,11 +1099,12 @@
   }
 
   let status = null;
+  let statusStale = false; // last /api/status failed; `status` is the previous good payload
   let extInfo = null; // dedicated extension: { browsers, tokens, expectedOrigin, driver } from /api/ext
   let lastCurrentKey = '';
   const currentName = (site) => { const c = status?.current?.[site]; return c && c.name ? c.name : ''; };
   // ---- tasks (site-centric navigation) ----
-  let taskLists = { hark: { tasks: [] }, muse: { tasks: [] } };
+  let taskLists = {}; // actual sites only (from /api/tasks + status.sites); never invent hark/muse
   let restoreTask = (() => { try { const v = JSON.parse(localStorage.getItem(LS.chat) || 'null'); return v && v.site && v.name && v.site.split('@').length <= 2 ? v : null; } catch { return null; } })(); // { site, name }
   let selected = null;
   const siteLabel = { hark: 'hark.com', muse: 'muse.ai' };
@@ -1106,10 +1114,15 @@
   const familyOf = (k) => splitSite(k).family;
   // Browser id → label: `helium-this-computer` → Helium, `edge-this-computer` → Edge, `firefox-2` → Firefox.
   const browserName = (id) => id.replace(/-(this-computer|dell|on-\S+)$/, '').replace(/-\d+$/, '').replace(/^\w/, (c) => c.toUpperCase());
+  const siteBrowserId = (site) => splitSite(site).browser || status?.sites?.find((x) => x.site === site)?.browser || null;
   const siteName = (site) => {
-    const { family, browser } = splitSite(site);
-    const b = browser || status?.sites?.find((x) => x.site === site)?.browser;
-    return (siteLabel[family] || family) + ' · ' + (b ? browserName(b) : '默认');
+    const { family } = splitSite(site);
+    const b = siteBrowserId(site);
+    if (!b) return (siteLabel[family] || family) + ' · 默认';
+    // Collision: edge-dell and edge-hp both shorten to "Edge" — show the full node name then.
+    const short = browserName(b);
+    const clash = allSiteKeys().some((k) => k !== site && familyOf(k) === family && siteBrowserId(k) && siteBrowserId(k) !== b && browserName(siteBrowserId(k)) === short);
+    return (siteLabel[family] || family) + ' · ' + (clash ? b : short);
   };
   const provider = (site) => '<span class="provider" aria-hidden="true">' + esc(site[0]?.toUpperCase()) + '</span>';
   // Group by provider, with unavailable browsers last in each group.
@@ -1121,26 +1134,45 @@
     const ba = a.includes('@') ? 1 : 0, bb = b.includes('@') ? 1 : 0;
     return ba - bb || a.localeCompare(b);
   };
-  const allSiteKeys = () => { const ks = Object.keys(taskLists || {}); for (const k of ['hark', 'muse']) if (!ks.includes(k)) ks.push(k); return ks.sort(siteOrder); };
+  const allSiteKeys = () => { const ks = new Set(Object.keys(taskLists || {})); for (const x of status?.sites || []) if (x.site) ks.add(x.site); return [...ks].sort(siteOrder); };
   const siteKeys = allSiteKeys;
   const chatKeyOf = (t) => `web:${t.site}:${t.name}`;
   // ---- agent state (status bar + site group headers), derived from the 2 s /api/status poll ----
-  // Priority: offline > needs-login > quota-blocked > awaiting decision > busy > idle.
+  // Liveness is per site/browser, not global: relay.connected only says *some* browser is up, so one
+  // disconnected node used to mark every site offline (and hide Stop). Evidence order: the site's own
+  // browser in relay.browsers (by binding id or its sites list) > activity/task list for this site >
+  // the global relay flag. Activity states (busy/await/blocked/auth) outrank offline: a page we just
+  // read activity from is not offline, whatever a stale browser list says.
+  function siteLive(site) { // true / false / null = hub data cannot tell
+    const browsers = status?.relay?.browsers;
+    if (Array.isArray(browsers) && browsers.length) {
+      const bid = siteBrowserId(site);
+      let b = bid ? browsers.find((x) => x.id === bid || x.name === bid) : null;
+      if (!b) b = browsers.find((x) => (x.sites || []).includes(site));
+      if (b) return !!b.connected;
+      if (bid) return false; // bound to a specific browser that is absent from the list (browse-mode bare sites have no bid: unknown, not offline)
+    }
+    return null;
+  }
   function agentStateOf(site, actOverride) {
     const act = actOverride || status?.activity?.[site];
-    if (!status) return { kind: 'offline', label: '页面离线', short: '离线' };
-    if (!status.relay?.connected) return { kind: 'offline', label: '页面离线', short: '离线' };
-    if (status.authRequired?.[site]) return { kind: 'auth', label: '需重新登录', short: '需登录' };
-    const blocked = act?.blocked || status.blocked?.[site];
-    if (blocked) return { kind: 'blocked', label: '额度受限：' + blocked, short: '无额度' };
-    if (act?.awaiting) return { kind: 'await', label: act.awaiting === 'choice' ? '等待你的选择' : '等待授权', short: act.awaiting === 'choice' ? '待选择' : '待授权' };
+    const stale = statusStale ? '（状态读取失败，显示旧数据）' : '';
+    if (status?.authRequired?.[site]) return { kind: 'auth', label: '需重新登录' + stale, short: '需登录' };
+    const blocked = act?.blocked || status?.blocked?.[site];
+    if (blocked) return { kind: 'blocked', label: '额度受限：' + blocked + stale, short: '无额度' };
+    if (act?.awaiting) return { kind: 'await', label: (act.awaiting === 'choice' ? '等待你的选择' : '等待授权') + stale, short: act.awaiting === 'choice' ? '待选择' : '待授权' };
     if (act?.busy) {
       const text = (act.text || '').trim();
       const thinking = /think|思考|warming|推理/i.test(text);
-      return { kind: 'busy', label: text || (thinking ? '思考中' : '工作中'), short: thinking ? '思考中' : '工作中' };
+      return { kind: 'busy', label: (text || (thinking ? '思考中' : '工作中')) + stale, short: thinking ? '思考中' : '工作中' };
     }
-    if (!act) return { kind: 'offline', label: '页面离线', short: '离线' };
-    return { kind: 'idle', label: '空闲', short: '空闲' };
+    const live = siteLive(site);
+    if (live === false) return { kind: 'offline', label: '页面离线（该站点浏览器未连接）' + stale, short: '离线' };
+    if (live === true || act) return { kind: 'idle', label: '空闲' + stale, short: '空闲' };
+    const tl = taskLists[site];
+    if (tl && !tl.error && ((tl.tasks || []).length || !tl.loading)) return { kind: 'idle', label: '空闲' + stale, short: '空闲' };
+    if (!status || !status.relay?.connected) return { kind: 'offline', label: '页面离线' + stale, short: '离线' };
+    return { kind: 'offline', label: '页面离线（无活动数据）' + stale, short: '离线' };
   }
   // How long the selected site has been in its current state (local clock, reset on change).
   let agentSince = { key: '', at: Date.now() };
@@ -1150,7 +1182,8 @@
   const STOP_ICON = '<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor"/></svg>';
   function paintStop(site, kind) {
     const b = $('#stopBtn'); if (!b) return;
-    const show = !!site && kind === 'busy' && !!((status?.caps || {})[site] || {}).stop;
+    const caps = (status?.caps || {})[site];
+    const show = !!site && kind === 'busy' && (!caps || caps.stop !== false); // unknown caps must not hide Stop
     if (b.hidden === !show) return;
     b.hidden = !show; if (show) { b.disabled = false; b.innerHTML = STOP_ICON; b.title = '停止当前回复'; }
   }
@@ -1177,7 +1210,7 @@
     const cur = status?.current?.[site]?.name || selected.name;
     paintStop(site, a.kind);
     const connTxt = relayTxt;
-    bar.title = [siteName(site), connTxt, pingTxt, cur].filter(Boolean).join(' · ');
+    bar.title = [siteName(site) + ' (' + site + ')', connTxt, pingTxt, cur].filter(Boolean).join(' · ');
   }
 
   $('#stopBtn').onclick = async () => {
@@ -1188,7 +1221,7 @@
       await api('POST', '/api/session/stop', { site: t.site, name: t.name, url: t.url || tx.url || '' });
       toast('已发送停止');
       awaiting.delete(chatKeyOf(t));
-      loadStatus(); readTx();
+      loadStatus(true); readTx();
     } catch (e) { toast('停止失败：' + e.message, 'error'); b.disabled = false; b.innerHTML = STOP_ICON; b.title = '停止当前回复'; }
   };
 
@@ -1253,13 +1286,13 @@
       const ag = live ? agentStateOf(t.site) : { kind: 'offline', label: '页面当前显示该站点的其他会话' };
       const el = document.createElement('div');
       el.className = 'ctab' + (active ? ' active' : '') + (t.pinned ? ' pinned' : ''); el.role = 'tab'; el.setAttribute('aria-selected', String(active));
-      el.title = t.name + ' · ' + siteName(t.site) + ' · ' + ag.label + (tabUnread.has(tabKeyOf(t)) ? ' · 有新回复' : '');
+      el.title = t.name + ' · ' + siteName(t.site) + ' (' + t.site + ') · ' + ag.label + (tabUnread.has(tabKeyOf(t)) ? ' · 有新回复' : '');
       // One visual channel per dimension: selection = fill + weight, run state = dot shape/animation,
       // site = M/H badge, browser text only when it disambiguates (another tab shares the
       // family with a different browser/profile). Name gets the remaining width.
       const sp = splitSite(t.site);
       const ambig = pinnedTabs.some((x) => x !== t && familyOf(x.site) === sp.family && splitSite(x.site).browser !== sp.browser);
-      const ctx = ambig && sp.browser ? browserName(sp.browser) : '';
+      const ctx = ambig && sp.browser ? (siteName(t.site).split(' · ')[1] || browserName(sp.browser)) : '';
       const unread = tabUnread.has(tabKeyOf(t)) && !active;
       const pinSvg = '<svg class="pinmark" viewBox="0 0 24 24" fill="currentColor" aria-label="已钉住"><path d="M14 3l7 7-3 1-4 4v5l-2 2v-7H6l-3-3 7-7V3h4z" transform="rotate(45 12 12)"/></svg>';
       const dot = t.pinned && (ag.kind === 'idle' || ag.kind === 'offline') && !unread ? pinSvg
@@ -1290,6 +1323,14 @@
   let overviewHint = '正在读取会话…';
   renderChatTabs();
   let listVersion = 0;
+  let tasksFails = 0, tasksTimer = 0;
+  const NO_SITES_HINT = '暂无站点：配对专用扩展（设置 → 专用扩展），或在 config.yaml 的 tabs 里配置站点后重启 hub';
+  // Low-frequency refresh (60 s) so new/renamed chats appear without a manual reload; failures retry
+  // with backoff (5 s doubling to 60 s) instead of waiting for the next minute tick.
+  function scheduleTasks(delay) {
+    clearTimeout(tasksTimer);
+    tasksTimer = setTimeout(() => { if (document.visibilityState === 'visible' && !DENIED) loadTasks(false); else scheduleTasks(60000); }, delay);
+  }
   async function loadTasks(refresh) {
     const version = ++listVersion;
     $('#tasksAt').textContent = '正在读取会话…';
@@ -1303,13 +1344,14 @@
         const groups = Object.values(taskLists);
         const waiting = groups.filter(g => g.loading).length;
         const failed = groups.filter(g => g.error).length;
-        overviewHint = waiting ? '正在读取会话…' : failed ? '会话读取失败，稍后会自动重试' : '暂无可打开的会话';
+        overviewHint = waiting ? '正在读取会话…' : failed ? '会话读取失败，稍后会自动重试' : !groups.length ? NO_SITES_HINT : '暂无可打开的会话';
         $('#tasksAt').textContent = waiting ? '正在更新 ' + waiting + ' 个站点…' :
           failed ? failed + ' 个站点读取失败' : '';
         $('#tasksAt').title = '更新于 ' + hm(Date.now());
         renderTasks();
         // A saved deep link can point at a thread no longer listed, with no composer.
         // Restore only after this site's results arrive. A user's click always takes precedence.
+        if (restoreTask && groups.length && !waiting && !taskLists[restoreTask.site]) { restoreTask = null; localStorage.removeItem(LS.chat); }
         if (restoreTask) {
           const { site, name, url } = restoreTask;
           const group = taskLists[site];
@@ -1332,11 +1374,18 @@
         taskLists[site] = result;
         paint();
       }));
+      if (version !== listVersion) return;
+      const failed = Object.values(taskLists).some(g => g.error);
+      tasksFails = failed ? tasksFails + 1 : 0;
+      scheduleTasks(failed ? Math.min(60000, 5000 * 2 ** tasksFails) : 60000);
     } catch (e) {
+      if (version !== listVersion) return;
       $('#tasksAt').textContent = '读取失败：' + e.message;
       overviewHint = '会话读取失败，稍后会自动重试';
       renderOverview();
-    } finally {}
+      tasksFails += 1;
+      scheduleTasks(Math.min(60000, 5000 * 2 ** tasksFails));
+    }
   }
   // Reuse the sidebar's site + task references. Never navigate on behalf of an overview refresh.
   function renderOverview() {
@@ -1349,19 +1398,15 @@
       const task = (current?.url && tasks.find((t) => t.url === current.url)) ||
         tasks.find((t) => t.name === current?.name) || tasks.find((t) => t.kind === 'main');
       if (!task) continue;
-      const act = status?.activity?.[site];
-      const blocked = status?.blocked?.[site] || act?.blocked;
-      const active = current && (current.url && task.url ? current.url === task.url : current.name === task.name);
-      const [state,label] = blocked ? ['off','无法发送'] : !active ? ['', '打开'] :
-        act?.awaiting ? ['await', act.awaiting === 'choice' ? '待选择' : '待授权'] :
-        act?.busy ? ['busy','回复中'] : act ? ['idle','空闲'] : ['', '打开'];
+      const ag = agentStateOf(site); // same per-site判定 as sidebar/agent bar (C1)
+      const label = ag.kind === 'blocked' ? '无法发送' : ag.kind === 'busy' ? '回复中' : ag.short;
       const button = document.createElement('button');
       button.className = 'shortcut'; button.dataset.family = familyOf(site);
-      button.title = task.name + (blocked ? ' · ' + blocked : '');
-      const dotCls = state === 'off' ? 'blocked' : state;
+      button.title = task.name + ' · ' + siteName(site) + ' (' + site + ') · ' + ag.label;
+      const dotCls = ag.kind;
       button.innerHTML = '<span class="adot ' + dotCls + '"></span>' +
         '<span class="provider ' + familyOf(site) + '" aria-hidden="true">' + esc(familyOf(site)[0]?.toUpperCase()) + '</span>' +
-        '<b>' + esc(task.name) + '</b><small>' + esc(siteName(site)) + (label === '打开' ? '' : ' · ' + esc(label)) + '</small>';
+        '<b>' + esc(task.name) + '</b><small>' + esc(siteName(site)) + ' · ' + esc(label) + '</small>';
       button.onclick = () => selectTask({ site, name:task.name, url:task.url });
       buttons.push(button);
     }
@@ -1386,7 +1431,7 @@
       if (blocked) g.classList.add('blocked');
       g.dataset.family = familyOf(site);
       const ag = agentStateOf(site);
-      g.innerHTML = '<div class="title">' + provider(site) + '<span class="name">' + esc(siteName(site)) + '</span>' +
+      g.innerHTML = '<div class="title" title="' + esc(siteName(site) + ' (' + site + ')') + '">' + provider(site) + '<span class="name">' + esc(siteName(site)) + '</span>' +
         '<span class="adot ' + ag.kind + '"></span><span class="astate" title="' + esc(ag.label) + '">' + esc(ag.short) + '</span>' +
         '<span class="cnt">' + (t.loading ? '更新中…' : shownTasks.length) + '</span></div>';
       if (((status?.caps || {})[site] || {}).create) {
@@ -1430,7 +1475,8 @@
       if (t.error) { const e = document.createElement('div'); e.className = 'hint'; e.style.padding = '4px 8px'; e.textContent = t.error; g.appendChild(e); }
       list.appendChild(g);
     }
-    if (query && !visibleCount) list.innerHTML = '<div class="list-empty">没有匹配的会话</div>';
+    if (!siteKeys().length) list.innerHTML = '<div class="list-empty">' + esc(NO_SITES_HINT) + '</div>';
+    else if (query && !visibleCount) list.innerHTML = '<div class="list-empty">没有匹配的会话</div>';
     renderOverview();
   }
   $('#taskSearch').addEventListener('input', renderTasks);
@@ -1871,10 +1917,14 @@
     } catch (e) { if (selected === me) toast(e.message); }
     if (selected !== me || tx !== myTx) return;
     myTx.opening = false; renderTx(); renderAgentBar(); schedulePoll();
-    if (awaiting.has(chatKeyOf(me))) await readTx();
+    if (awaiting.has(chatKeyOf(me)) || myTx.dirty) { myTx.dirty = false; await readTx(); }
   }
   async function readTx() {
-    if (!selected || tx.opening || tx.reading) return; tx.reading = true;
+    if (!selected) return;
+    // A read requested while one is in flight (or the chat is still opening) is not dropped: mark
+    // dirty and re-read once the current round finishes, so the last event is never lost.
+    if (tx.opening || tx.reading) { tx.dirty = true; return; }
+    tx.reading = true;
     // The read is for the task selected *now*; the user may switch tasks while it is in flight (a read can take
     // seconds when the page has to navigate) — a late result must not land in another task's transcript.
     const me = selected, myTx = tx;
@@ -1887,9 +1937,14 @@
       if (r.showing) { const before = tx.messages.length; mergeTx(r.messages); if (tx.messages.length > before) tx.hasMoreOlder = r.hasMoreOlder; cachePut(me); }
       { const aw = awaiting.get(chatKeyOf(me)); const step = tx.activity && tx.activity.text; if (aw && step && aw.steps[aw.steps.length - 1] !== step) { aw.steps.push(step); if (aw.steps.length > 8) aw.steps.shift(); } }
       clearAwaited(me, myTx);
+      myTx.readFails = 0;
       renderTx(); renderAgentBar();
-    } catch (e) { /* transient */ }
-    finally { myTx.reading = false; schedulePoll(); }
+    } catch (e) { myTx.readFails = (myTx.readFails || 0) + 1; /* transient; schedulePoll backs off */ }
+    finally {
+      myTx.reading = false;
+      if (myTx.dirty && selected === me && tx === myTx && !myTx.readFails) { myTx.dirty = false; readTx(); }
+      else { myTx.dirty = false; schedulePoll(); } // failed read: dirty re-read goes through backoff, not a hot loop
+    }
   }
   // Chained transcript polling: the next read is scheduled from the END of the previous one, so a slow
   // round trip no longer stacks on top of a fixed cadence (that stack was the 3-4 s chunking).
@@ -1904,7 +1959,8 @@
     const me = selected, myTx = tx;
     const busy = !!tx.activity?.busy || tx.activity?.awaiting || awaiting.has(chatKeyOf(selected));
     const eventDriven = Date.now() - (pageEventAt.get(selected.site) || 0) < 10000;
-    const delay = tx.opening ? 1000 : busy ? (eventDriven ? 5000 : 400) : 5000;
+    const base = tx.opening ? 1000 : busy ? (eventDriven ? 5000 : 400) : 5000;
+    const delay = tx.readFails ? Math.min(30000, base * 2 ** tx.readFails) : base; // failure backoff (C11)
     pollTimer = setTimeout(() => {
       pollTimer = 0;
       if (selected !== me || tx !== myTx || document.visibilityState !== 'visible') return;
@@ -1957,7 +2013,26 @@
     let ok = false; try { ok = document.execCommand('copy'); } catch {}
     ta.remove(); return ok;
   };
-  const toast = (m, kind) => { const d = document.createElement('div'); d.className = 'banner' + (kind === 'error' ? ' error' : ''); d.textContent = m; $('#notices').prepend(d); setTimeout(() => d.remove(), kind === 'error' ? 12000 : 6000); };
+  const toastLive = new Map(); // key -> {el, n, timer}; identical toasts merge into one ×n banner
+  const toast = (m, kind) => {
+    const key = (kind || '') + '\n' + m;
+    const box = $('#notices');
+    let t = toastLive.get(key);
+    if (t && t.el.isConnected) {
+      t.n += 1; t.el.textContent = m + '（×' + t.n + '）';
+      clearTimeout(t.timer);
+    } else {
+      const d = document.createElement('div');
+      d.className = 'banner toast' + (kind === 'error' ? ' error' : '');
+      d.textContent = m;
+      box.prepend(d);
+      t = { el: d, n: 1, timer: 0 };
+      toastLive.set(key, t);
+      const toasts = box.querySelectorAll('.banner.toast');
+      for (let i = 5; i < toasts.length; i++) toasts[i].remove(); // cap 5 (auth banner is not a toast)
+    }
+    t.timer = setTimeout(() => { t.el.remove(); toastLive.delete(key); }, kind === 'error' ? 12000 : 6000);
+  };
   function paintToBottom() {
     const b = $('#toBottom'); if (!b) return;
     const dist = convEl.scrollHeight - convEl.scrollTop - convEl.clientHeight;
@@ -2117,6 +2192,7 @@
       sel = Math.min(sel, Math.max(0, items.length - 1));
       list.replaceChildren(...(items.length ? items.map((t, i) => {
         const b = document.createElement('button'); b.type = 'button'; b.className = 'pitem' + (i === sel ? ' sel' : ''); b.dataset.family = familyOf(t.site);
+        b.title = t.name + ' · ' + siteName(t.site) + ' (' + t.site + ')';
         b.innerHTML = provider(t.site) + '<span class="pn">' + esc(t.name) + '</span><span class="ps">' + esc(siteName(t.site)) + '</span>';
         b.onmouseenter = () => { if (sel !== i) { sel = i; paint(); } };
         b.onclick = () => { closePalette(); openPinned(t); };
@@ -2162,6 +2238,7 @@
 
   // ---- dedicated extension (issue #4): auto-pairing cards + browsers + tokens ----
   let extPendingSeen = new Set();
+  const pairBusy = new Set(); // pair ids with approve/reject in flight: both card copies disable (C4)
   let extPairMsg = null; // {text, err, at} — pairing status/errors inline (main bar + settings), not only toast
   const PAIR_MSG_MAIN_MS = 45000; // how long a pairing result stays on the main bar (settings keeps it)
   let pairMsgTimer = 0;
@@ -2171,7 +2248,7 @@
     clearTimeout(pairMsgTimer);
     pairMsgTimer = setTimeout(renderPairMsg, PAIR_MSG_MAIN_MS + 100); // expire it off the main bar
   }
-  const pairCardHtml = (p) => `<div class="pairrow"><span class="dot err"></span><b>${esc(p.browserKind || 'unknown')} 浏览器请求配对</b><span class="hint">扩展 ${esc(p.extVersion || '?')} · 连接来源 ${esc(p.sourceIp || '?')}（虚拟网卡/NAT 时为转发地址） · ${p.createdAt ? hm(p.createdAt) : ''} · ${p.live === false ? '连接已断，等扩展重连（确认会等它回来）' : '已连接，等待确认'}</span><input type="text" value="${esc(p.suggestedName || '')}" data-pairname="${esc(p.id)}" aria-label="节点名" autocomplete="off" spellcheck="false"><button class="primary sm" data-approvepair="${esc(p.id)}" data-pairreq="${esc(p.requestId || '')}">确认配对</button><button class="ghost sm" data-rejectpair="${esc(p.id)}">拒绝</button></div>`;
+  const pairCardHtml = (p) => `<div class="pairrow"><span class="dot err"></span><b>${esc(p.browserKind || 'unknown')} 浏览器请求配对</b><span class="hint">扩展 ${esc(p.extVersion || '?')} · 连接来源 ${esc(p.sourceIp || '?')}（虚拟网卡/NAT 时为转发地址） · ${p.createdAt ? hm(p.createdAt) : ''} · ${p.live === false ? '连接已断，等扩展重连（确认会等它回来）' : '已连接，等待确认'}</span><input type="text" value="${esc(p.suggestedName || '')}" data-pairname="${esc(p.id)}" aria-label="节点名" autocomplete="off" spellcheck="false" ${pairBusy.has(p.id) ? 'disabled' : ''}><button class="primary sm" data-approvepair="${esc(p.id)}" data-pairreq="${esc(p.requestId || '')}" ${pairBusy.has(p.id) ? 'disabled' : ''}>${pairBusy.has(p.id) ? '处理中…' : '确认配对'}</button><button class="ghost sm" data-rejectpair="${esc(p.id)}" ${pairBusy.has(p.id) ? 'disabled' : ''}>拒绝</button></div>`;
   // Render the pending cards into both boxes (main top bar + settings 专用扩展) plus the
   // pairing message: settings always, the main bar while it is fresh. Inputs are scoped by
   // their box (data-pairbox) so the two copies never fight over a half-typed node name;
@@ -2247,6 +2324,7 @@
                   ? [false, '已配对，等待浏览器连接（打开浏览器；改过配置需重启 hub）']
                   : [false, '确认配对后自动生成站点，重启后出现在会话列表'];
     setHtml($('#extGuide'),
+      (extStale ? '<p class="hint" style="color:var(--warn)">扩展状态读取失败，显示旧数据，正在重试…</p>' : '') +
       step(!!extInfo?.extensionPresent, '扩展目录就绪') +
       step(conn.length > 0 || pending.length > 0 || toks0.length > 0, '加载扩展后自动请求配对') +
       step(guide3[0], esc(guide3[1])) +
@@ -2270,19 +2348,45 @@
     setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser && k.browser !== k.label ? '已绑定 ' + esc(k.browser) : k.browser ? '已配对' : '未使用（旧配对链接令牌）'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">暂无</p>');
     $('#extTokens').querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
   }
-  async function loadExt() {
-    try { extInfo = await api('GET', '/api/ext'); } catch (e) { extInfo = { browsers: [], tokens: [], pendingPairs: [] }; }
-    // A fresh pending card is worth one toast even if settings is closed.
-    const fresh = (extInfo.pendingPairs || []).filter((p) => !extPendingSeen.has(p.id));
-    extPendingSeen = new Set((extInfo.pendingPairs || []).map((p) => p.id));
-    if (fresh.length) toast(`${fresh[0].browserKind || ''} 浏览器请求配对（连接来源 ${fresh[0].sourceIp || '?'}），在主界面顶部确认（或设置 → 专用扩展）`);
-    renderExt();
+  let extSeq = 0, extInFlight = null, extFails = 0, extTimer = 0, extStale = false;
+  function scheduleExt() {
+    clearTimeout(extTimer);
+    const d = extFails ? Math.min(60000, 5000 * 2 ** extFails) : 5000;
+    extTimer = setTimeout(() => { if (document.visibilityState === 'visible' && !DENIED) loadExt(); else scheduleExt(); }, d);
+  }
+  // In-flight calls coalesce (poll + settings open + pair actions share one request); a forced call
+  // supersedes, and the sequence number drops any older response that lands late. On failure the
+  // previous payload stays on screen marked stale, and pendingSeen is untouched — a failed poll must
+  // not make a known card "fresh" again (or swallow a new one).
+  function loadExt(force) {
+    if (extInFlight && !force) return extInFlight;
+    const seq = ++extSeq;
+    const run = (async () => {
+      try {
+        const info = await api('GET', '/api/ext');
+        if (seq !== extSeq) return;
+        extInfo = info; extStale = false; extFails = 0;
+        const fresh = (extInfo.pendingPairs || []).filter((p) => !extPendingSeen.has(p.id));
+        extPendingSeen = new Set((extInfo.pendingPairs || []).map((p) => p.id));
+        if (fresh.length) toast(`${fresh[0].browserKind || ''} 浏览器请求配对（连接来源 ${fresh[0].sourceIp || '?'}），在主界面顶部确认（或设置 → 专用扩展）`);
+        renderExt(); renderSites();
+      } catch (e) {
+        if (seq !== extSeq) return;
+        extFails += 1; extStale = true;
+        if (!extInfo) extInfo = { browsers: [], tokens: [], pendingPairs: [] };
+        renderExt();
+      } finally {
+        if (seq === extSeq) { extInFlight = null; scheduleExt(); }
+      }
+    })();
+    extInFlight = run;
+    return run;
   }
   // Restart is never automatic: name what is in flight (replying sites / MCP calls / pending pairs)
   // and let the user choose now vs next restart. The server re-checks MCP/pending at restart time
   // (409), so a call starting after this check still cannot be cut silently.
   async function confirmRestart(reason) {
-    await loadStatus(); await loadExt();
+    await loadStatus(true); await loadExt(true);
     const busySites = (status?.sites || []).map((x) => x.site).filter((site) => status?.activity?.[site]?.busy);
     const reasons = [
       ...(busySites.length ? [busySites.join('/') + ' 回复中'] : []),
@@ -2295,14 +2399,16 @@
     restartHub(reasons.length > 0);
   }
   async function approvePair(id, btn, requestId) {
+    if (pairBusy.has(id)) return;
     const input = btn.closest('[data-pairbox]')?.querySelector(`[data-pairname="${CSS.escape(id)}"]`)
       || document.querySelector(`[data-pairname="${CSS.escape(id)}"]`);
     const name = input?.value.trim() || '';
     if (!name) { input?.focus(); toast('先填节点名', 'error'); return; }
-    btn.disabled = true; setPairMsg('正在确认配对：下发令牌并等扩展确认落盘（跨机/休眠时可能等重连，最长约 1 分钟）…');
+    pairBusy.add(id); renderPairBoxes(extInfo?.pendingPairs || []);
+    setPairMsg('正在确认配对：下发令牌并等扩展确认落盘（跨机/休眠时可能等重连，最长约 1 分钟）…');
     try {
       const r = await api('POST', '/api/ext/pair/approve', { id, name, requestId });
-      await loadExt();
+      await loadExt(true);
       if (r.explicitDriver) {
         setPairMsg('已配对：' + r.browser + '，但 driver 是显式设置，未自动生成站点', true); toast('已配对：' + r.browser + '，但 driver: ' + r.explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在设置「连接」改 driver 为 extension（或清空）并重启后生效', 'error');
       } else if (r.restartNeeded) {
@@ -2311,12 +2417,15 @@
       } else {
         setPairMsg('已配对：' + r.browser + '，站点已绑定，无需重启'); toast('已配对：' + r.browser + '，站点已绑定，无需重启');
       }
-    } catch (e) { setPairMsg('配对失败：' + e.message, true); toast('配对失败：' + e.message, 'error'); btn.disabled = false; await loadExt(); }
+    } catch (e) { setPairMsg('配对失败：' + e.message, true); toast('配对失败：' + e.message, 'error'); await loadExt(true); }
+    finally { pairBusy.delete(id); renderPairBoxes(extInfo?.pendingPairs || []); }
   }
   async function rejectPair(id, btn) {
-    btn.disabled = true;
-    try { await api('POST', '/api/ext/pair/reject', { id }); setPairMsg('已拒绝该配对请求'); toast('已拒绝'); await loadExt(); }
-    catch (e) { setPairMsg('拒绝失败：' + e.message, true); toast('拒绝失败：' + e.message, 'error'); btn.disabled = false; }
+    if (pairBusy.has(id)) return;
+    pairBusy.add(id); renderPairBoxes(extInfo?.pendingPairs || []);
+    try { await api('POST', '/api/ext/pair/reject', { id }); setPairMsg('已拒绝该配对请求'); toast('已拒绝'); await loadExt(true); }
+    catch (e) { setPairMsg('拒绝失败：' + e.message, true); toast('拒绝失败：' + e.message, 'error'); }
+    finally { pairBusy.delete(id); renderPairBoxes(extInfo?.pendingPairs || []); }
   }
   async function revokeExtToken(id) {
     const k = (extInfo?.tokens || []).find((x) => x.id === id);
@@ -2329,18 +2438,31 @@
     try {
       const r = await api('POST', '/api/ext/tokens/revoke', { id });
       toast('已吊销' + (r.lastBrowser ? '，已回到 Browse（driver 未设置）' : ''));
-      await loadExt();
+      await loadExt(true);
       if (r.restartNeeded) await confirmRestart(r.lastBrowser
         ? '最后一个浏览器已撤销，自动站点已移除、driver 已回到 Browse（未设置），重启 hub 后生效。'
         : '该浏览器的自动站点已移除，重启 hub 后站点列表更新。');
     } catch (e) { toast('吊销失败：' + e.message, 'error'); }
   }
-  // Pending cards must appear without reopening settings: poll while visible.
-  setInterval(() => { if (document.visibilityState === 'visible' && !DENIED) loadExt(); }, 5000); loadExt();
-  async function loadStatus() {
-    if (DENIED) return;
+  // Pending cards must appear without reopening settings: poll while visible (scheduleExt backs off on failure).
+  loadExt();
+  let statusSeq = 0, statusInFlight = null, statusFails = 0, statusTimer = 0;
+  function scheduleStatus() {
+    clearTimeout(statusTimer);
+    const d = statusFails ? Math.min(30000, 2000 * 2 ** statusFails) : 2000;
+    statusTimer = setTimeout(() => { if (document.visibilityState === 'visible') loadStatus(); else scheduleStatus(); }, d);
+  }
+  // Same discipline as loadExt: coalesce in-flight, sequence-drop late responses, keep the last good
+  // payload on failure (marked stale) instead of blanking every site to offline, back off the poll.
+  function loadStatus(force) {
+    if (DENIED) return Promise.resolve();
+    if (statusInFlight && !force) return statusInFlight;
+    const seq = ++statusSeq;
+    const run = (async () => {
     try {
-      const s = await api('GET', '/api/status'); status = s;
+      const s = await api('GET', '/api/status');
+      if (seq !== statusSeq) return;
+      status = s; statusStale = false; statusFails = 0;
       noteTabActivity(s); renderChatTabs();
       renderAgentBar();
       // One-line truth: site binding decides, not mere connection; partial is partial; a pending
@@ -2388,15 +2510,39 @@
         const connTxt = bs2.length ? (c2.length && d2.length ? `部分连接 ${c2.join('/')}（${d2.join('/')} 未连接）` : c2.length ? '已连接 ' + c2.join('/') : '未连接 ' + d2.join('/')) : (r.connected ? '已连接' : '未连接');
         setHtml($('#relay'), esc(`${connTxt} · ${r.relay?.endpoint ?? '-'} · 扩展 ${r.extension?.version ?? '-'}${pe}`) + (r.error ? `<div style="color:var(--err)">${esc(r.error)}</div>` : '')); }
       const tbs = Array.isArray(s.tabs) ? s.tabs : [];
-      { const siteIds = new Set((s.sites || []).map((x) => x.tab)); const optLabel = (t) => [t.keepVisible ? '常显' : '', t.keepOpen ? '常开' : '', t.lent ? '借出中' : ''].filter(Boolean).join(' · ') || '—';
-        const tabsChanged = setHtml($('#tabs tbody'), tbs.map((t) => { const id = String(t.id || t.tab || ''); const site = siteIds.has(id); const isConsole = String(t.url || '').startsWith(location.origin);
-          return `<tr class="${site ? 'site' : ''}"><td class="mono">${site ? '<span class="tag im" title="Hub 管理的站点标签页">站点</span> ' : ''}${esc(id)}</td><td class="mono">${esc(t.group || '—')}</td><td class="hint">${esc(optLabel(t))}</td><td class="mono url">${esc(String(t.url || '').replace(/^https?:\/\//, '').slice(0, 80))}${isConsole ? ' <span class="tag">控制台</span>' : ''}</td><td>${site ? '' : `<button class="ghost sm" data-close="${esc(id)}" title="在浏览器里关闭这个标签页">关闭</button>`}</td></tr>`; }).join('') || `<tr><td colspan=5 class="hint">${esc(s.tabs?.error || '无')}</td></tr>`);
-        if (tabsChanged) for (const b of document.querySelectorAll('#tabs button[data-close]')) b.onclick = async () => { b.disabled = true; try { await api('POST', '/api/tabs/close', { tab: Number(b.dataset.close) }); b.textContent = '已关闭'; loadStatus(); } catch (e) { b.disabled = false; b.textContent = '失败：' + e.message; } }; }
-      const ckey = JSON.stringify([s.sites, s.current || {}, s.blocked || {}, s.activity || {}, s.authRequired || {}, s.caps || {}, !!s.relay?.connected]);
+      { const siteByTab = new Map((s.sites || []).map((x) => [String(x.tab), x.site])); const optLabel = (t) => [t.keepVisible ? '常显' : '', t.keepOpen ? '常开' : '', t.lent ? '借出中' : ''].filter(Boolean).join(' · ') || '—';
+        const tabsChanged = setHtml($('#tabs tbody'), tbs.map((t) => { const id = String(t.id ?? t.tab ?? ''); const siteKey = t.site || siteByTab.get(id) || '';
+          // claimed: hub's new field wins; old payloads fall back to site binding / group match.
+          const claimed = t.claimed !== undefined ? !!t.claimed : !!(siteKey || t.group);
+          const isConsole = String(t.url || '').startsWith(location.origin);
+          const where = [siteKey || t.group || '', t.browser || ''].filter(Boolean).join(' · ') || '—';
+          return `<tr class="${claimed ? 'site' : ''}"><td class="mono">${claimed ? `<span class="tag im" title="Hub 管理的站点标签页${siteKey ? '（' + esc(siteKey) + '）' : ''}">站点</span> ` : ''}${esc(id)}</td><td class="mono">${esc(where)}</td><td class="hint">${esc(optLabel(t))}</td><td class="mono url">${esc(String(t.url || '').replace(/^https?:\/\//, '').slice(0, 80))}${isConsole ? ' <span class="tag">控制台</span>' : ''}</td><td>${claimed ? '' : `<button class="ghost sm" data-close="${esc(id)}" data-close-browser="${esc(t.browser || '')}" title="在浏览器里关闭这个标签页">关闭</button>`}</td></tr>`; }).join('') || `<tr><td colspan=5 class="hint">${esc(s.tabs?.error || '无')}</td></tr>`);
+        if (tabsChanged) for (const b of document.querySelectorAll('#tabs button[data-close]')) b.onclick = async () => { b.disabled = true; try { const n = Number(b.dataset.close); await api('POST', '/api/tabs/close', { tab: Number.isFinite(n) && b.dataset.close !== '' ? n : b.dataset.close, ...(b.dataset.closeBrowser ? { browser: b.dataset.closeBrowser } : {}) }); b.textContent = '已关闭'; loadStatus(true); } catch (e) { b.disabled = false; b.textContent = '失败：' + e.message; } }; }
+      const ckey = JSON.stringify([s.sites, s.current || {}, s.blocked || {}, s.activity || {}, s.authRequired || {}, s.caps || {}, !!s.relay?.connected, (s.relay?.browsers || []).map((b) => [b.id, b.connected, b.sites])]);
       if (ckey !== lastCurrentKey) { lastCurrentKey = ckey; renderTasks(); }
-    } catch (e) { $('#hdot').className = 'dot err'; $('#statusBtn').classList.add('bad'); $('#runtime').textContent = '状态读取失败'; $('#statusBtn').title = '状态读取失败：' + e.message; status = null; renderAgentBar(); renderChatTabs(); }
+      renderSites();
+    } catch (e) {
+      if (seq !== statusSeq) return;
+      statusFails += 1;
+      $('#hdot').className = 'dot err'; $('#statusBtn').classList.add('bad');
+      if (status) {
+        statusStale = true; // keep old data, say so; agentStateOf labels carry the stale note
+        const rt = $('#runtime');
+        if (!rt.textContent.endsWith('（状态过期）')) rt.textContent += '（状态过期）';
+        $('#statusBtn').title = '状态读取失败（显示旧数据）：' + e.message;
+        renderAgentBar(); renderChatTabs(); renderTasks();
+      } else {
+        $('#runtime').textContent = '状态读取失败'; $('#statusBtn').title = '状态读取失败：' + e.message;
+        renderAgentBar(); renderChatTabs();
+      }
+    } finally {
+      if (seq === statusSeq) { statusInFlight = null; scheduleStatus(); }
+    }
+    })();
+    statusInFlight = run;
+    return run;
   }
-  setInterval(() => { if (document.visibilityState === 'visible') loadStatus(); }, 2000); loadStatus();
+  loadStatus();
 
   // ---- version + update (status.version comes from the hub; /api/version forces a check, /api/update installs) ----
   let versionInfo = null;
@@ -2471,16 +2617,29 @@
   // this page loaded may raise notices; replayed ones just fill the log pane, otherwise every refresh re-toasts old
   // errors and replies as if they were new.
   let live = false;
+  let esFails = 0;
+  // Replay dedupe: every (re)connect replays hub history; identical events (kind+ts+payload) are
+  // shown once. Bounded FIFO so a long-lived console does not grow it forever.
+  const sseSeen = new Set(); const sseSeenQ = [];
+  const sseFresh = (kind, e) => {
+    const key = kind + '|' + (e.ts || '') + '|' + (e.chatKey || '') + '|' + (e.message || e.text || e.tool || '') + '|' + (e.level || e.channel || '');
+    if (sseSeen.has(key)) return false;
+    sseSeen.add(key); sseSeenQ.push(key);
+    if (sseSeenQ.length > 600) sseSeen.delete(sseSeenQ.shift());
+    return true;
+  };
   const connect = () => {
     es = new EventSource('/api/events?token=' + encodeURIComponent(TOKEN));
     es.addEventListener('log', (ev) => {
       const e = JSON.parse(ev.data);
+      if (!sseFresh('log', e)) return;
       addLog(e);
       if (live && e.level === 'error') toast(e.message, 'error');
     });
-    es.addEventListener('trace', (ev) => addTrace(JSON.parse(ev.data)));
+    es.addEventListener('trace', (ev) => { const e = JSON.parse(ev.data); if (sseFresh('trace', e)) addTrace(e); });
     es.addEventListener('reply', (ev) => {
       const e = JSON.parse(ev.data);
+      if (!sseFresh('reply', e)) return;
       if (!live) { addLog({ ts: e.ts, level: e.channel === 'notify' ? (e.text.startsWith('⚠️') ? 'error' : e.text.startsWith('🔔') ? 'warn' : 'info') : 'info', message: e.text }); return; }
       if (e.channel === 'notify') {
         // A proactive notice: new reply while nobody waited, a question, a blocked composer.
@@ -2495,7 +2654,7 @@
       if (e.text && e.text.startsWith('⚠️')) { toast(e.text, 'error'); addLog({ ts: e.ts, level: 'error', message: e.text }); }
       if (selected && e.chatKey === chatKeyOf(selected)) readTx();
     });
-    es.addEventListener('inbound', (ev) => { if (live) addLog(JSON.parse(ev.data)); });
+    es.addEventListener('inbound', (ev) => { const e = JSON.parse(ev.data); if (live && sseFresh('inbound', e)) addLog(e); });
     // Page-change event (local observer): re-read now
     // instead of waiting out the poll chain. Trailing-throttled; readTx itself is overlap-guarded.
     es.addEventListener('page', (ev) => {
@@ -2520,11 +2679,62 @@
       }
     });
     // The hub writes a "live" event after the replay; everything before it is history, everything after it is news.
-    es.addEventListener('live', () => { live = true; });
-    es.onerror = () => { es.close(); live = false; setTimeout(connect, 3000); };
+    es.addEventListener('live', () => { live = true; esFails = 0; });
+    es.onerror = () => { es.close(); live = false; esFails += 1; setTimeout(connect, Math.min(30000, 3000 * 2 ** esFails)); };
   };
   connect();
 
+
+  // ---- sites (settings): where each site comes from, and deleting ghost/default ones ----
+  // A bare `hark`/`muse` left in config tabs by the template keeps showing as a 默认 site even when
+  // only muse@<node> is wanted. Sites present in config tabs can be deleted here through the
+  // existing PUT /api/config (same masked-secret round trip as save()); a site the hub synthesises
+  // without a tabs entry cannot — that needs a hub-side delete/empty-tabs API.
+  let siteBusy = false;
+  function renderSites() {
+    const box = $('#siteList'); if (!box) return;
+    const tabs = (cfg && cfg.tabs && typeof cfg.tabs === 'object') ? cfg.tabs : null;
+    const auto = new Set((cfg && cfg.autoTabs) || []);
+    const defBrowser = cfg && typeof cfg.defaultBrowser === 'string' ? cfg.defaultBrowser : '';
+    const keys = [...new Set([...Object.keys(tabs || {}), ...allSiteKeys()])].sort(siteOrder);
+    if (!keys.length) { setHtml(box, '<p class="hint">' + esc(NO_SITES_HINT) + '</p>'); return; }
+    const sourceOf = (k) => {
+      if (!tabs || !(k in tabs)) return '不在 config tabs（hub 默认/模板生成，控制台删不了，需 hub 支持）';
+      if (auto.has(k)) return '配对自动生成（autoTabs）';
+      const b = splitSite(k).browser;
+      if (b) return 'config tabs（站点@浏览器 → ' + b + '）';
+      if (defBrowser) return 'config tabs + defaultBrowser: ' + defBrowser;
+      return 'config tabs（默认浏览器；模板遗留的幽灵站点可删除）';
+    };
+    const html = keys.map((k) => {
+      const inCfg = !!(tabs && k in tabs);
+      const ag = agentStateOf(k);
+      return '<div class="linkrow"><span class="adot ' + ag.kind + '"></span>'
+        + '<b class="mono">' + esc(k) + '</b><span>' + esc(siteName(k)) + '</span>'
+        + '<span class="hint">' + esc(sourceOf(k)) + ' · ' + esc(ag.short) + '</span>'
+        + (inCfg ? '<button class="ghost sm" data-delsite="' + esc(k) + '"' + (siteBusy ? ' disabled' : '') + '>删除站点</button>' : '')
+        + '</div>';
+    }).join('');
+    if (setHtml(box, html)) {
+      box.querySelectorAll('[data-delsite]').forEach((b) => b.onclick = () => deleteSite(b.dataset.delsite));
+    }
+  }
+  async function deleteSite(site) {
+    if (siteBusy || !cfg || !cfg.tabs || !(site in cfg.tabs)) return;
+    if (!confirm('删除站点 ' + site + '（' + siteName(site) + '）？\n会从 config.yaml 的 tabs' + ((cfg.autoTabs || []).includes(site) ? ' 和 autoTabs' : '') + ' 移除，重启 hub 后从会话列表消失。浏览器里的页面不受影响。')) return;
+    siteBusy = true; renderSites();
+    try {
+      const next = JSON.parse(JSON.stringify(cfg));
+      delete next.tabs[site];
+      if (Array.isArray(next.autoTabs)) next.autoTabs = next.autoTabs.filter((x) => x !== site);
+      await api('PUT', '/api/config', next);
+      try { const g = await api('GET', '/api/config'); cfg = g.config; } catch (_) { cfg = next; }
+      renderForm(); renderSites();
+      toast('已删除站点 ' + site);
+      await confirmRestart('站点 ' + site + ' 已从配置删除，重启 hub 后生效。');
+    } catch (e) { toast('删除站点失败：' + e.message, 'error'); }
+    finally { siteBusy = false; renderSites(); }
+  }
 
   // ---- config ----
   // [path, label, type, opts, meta] — meta: {def: 缺省值（渲染/checkbox 用）, ph: 占位提示,
@@ -2603,7 +2813,7 @@
     }
     return next;
   }
-  async function loadConfig() { try { const r = await api('GET', '/api/config'); cfg = r.config; renderForm(); $('#cfgmsg').textContent = ''; } catch (e) { $('#cfgmsg').textContent = '读取失败：' + e.message; } }
+  async function loadConfig() { try { const r = await api('GET', '/api/config'); cfg = r.config; renderForm(); renderSites(); $('#cfgmsg').textContent = ''; } catch (e) { $('#cfgmsg').textContent = '读取失败：' + e.message; } }
   async function save() {
     try {
       const next = collect();
