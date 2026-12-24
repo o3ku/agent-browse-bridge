@@ -1611,7 +1611,7 @@ mod ws_tests {
     async fn wait_connected_and_unbound_configs() {
         let (reg, _g) = registry(Duration::from_secs(3600));
         let e = reg.wait_connected(Duration::from_millis(300)).await.err().unwrap();
-        assert!(e.to_string().contains("edge-x") && e.to_string().contains("确认配对"), "{e}");
+        assert!(e.to_string().contains("edge-x") && e.to_string().contains("自动请求配对"), "{e}");
         assert!(!reg.connected(), "a bound browser that is not connected is not 'connected'");
         // No binding at all: a config problem, said so, not "connected".
         let dir = std::env::temp_dir().join(format!("ab-ext-test-unbound-{}", std::process::id()));
