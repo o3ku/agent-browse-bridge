@@ -2341,7 +2341,7 @@
     const typed = new Map([...document.querySelectorAll('[data-pairname]')].map((i) => [i.dataset.pairname, i.value]));
     const activePair = document.activeElement?.dataset?.pairname;
     const caret = activePair ? document.activeElement.selectionStart : null;
-    const rewrote = setHtml($('#extPending'), pending.map((p) => `<div class="linkrow"><span class="dot err"></span><b>${esc(p.browserKind || 'unknown')} 浏览器请求配对</b><span class="hint">扩展 ${esc(p.extVersion || '?')} · 来源 ${esc(p.sourceIp || '?')} · ${p.createdAt ? hm(p.createdAt) : ''}</span><input type="text" value="${esc(p.suggestedName || '')}" data-pairname="${esc(p.id)}" aria-label="节点名" autocomplete="off" spellcheck="false" style="flex:0 1 200px"><button class="primary sm" data-approvepair="${esc(p.id)}">确认配对</button><button class="ghost sm" data-rejectpair="${esc(p.id)}">拒绝</button></div>`).join(''));
+    const rewrote = setHtml($('#extPending'), pending.map((p) => `<div class="linkrow"><span class="dot err"></span><b>${esc(p.browserKind || 'unknown')} 浏览器请求配对</b><span class="hint">扩展 ${esc(p.extVersion || '?')} · 来源 ${esc(p.sourceIp || '?')} · ${p.createdAt ? hm(p.createdAt) : ''}</span><input type="text" value="${esc(p.suggestedName || '')}" data-pairname="${esc(p.id)}" aria-label="节点名" autocomplete="off" spellcheck="false" style="flex:0 1 200px"><button class="primary sm" data-approvepair="${esc(p.id)}" data-pairip="${esc(p.sourceIp || '')}">确认配对</button><button class="ghost sm" data-rejectpair="${esc(p.id)}">拒绝</button></div>`).join(''));
     if (rewrote) {
       document.querySelectorAll('[data-pairname]').forEach((i) => { if (typed.has(i.dataset.pairname)) i.value = typed.get(i.dataset.pairname); });
       if (activePair) {
@@ -2349,7 +2349,7 @@
         if (i) { i.focus(); try { i.setSelectionRange(caret, caret); } catch { /* caret is best-effort */ } }
       }
     }
-    $('#extPending').querySelectorAll('[data-approvepair]').forEach((b) => b.onclick = () => approvePair(b.dataset.approvepair, b));
+    $('#extPending').querySelectorAll('[data-approvepair]').forEach((b) => b.onclick = () => approvePair(b.dataset.approvepair, b, b.dataset.pairip));
     $('#extPending').querySelectorAll('[data-rejectpair]').forEach((b) => b.onclick = () => rejectPair(b.dataset.rejectpair, b));
     const browsers = extInfo?.browsers || [];
     const conn = browsers.filter((b) => b.connected);
@@ -2432,13 +2432,13 @@
     if (!confirm(msg)) { toast('已取消重启，改动将在下次重启 hub 后生效'); return; }
     restartHub(reasons.length > 0);
   }
-  async function approvePair(id, btn) {
+  async function approvePair(id, btn, sourceIp) {
     const input = document.querySelector(`[data-pairname="${CSS.escape(id)}"]`);
     const name = input?.value.trim() || '';
     if (!name) { input?.focus(); toast('先填节点名', 'error'); return; }
     btn.disabled = true;
     try {
-      const r = await api('POST', '/api/ext/pair/approve', { id, name });
+      const r = await api('POST', '/api/ext/pair/approve', { id, name, sourceIp });
       await loadExt();
       if (r.explicitDriver) {
         toast('已配对：' + r.browser + '，但 driver: ' + r.explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在设置「连接」改 driver 为 extension（或清空）并重启后生效', 'error');
@@ -2448,7 +2448,7 @@
       } else {
         toast('已配对：' + r.browser + '，站点已绑定，无需重启');
       }
-    } catch (e) { toast('配对失败：' + e.message, 'error'); btn.disabled = false; }
+    } catch (e) { toast('配对失败：' + e.message, 'error'); btn.disabled = false; await loadExt(); }
   }
   async function rejectPair(id, btn) {
     btn.disabled = true;

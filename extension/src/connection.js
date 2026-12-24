@@ -47,6 +47,7 @@ export class HubConnection {
   constructor(opts) {
     this.getConfig = opts.getConfig;
     this.savePairing = opts.savePairing || (async () => {});
+    this.savePairRequestId = opts.savePairRequestId || (async () => {});
     this.clearPairing = opts.clearPairing || (async () => {});
     this.randomId = opts.randomId || (() => globalThis.crypto?.randomUUID?.() || `r-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`);
     this.createSocket = opts.createSocket;
@@ -175,7 +176,10 @@ export class HubConnection {
       if (gen !== this.generation) return;
       this.setState('handshaking');
       if (this.pairing) {
-        this.pairRequestId = this.randomId();
+        // Persisted across SW recycles/reconnects: the hub rebinds the same
+        // pending card instead of replacing it under the console.
+        this.pairRequestId = config.pairRequestId || this.randomId();
+        if (!config.pairRequestId) this.savePairRequestId(this.pairRequestId).catch(() => {});
         this.sendRaw({
           id: 'x-0',
           method: 'pair_request',

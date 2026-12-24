@@ -13,13 +13,14 @@ const log = (msg) => console.log(`[agent-bridge] ${msg}`);
 // ws://127.0.0.1:3220/api/ext, or the last address that paired) and the hub
 // console confirms. `paused` is the options page's explicit 断开.
 async function getConfig() {
-  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId', 'pairedHost', 'paused']);
+  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId', 'pairedHost', 'paused', 'pairRequestId']);
   return {
     hubUrl: stored.hubUrl || DEFAULT_HUB_URL,
     token: stored.token || null,
     browserId: stored.browserId || null,
     pairedHost: stored.pairedHost || null,
     paused: !!stored.paused,
+    pairRequestId: stored.pairRequestId || null,
     browserKind: detectBrowserKind(navigator.userAgent, navigator.userAgentData?.brands),
   };
 }
@@ -45,12 +46,14 @@ const connection = new HubConnection({
   savePairing: async ({ token, browserId, hubUrl, pairedHost }) => {
     // pairedHost binds the token to this exact host:port (§10): a later
     // address change clears the pairing instead of hello-ing it elsewhere.
+    await chrome.storage.local.remove(['pairRequestId']);
     await chrome.storage.local.set({
       token, browserId,
       ...(hubUrl ? { hubUrl } : {}),
       pairedHost: pairedHost || hostOfHubUrl(hubUrl),
     });
   },
+  savePairRequestId: async (pairRequestId) => { await chrome.storage.local.set({ pairRequestId }); },
   clearPairing: async () => {
     await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
   },

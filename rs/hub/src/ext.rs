@@ -163,6 +163,7 @@ pub struct SiteBinding {
 /// `ack` reports whether the extension confirmed with `pair_ack` after persisting the token (§2.1);
 /// a token the extension never stored is rolled back rather than left bound to a name nobody can use.
 enum PairDecision {
+    Superseded,
     Approved { token: String, browser: String, ack: oneshot::Sender<bool> },
     Rejected { reason: &'static str },
 }
@@ -475,6 +476,22 @@ impl ExtRegistry {
         }
         let mut pending = self.pending_pairs.lock();
         pending.retain(|p| p.expires_at > now);
+        // Same extension reconnecting (SW recycle / LAN drop) reuses its
+        // persisted requestId: rebind the SAME pending card to the new socket
+        // instead of deleting it on disconnect and minting a new card the
+        // console may not have repainted yet (stale-card approve -> 404).
+        if let Some(old) = pending.iter_mut().find(|p| p.request_id == request_id && p.source_ip == ip) {
+            let ttl = *self.pair_ttl.lock();
+            let old_tx = std::mem::replace(&mut old.tx, tx);
+            old.browser_kind = kind.to_string();
+            old.ext_version = ext_version.to_string();
+            old.expires_at = now + ttl;
+            let out = (old.id.clone(), old.suggested_name.clone(), ttl);
+            drop(pending);
+            let _ = old_tx.send(PairDecision::Superseded);
+            (self.log)(format!("ext: 配对请求重连（{kind}，来源 {ip}），沿用待确认卡片 {}", out.1));
+            return Ok(out);
+        }
         if pending.len() >= MAX_PENDING_PAIRS || pending.iter().filter(|p| p.source_ip == ip).count() >= MAX_PENDING_PAIRS_PER_IP {
             return Err(("pair_rate_limited", "待确认的配对请求过多，请先在 hub 控制台处理".to_string(), CLOSE_PAIR_RATE_LIMITED));
         }
@@ -495,10 +512,25 @@ impl ExtRegistry {
         self.pending_pairs.lock().retain(|p| p.id != id);
     }
 
+    /// Socket dropped before a decision: keep the card for a grace window so
+    /// the extension's reconnect (same requestId) rebinds it, and a console
+    /// confirm in the gap waits for that rebind instead of 404ing. Only the
+    /// socket currently bound to the card may grace it (a superseded socket
+    /// exiting must not shorten the new socket's TTL).
+    fn grace_pending_pair(&self, id: &str, tx: &tokio::sync::mpsc::UnboundedSender<PairDecision>) {
+        let mut pairs = self.pending_pairs.lock();
+        if let Some(p) = pairs.iter_mut().find(|p| p.id == id && p.tx.same_channel(tx)) {
+            let grace = Instant::now() + Duration::from_secs(180);
+            if p.expires_at > grace { p.expires_at = grace; }
+        }
+    }
+
     /// Console confirms: mint a token bound to the (possibly renamed) node name, persist it, then hand it
     /// to the waiting connection. Name conflicts keep the request pending so the user can rename and retry;
     /// a token that never reached the extension is rolled back.
-    pub async fn approve_pair(&self, id: &str, name: &str) -> std::result::Result<Value, (StatusCode, String)> {
+    pub async fn approve_pair(&self, id: &str, name: &str) -> std::result::Result<Value, (StatusCode, String)> { self.approve_pair_from(id, name, None).await }
+
+    pub async fn approve_pair_from(&self, id: &str, name: &str, source_ip: Option<IpAddr>) -> std::result::Result<Value, (StatusCode, String)> {
         // Node names are lowercase (suggested names and `browser_id_for` both
         // are): fold case here so `Edge-Dell` binds the name routing expects.
         let name = name.trim().to_ascii_lowercase();
@@ -511,14 +543,31 @@ impl ExtRegistry {
         if BROWSER_PRODUCTS.contains(&name.as_str()) || name.ends_with("-this-computer") {
             return Err((StatusCode::BAD_REQUEST, format!("节点名 {name} 会被路由规则改写为本机浏览器名，令牌将无法对上：请用完整节点名，如 {name}-<机器名> 或 edge-5")));
         }
+        // Card clicked while its socket is in the disconnect grace: wait for
+        // the extension to reconnect and rebind (alarms wake it within ~1min;
+        // 25s covers the common backoff) rather than failing the confirm.
+        for _ in 0..50 {
+            let state = {
+                let pairs = self.pending_pairs.lock();
+                pairs.iter().find(|p| p.id == id).map(|p| p.tx.is_closed())
+            };
+            match state { Some(true) => tokio::time::sleep(Duration::from_millis(500)).await, _ => break }
+        }
         let (pending, tok, provision) = {
             let _g = self.register_lock.lock().await;
             // Find + conflict-check + remove under one pending lock: a concurrent reject/expiry must not
             // shift the index and hand this token to a different waiting connection.
             let pending = {
                 let mut pairs = self.pending_pairs.lock();
-                let pos = pairs.iter().position(|p| p.id == id)
-                    .ok_or((StatusCode::NOT_FOUND, "配对请求不存在或已过期".to_string()))?;
+                // Stale card (console tab was backgrounded, request re-created):
+                // if exactly one live pending request matches the card's source
+                // IP, that is unambiguously the browser the user confirmed.
+                let pos = pairs.iter().position(|p| p.id == id).or_else(|| {
+                    let ip = source_ip?;
+                    let live: Vec<usize> = pairs.iter().enumerate()
+                        .filter(|(_, p)| p.source_ip == ip && !p.tx.is_closed()).map(|(i, _)| i).collect();
+                    if live.len() == 1 { Some(live[0]) } else { None }
+                }).ok_or((StatusCode::NOT_FOUND, "配对请求不存在或已过期：等扩展重新请求后刷新控制台再确认".to_string()))?;
                 if self.tokens.lock().iter().any(|t| t.browser.as_deref() == Some(name.as_str())) || self.conns.lock().contains_key(&name) {
                     return Err((StatusCode::CONFLICT, format!("节点名 {name} 已被已配对的浏览器占用：在下方令牌列表吊销它，或换一个名字")));
                 }
@@ -1323,6 +1372,7 @@ async fn pair_session(registry: &Arc<ExtRegistry>, ws: &mut Ws, id: &str, p: &Va
         return;
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PairDecision>();
+    let grace_tx = tx.clone();
     let (pair_id, suggested, ttl) = match registry.admit_pair(request_id, kind, ext_version, peer.ip(), tx) {
         Ok(v) => v,
         Err((code, message, close)) => {
@@ -1376,6 +1426,9 @@ async fn pair_session(registry: &Arc<ExtRegistry>, ws: &mut Ws, id: &str, p: &Va
                         let _ = ack.send(delivered);
                         let _ = ws.close(Some(CloseFrame { code: CLOSE_PAIRED.into(), reason: "paired".into() })).await;
                     }
+                    Some(PairDecision::Superseded) => {
+                        let _ = ws.close(Some(CloseFrame { code: CLOSE_SUPERSEDED.into(), reason: "pair superseded".into() })).await;
+                    }
                     Some(PairDecision::Rejected { reason }) => {
                         let frame = json!({ "event": "pair_rejected", "params": { "requestId": request_id, "reason": reason } });
                         let _ = ws.send(Message::text(frame.to_string())).await;
@@ -1393,7 +1446,7 @@ async fn pair_session(registry: &Arc<ExtRegistry>, ws: &mut Ws, id: &str, p: &Va
             }
             _ = tokio::time::sleep_until(next_ping.min(expires).min(silent_deadline)) => {
                 if Instant::now() >= last_rx + ping_every * 3 {
-                    registry.remove_pending_pair(&pair_id);
+                    registry.grace_pending_pair(&pair_id, &grace_tx);
                     (registry.log)(format!("ext: 配对挂起连接 3×pingInterval 无帧，断开（{kind}，来源 {}）", peer.ip()));
                     let _ = ws.close(Some(CloseFrame { code: CLOSE_PING_TIMEOUT.into(), reason: "ping timeout".into() })).await;
                     break;
@@ -1411,7 +1464,7 @@ async fn pair_session(registry: &Arc<ExtRegistry>, ws: &mut Ws, id: &str, p: &Va
             }
         }
     }
-    registry.remove_pending_pair(&pair_id);
+    registry.grace_pending_pair(&pair_id, &grace_tx);
 }
 
 async fn refuse(ws: &mut Ws, code: &str, message: &str, close: u16) -> Result<(), tokio_tungstenite::tungstenite::Error> {
@@ -1828,6 +1881,31 @@ mod ws_tests {
         let yaml = cfg_yaml(&reg);
         assert!(!yaml.contains("muse@edge-x") && !yaml.contains("driver:") && !yaml.contains("autoTabs"),
             "revoking the last browser undoes auto tabs + driver: {yaml}");
+    }
+
+    #[tokio::test]
+    async fn auto_pair_reconnect_rebinds_same_card_and_stale_id_approves() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("edge", "req-rebind").await;
+        assert_eq!(ext.recv().await["result"]["pending"], true);
+        let id = reg.console_json()["pendingPairs"][0]["id"].as_str().unwrap().to_string();
+        drop(ext); // SW recycle / LAN drop before the console confirms
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(reg.console_json()["pendingPairs"].as_array().unwrap().len(), 1, "card survives disconnect grace");
+        // Reconnect with the persisted requestId: same card id, approve via a
+        // stale id + matching source IP still lands on this browser.
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("edge", "req-rebind").await;
+        assert_eq!(ext.recv().await["result"]["pending"], true);
+        assert_eq!(reg.console_json()["pendingPairs"][0]["id"], id.as_str(), "same card rebound");
+        let approve = tokio::spawn({ let r = reg.clone(); async move {
+            r.approve_pair_from("stale-id", "edge-lan", Some(IpAddr::from([127, 0, 0, 1]))).await } });
+        let result = ext.recv().await;
+        assert_eq!(result["event"], "pair_result");
+        ext.pair_ack("req-rebind").await;
+        assert_eq!(approve.await.unwrap().unwrap()["browser"], "edge-lan");
     }
 
     #[tokio::test]
