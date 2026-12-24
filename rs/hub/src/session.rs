@@ -35,6 +35,19 @@ pub struct ReadOut {
     #[serde(skip_serializing_if = "Option::is_none")] pub superseded: Option<bool>,
 }
 
+/// A caller-supplied URL is only usable as task identity when it actually
+/// identifies that task. Console tabs persist `url: ''` for tasks whose URL
+/// was never learned, and a stale tab can carry the site home URL: treating
+/// either as identity resolved a side chat as kind=Main, so open "succeeded"
+/// on the Main chat page and its transcript rendered under the side chat's
+/// name without ever driving the remote page. Such refs must resolve by name.
+fn usable_task_url(site: &str, name: &str, url: Option<&str>) -> Option<String> {
+    let url = url.map(str::trim).filter(|u| !u.is_empty())?;
+    if name != "Main chat" && url_identity(url).is_none() { return None; }
+    let _ = site;
+    Some(url.to_string())
+}
+
 pub struct Sessions {
     hub: Arc<Hub>,
     task_cache: Mutex<HashMap<SiteId, (Instant, Vec<Task>)>>,
@@ -169,7 +182,8 @@ impl Sessions {
     async fn resolve(&self, r: &TaskRef) -> Result<(Task, Arc<dyn SiteAdapter>)> {
         let adapter = self.hub.adapter(&r.site)?;
         // A ref that carries its URL needs no task listing (listing opens the site's drawer / side panel).
-        if let Some(url) = &r.url {
+        // Empty/home URLs are not identity (see usable_task_url): fall through to name resolution.
+        if let Some(url) = &usable_task_url(&r.site, &r.name, r.url.as_deref()) {
             let cached = self.task_cache.lock().get(&r.site).and_then(|(_, t)| t.iter().find(|t| t.url.as_deref() == Some(url.as_str())).cloned());
             // A cached task for this URL under a DIFFERENT name means the
             // caller's name->URL mapping is stale; keep the caller's name so
@@ -189,7 +203,7 @@ impl Sessions {
             // "Fix Word" to "Fix Word doc v2" — a different task.
             task = tasks.iter().find(|t| strip(&t.name) == want).cloned();
         }
-        if task.is_none() && r.url.is_some() { task = Some(Task { id: r.url.clone().unwrap(), name: r.name.clone(), kind: if family_of(&r.site) == "muse" { TaskKind::Side } else { TaskKind::Project }, url: r.url.clone() }); }
+        if task.is_none() { if let Some(url) = usable_task_url(&r.site, &r.name, r.url.as_deref()) { task = Some(Task { id: url.clone(), name: r.name.clone(), kind: if family_of(&r.site) == "muse" { TaskKind::Side } else { TaskKind::Project }, url: Some(url) }); } }
         let task = task.ok_or_else(|| anyhow!("[{}] 没有任务 \"{}\"", r.site, r.name))?;
         Ok((task, adapter))
     }
@@ -510,4 +524,21 @@ fn sig_key(site: &str, task: &Task) -> String {
 pub fn strip_status_suffix(name: &str) -> String {
     static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| regex::Regex::new(r"\s+(\d+[smhd]|Unread updates?|Updated?|New)$").unwrap());
     RE.replace(name, "").trim_end().to_string()
+}
+
+#[cfg(test)]
+mod usable_url_tests {
+    use super::usable_task_url;
+    #[test]
+    fn empty_or_home_url_is_not_side_chat_identity() {
+        // Regression: console tab with persisted url:'' resolved as Main and
+        // never drove the remote page off Main chat.
+        assert_eq!(usable_task_url("muse@116.vivaldi", "Deploy updated Cloudflare worker", Some("")), None);
+        assert_eq!(usable_task_url("muse@116.vivaldi", "Deploy updated Cloudflare worker", Some("https://muse.ai/")), None);
+        assert_eq!(usable_task_url("muse", "Main chat", Some("https://muse.ai/")).as_deref(), Some("https://muse.ai/"));
+        assert_eq!(
+            usable_task_url("muse", "Deploy updated Cloudflare worker", Some("https://muse.ai/thread/abc")).as_deref(),
+            Some("https://muse.ai/thread/abc")
+        );
+    }
 }

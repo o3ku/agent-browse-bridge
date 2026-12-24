@@ -343,7 +343,9 @@ pub fn url_identity(url: &str) -> Option<String> {
 ///   (`Name #2`) can never be proven by name alone;
 /// - page name unknown (empty or the URL itself): identity must match.
 pub fn page_task_matches(task: &Task, page: &Task) -> bool {
-    if task.kind == TaskKind::Main { return page.kind == TaskKind::Main; }
+    // A side chat misresolved as kind=Main (empty/home URL) must not match
+    // the Main page by kind alone: only the real Main chat matches Main.
+    if task.kind == TaskKind::Main { return page.kind == TaskKind::Main && task.name == "Main chat"; }
     if page.kind == TaskKind::Main { return false; }
     let base = strip_ordinal(&task.name);
     let ordinal = base != task.name;
@@ -410,6 +412,10 @@ mod identity_tests {
         let main = Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: None };
         assert!(!page_task_matches(&main, &page_a));
         assert!(page_task_matches(&main, &main));
+        // Side chat misresolved as kind=Main (tab persisted url:''): never
+        // matches the Main page, or its transcript renders under this name.
+        let misresolved = Task { id: "".into(), name: "Deploy updated Cloudflare worker".into(), kind: TaskKind::Main, url: Some("".into()) };
+        assert!(!page_task_matches(&misresolved, &main));
         // Hark uuid-as-name (name heuristic missed): identity decides.
         let hark = Task { id: "自动化测试".into(), name: "自动化测试".into(), kind: TaskKind::Project, url: Some("https://hark.com/project/34159f79-09bc-4a5a-91ff-ff86a2270eaa".into()) };
         let hark_page = Task { id: "34159f79-09bc-4a5a-91ff-ff86a2270eaa".into(), name: "34159f79-09bc-4a5a-91ff-ff86a2270eaa".into(), kind: TaskKind::Project, url: Some("https://hark.com/project/34159f79-09bc-4a5a-91ff-ff86a2270eaa".into()) };

@@ -1572,7 +1572,7 @@
 
   // ---- transcript ----
   const convEl = $('#conv');
-  const txKey = (t) => `agent_bridge_tx12_${t.site}_${t.name}`; // v11: messages carry reactions/replyTo and kind 'widget'; v10 caches lack them and would render those messages plain until refreshed. v10: kind/title (document cards). v9: 64-bit id hashes (v8 was 32-bit), older caches never overlap -> the merge would double every message
+  const txKey = (t) => `agent_bridge_tx13_${t.site}_${t.name}`; // tx13: tx12 could hold Main chat messages cached under a side chat (empty-url tab resolved as Main) // v11: messages carry reactions/replyTo and kind 'widget'; v10 caches lack them and would render those messages plain until refreshed. v10: kind/title (document cards). v9: 64-bit id hashes (v8 was 32-bit), older caches never overlap -> the merge would double every message
   let tx = { messages: [], hasMoreOlder: true, showing: true, loading: false, stick: true };
   // Last message id seen per chat (persisted): returning to a chat draws an unread divider after it.
   const seenMap = (() => { try { const v = JSON.parse(localStorage.getItem('agent_bridge_seen') || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } })();
@@ -1602,7 +1602,7 @@
   const cachePut = (t) => localStorage.setItem(txKey(t), JSON.stringify({ messages: tx.messages.slice(-300), hasMoreOlder: tx.hasMoreOlder, at: Date.now() }));
   const cacheGet = (t) => { try { return JSON.parse(localStorage.getItem(txKey(t)) || 'null'); } catch { return null; } };
   // One-time: forget transcripts cached under an older id scheme (see txKey).
-  if (!localStorage.getItem('agent_bridge_tx12_purged')) { Object.keys(localStorage).filter((k) => /^agent_bridge_tx(?:[0-9]|1[01])_/.test(k)).forEach((k) => localStorage.removeItem(k)); localStorage.setItem('agent_bridge_tx12_purged', '1'); }
+  if (!localStorage.getItem('agent_bridge_tx13_purged')) { Object.keys(localStorage).filter((k) => /^agent_bridge_tx(?:[0-9]|1[0-2])_/.test(k)).forEach((k) => localStorage.removeItem(k)); localStorage.setItem('agent_bridge_tx13_purged', '1'); }
   function renderTx() {
     if (!selected) return;
     const t = selected;
@@ -1611,7 +1611,7 @@
     // Same messages, same flags => keep the DOM (and the user's selection); only the live typing label may move.
     const aw = tx.showing ? awaiting.get(chatKeyOf(t)) : null;
     const typing = showTyping(aw);
-    const key = JSON.stringify([collapseEnabled, selected?.site || '', tx.showing, tx.opening, tx.hasMoreOlder, tx.loading, tx.activity?.blocked || '', tx.unreadAfter || '', typing, aw ? aw.steps : null, [...decided], tx.messages.map((m) => [m.id, m.time, m.date, m.html, m.text, m.attachments, m.approval, m.kind, m.title, m.reactions, m.replyTo])]);
+    const key = JSON.stringify([collapseEnabled, selected?.site || '', selected?.name || '', tx.showing, tx.opening, tx.hasMoreOlder, tx.loading, tx.activity?.blocked || '', tx.unreadAfter || '', typing, aw ? aw.steps : null, [...decided], tx.messages.map((m) => [m.id, m.time, m.date, m.html, m.text, m.attachments, m.approval, m.kind, m.title, m.reactions, m.replyTo])]);
     if (tx.__key === key) {
       const lv = convEl.querySelector('.typing .live');
       if (lv) lv.textContent = tx.activity && tx.activity.text ? tx.activity.text : (tx.activity && tx.activity.busy ? '正在输入' : '等待回复…');
@@ -1915,6 +1915,14 @@
   // Remote page switches update the sidebar ▶ mark (status.current), never this.
   let selectSeq = 0;
   async function selectTask(t, healed) {
+    // Tabs persist url:'' when the task URL was never learned; an empty or
+    // home URL is not identity — sending it resolved the side chat as Main
+    // on the hub, so the remote page never switched. Enrich from the task
+    // list when possible, else omit url and let the hub resolve by name.
+    if (!t.url || (t.name !== 'Main chat' && !urlIdOf(t.url))) {
+      const known = (taskLists[t.site]?.tasks || []).find((x) => x.name === t.name && x.url);
+      t = { ...t, url: known?.url || undefined };
+    }
     // Re-clicking the tab already showing: just refresh, no reopen round trip.
     if (!healed && selected && selected.site === t.site && selected.name === t.name && tx.showing && !tx.opening) { readTx(); return; }
     const mySeq = ++selectSeq;
@@ -1929,7 +1937,10 @@
     try {
       const r = await api('POST', '/api/session/open', { ...t, full: !myTx.messages.length });
       if (selected !== me || tx !== myTx || mySeq !== selectSeq) return;
-      if (r && urlIdOf(t.url) && urlIdOf(r.url) && urlIdOf(t.url) !== urlIdOf(r.url)) {
+      if (r?.superseded || (r && urlIdOf(t.url) && urlIdOf(r.url) && urlIdOf(t.url) !== urlIdOf(r.url))
+          || (r?.showing && r.task?.name && (r.task.name === 'Main chat') !== (t.name === 'Main chat'))) {
+        // Never leave showing=true with another task's cached messages and
+        // no hint: the page-elsewhere banner offers 切回此会话.
         myTx.showing = false; myTx.url = r.url || myTx.url;
       } else if (r && !r.superseded && r.showing && Array.isArray(r.messages) && !r.unchanged) {
         mergeTx(r.messages); myTx.showing = true; myTx.url = r.url || myTx.url; myTx.activity = r.activity || null; myTx.hasMoreOlder = r.hasMoreOlder; cachePut(me);
