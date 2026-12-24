@@ -2357,4 +2357,19 @@ await test('observer work never blocks claim/open/release (PR #8 review)', async
   assert.deepEqual((await tabs.status()).observerSites, []);
 });
 
+await test('default timers are this-safe (Vivaldi SW Illegal invocation)', async () => {
+  // Browsers throw "Illegal invocation" when setTimeout is called with a
+  // non-global this (the old { setTimeout } shorthand stored on the
+  // instance); node does not, so assert the shipped defaults route
+  // through globalThis instead of storing the bare natives.
+  for (const file of ['connection.js', 'tabs.js', 'debugger.js']) {
+    const code = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+    assert.ok(!code.includes('|| { setTimeout, clearTimeout }'), `${file} stores bare timers`);
+    assert.ok(code.includes('globalThis.setTimeout'), `${file} wraps timers`);
+  }
+  const conn = new HubConnection({ getConfig: async () => ({}), createSocket: () => { throw new Error('no'); }, handlers: {} });
+  const id = conn.timers.setTimeout(() => {}, 1);
+  conn.timers.clearTimeout(id);
+});
+
 console.log(`mock-hub: ${passed} test groups passed`);

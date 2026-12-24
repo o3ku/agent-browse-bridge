@@ -2384,7 +2384,9 @@
       setText($('#cfgpath'), s.configPath);
       const r = s.relay || {};
       const pe = r.pageEvents && Object.keys(r.pageEvents).length ? ' · 页面事件 ' + Object.entries(r.pageEvents).map(([k, v]) => k + ':' + v).join(', ') : '';
-      setHtml($('#relay'), esc(`${r.connected ? '已连接' : '未连接'} · ${r.relay?.endpoint ?? '-'} · 扩展 ${r.extension?.version ?? '-'} · 浏览器 ${r.extension?.browserConnected ? (r.extension.browsers || []).map((b) => (typeof b === 'string' ? b : b.id || b.name || JSON.stringify(b))).join(', ') : '-'}${pe}`) + (r.error ? `<div style="color:var(--err)">${esc(r.error)}</div>` : ''));
+      { const bs2 = r.browsers || []; const c2 = bs2.filter((b) => b.connected).map((b) => b.id); const d2 = bs2.filter((b) => !b.connected).map((b) => b.id);
+        const connTxt = bs2.length ? (c2.length && d2.length ? `部分连接 ${c2.join('/')}（${d2.join('/')} 未连接）` : c2.length ? '已连接 ' + c2.join('/') : '未连接 ' + d2.join('/')) : (r.connected ? '已连接' : '未连接');
+        setHtml($('#relay'), esc(`${connTxt} · ${r.relay?.endpoint ?? '-'} · 扩展 ${r.extension?.version ?? '-'}${pe}`) + (r.error ? `<div style="color:var(--err)">${esc(r.error)}</div>` : '')); }
       const tbs = Array.isArray(s.tabs) ? s.tabs : [];
       { const siteIds = new Set((s.sites || []).map((x) => x.tab)); const optLabel = (t) => [t.keepVisible ? '常显' : '', t.keepOpen ? '常开' : '', t.lent ? '借出中' : ''].filter(Boolean).join(' · ') || '—';
         const tabsChanged = setHtml($('#tabs tbody'), tbs.map((t) => { const id = String(t.id || t.tab || ''); const site = siteIds.has(id); const isConsole = String(t.url || '').startsWith(location.origin);

@@ -481,7 +481,7 @@ impl Browse {
         let r = match r {
             // Never written (no connection for that browser): wait for the driver within the SAME budget, once.
             Err(e) if e.code == "not_connected" && !e.sent && on_tab.is_none() => {
-                let _ = ext.wait_connected(deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30))).await;
+                let _ = ext.wait_connected(deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(5))).await;
                 if Instant::now() >= deadline { Err(e) } else { ext_send(ext, on_tab, &browser, &family, method, &params, deadline).await }
             }
             Err(e) if idempotent && matches!(e.code.as_str(), "not_claimed" | "tab_gone") && on_tab.is_none() => {

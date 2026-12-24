@@ -56,7 +56,7 @@ export class HubConnection {
     this.onDisconnected = opts.onDisconnected || (() => {});
     this.onState = opts.onState || (() => {});
     this.log = opts.log || (() => {});
-    this.timers = opts.timers || { setTimeout, clearTimeout };
+    this.timers = opts.timers || { setTimeout: (...a) => globalThis.setTimeout(...a), clearTimeout: (id) => globalThis.clearTimeout(id) };
     this.random = opts.random || Math.random;
     this.now = opts.now || Date.now;
     this.supersededAt = null;

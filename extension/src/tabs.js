@@ -36,7 +36,7 @@ export class TabManager {
     this.adapter = adapter;
     this.sendEvent = opts.sendEvent || (() => false);
     this.log = opts.log || (() => {});
-    this.timers = opts.timers || { setTimeout, clearTimeout };
+    this.timers = opts.timers || { setTimeout: (...a) => globalThis.setTimeout(...a), clearTimeout: (id) => globalThis.clearTimeout(id) };
     this.now = opts.now || Date.now;
     this.claims = new Map(); // site -> tabId (persisted as abClaims)
     this.marks = {}; // abTabs mirror: { [tabId]: {site,url} }

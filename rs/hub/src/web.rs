@@ -805,12 +805,15 @@ async fn status(deps: Arc<WebDeps>) -> Value {
     let current: Value = serde_json::to_value(&current).unwrap_or_else(|_| json!({}));
     let auth_required: Value = serde_json::to_value(deps.hub.auth_required()).unwrap_or_else(|_| json!({}));
     let last_ping: Value = serde_json::to_value(deps.hub.last_ping()).unwrap_or_else(|_| json!({}));
+    let tabs = relay.get("tabList").cloned().filter(|t| t.is_array())
+        .or_else(|| relay.get("tabs").cloned().filter(|t| t.is_array()))
+        .unwrap_or_else(|| json!([]));
     json!({
         "uptimeSec": deps.started_at.elapsed().as_secs(),
         "version": deps.updater.snapshot(),
         "relay": relay,
         "channels": [],
-        "tabs": null,
+        "tabs": tabs,
         "bindings": [],
         "seenChats": [],
         "defaultTask": {"site": "hark", "name": "Main chat"},

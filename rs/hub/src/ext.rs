@@ -1076,12 +1076,24 @@ impl ExtRegistry {
             }
         }).collect();
         let newest: Option<String> = self.conns.lock().values().map(|c| c.ext_version.to_string()).max();
+        // Diagnostics tab table: actual claimed/listed tabs per connected browser (was always empty).
+        let tab_list: Vec<Value> = self.conns.lock().values().flat_map(|c| {
+            let claims = c.claim_tab.lock().clone();
+            c.tabs.lock().iter().map(|t| json!({
+                "id": t.get("tabId").cloned().unwrap_or(Value::Null),
+                "url": t.get("url").cloned().unwrap_or(Value::Null),
+                "title": t.get("title").cloned().unwrap_or(Value::Null),
+                "browser": &*c.browser_id,
+                "group": claims.iter().find(|(_, id)| Some(*id) == t.get("tabId").and_then(|v| v.as_i64())).map(|(f, _)| f.clone()).unwrap_or_default(),
+            })).collect::<Vec<_>>()
+        }).collect();
         let mut v = json!({
             "driver": *self.driver.lock(), "extensionDriver": *self.driver.lock() == "extension", "expectedOrigin": format!("chrome-extension://{EXPECTED_EXT_ID}"),
             "connected": self.connected(), "relay": { "endpoint": "/api/ext", "connected": self.connected() },
             "extension": { "browserConnected": self.connected(), "version": newest.clone().unwrap_or_else(|| "无连接".into()),
                 "browsers": browsers.iter().map(|b| json!({ "id": b["id"], "connected": b["connected"] })).collect::<Vec<_>>() },
             "browsers": browsers,
+            "tabList": tab_list,
         });
         if with_tokens {
             // No key material here any more: tokens are minted on pair approval and delivered over the

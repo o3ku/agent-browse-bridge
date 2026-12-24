@@ -29,7 +29,7 @@ export class DebuggerSessions {
     this.adapter = adapter;
     this.sendEvent = opts.sendEvent || (() => false);
     this.log = opts.log || (() => {});
-    this.timers = opts.timers || { setTimeout, clearTimeout };
+    this.timers = opts.timers || { setTimeout: (...a) => globalThis.setTimeout(...a), clearTimeout: (id) => globalThis.clearTimeout(id) };
     this.idleDetachMs = DEFAULT_IDLE_DETACH_MS;
     this.sessions = new Map(); // site -> session (attached or attaching)
     this.detaching = new Map(); // tabId -> in-flight self-initiated detach

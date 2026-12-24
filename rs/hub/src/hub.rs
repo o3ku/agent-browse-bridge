@@ -30,10 +30,13 @@ impl Default for Bus {
 impl Bus {
     pub fn now() -> i64 { chrono::Local::now().timestamp_millis() }
     pub fn log(&self, level: &str, message: impl Into<String>) {
-        let e = serde_json::json!({ "ts": Self::now(), "level": level, "message": message.into() });
+        let e = serde_json::json!({ "ts": Self::now(), "level": level, "message": redact_secrets(&message.into()) });
         self.push("log", e, &self.logs);
     }
-    pub fn trace(&self, e: Value) { self.push("trace", e, &self.traces); }
+    pub fn trace(&self, mut e: Value) {
+        if let Some(err) = e.get_mut("error").and_then(|v| v.as_str().map(str::to_string)) { e["error"] = Value::String(redact_secrets(&err)); }
+        self.push("trace", e, &self.traces);
+    }
     pub fn inbound(&self, e: Value) { self.push("inbound", e, &self.inbounds); }
     pub fn reply(&self, e: Value) { self.push("reply", e, &self.replies); }
     /// Lightweight page-change signal from the page observer of the extension driver ({site, kind}); not buffered
@@ -198,4 +201,46 @@ pub async fn wait_reply(
         }
     }
     Ok((last, true, t0.elapsed().as_millis() as u64, false))
+}
+
+/// Diagnostics are screenshot-shared: never let a credential reach the log ring.
+/// Redacts token=/#token=/Bearer values and long hex runs (pairing/console keys).
+pub fn redact_secrets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let lower = s.to_ascii_lowercase();
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &lower[i..];
+        let marker = ["#token=", "token=", "bearer "].iter().find(|m| rest.starts_with(**m));
+        if let Some(m) = marker {
+            out.push_str(&s[i..i + m.len()]);
+            out.push_str("***");
+            i += m.len();
+            while i < s.len() && !matches!(s.as_bytes()[i], b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'&' | b'#') { i += 1; }
+            continue;
+        }
+        // Long hex run (>=32) is key-shaped; short ids/hashes in logs stay readable.
+        let hex = s[i..].chars().take_while(|c| c.is_ascii_hexdigit()).count();
+        if hex >= 32 {
+            out.push_str("***");
+            i += hex;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_secrets;
+    #[test]
+    fn redacts_tokens() {
+        assert_eq!(redact_secrets("http://x/#token=abc123&y=1"), "http://x/#token=***&y=1");
+        assert_eq!(redact_secrets("Bearer abc.def rest"), "Bearer *** rest");
+        assert_eq!(redact_secrets(&format!("key {}", "a".repeat(64))), "key ***");
+        assert_eq!(redact_secrets("commit a0c009c ok"), "commit a0c009c ok");
+    }
 }

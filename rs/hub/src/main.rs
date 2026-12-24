@@ -252,7 +252,7 @@ async fn run() -> Result<()> {
     let deps = Arc::new(web::WebDeps { cfg: cfg.clone(), cfg_path: cfg_path.clone(), token: web_token.clone(), hub: hub.clone(), sessions: sessions.clone(), browse: browse.clone(), started_at, public_dir: root.join("public"), sites: sites_out, updater: updater.clone(), ext: ext.clone(), port: listen_port.clone() });
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
     (log)(format!("config: {}", cfg_path.display()));
-    (log)(format!("web console: http://127.0.0.1:{port}/#token={web_token}"));
+    (log)(format!("web console: http://127.0.0.1:{port}/ (token 不入日志，从托盘复制 URL)"));
     web::serve(deps, addr, log.clone()).await
 }
 
