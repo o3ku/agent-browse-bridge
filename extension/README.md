@@ -27,7 +27,22 @@ navigate/reload、status。
 `upload`。debugger 按需 attach，空闲 `policy.debuggerIdleDetachMs`
 （默认 8 s，含 eval 在内的任何请求重置计时）后 detach，状态经 `attach`
 事件上报；DevTools 占用 claim 页时这些方法回 `debugger_busy`，关闭
-DevTools 后重试（eval 不受影响）。页面事件观察器是阶段 4。
+DevTools 后重试（eval 不受影响）。
+阶段 4（页面事件观察器）：MAIN 世界观察器（`src/page-observer.js`，
+指纹门控 + 200 ms 合并，源自已移除 CDP 驱动的 OBSERVER_JS；另观察
+`aria-label`/`disabled` 属性变化，Send→Stop、ask 启用不漏报）经 ISOLATED
+桥（`src/page-bridge.js`）把 `page` 事件（transcript/activity/navigated，
+只报「变了」不带内容）送到 SW 转发 hub。观察器由 SW 程序化注入、**只进
+claim tab**（非 manifest content script，非 claim 页不注入），文档导航
+提交后重注入，claim 结束时停止；注入/停止按 tab 串行，SW 每代的
+generation token 种入两世界，新代替换扩展重载后的孤儿桥/观察器（继承
+指纹基线，事件不断流）且注入后校验两世界确实装上。SW 侧对 `page`
+事件限流合并（200 ms 窗口，伪造 postMessage 洪泛不钉 SW/hub）。信任层级
+说明：MAIN 世界与页面脚本同级，页面脚本可以伪造 page 事件、也可以发
+`__abPageObserverStop` 停掉观察器——两者都只是自损这条提示通道（hub
+收到事件只重读状态、轮询校准兜底），不构成越权；
+SW/hub 离线时事件直接丢弃不排队，hub 轮询校准兜底。注入状态见
+`status.observerSites`（注入失败不假报）。
 
 ## 测试
 
@@ -37,4 +52,5 @@ node extension/test/mock-hub.mjs
 
 mock hub 按协议模拟 hub 侧（握手、令牌绑定、同令牌顶旧 4001、ping、
 请求关联），扩展核心逻辑（`src/connection.js`、`src/tabs.js`、`src/debugger.js`）与 chrome
-API 解耦，在 node 下直接跑一致性测试。
+API 解耦，在 node 下直接跑一致性测试；观察器/桥脚本以 node:vm + fake DOM
+跑真实文件。
