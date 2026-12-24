@@ -534,6 +534,14 @@ fn dirs_home() -> std::path::PathBuf {
 
 /// One extension request from the driver: by tab id (`close_tab`) or by the (browser, family) owning the tab.
 async fn ext_send(ext: &Arc<crate::ext::ExtRegistry>, on_tab: Option<i64>, browser: &str, family: &str, method: &'static str, params: &Value, deadline: Instant) -> std::result::Result<Value, crate::ext::ExtError> {
+    // Upload is a sequence on a LAN browser (chunked content, §4) and one
+    // path call on a loopback one; the registry decides by peer address.
+    if method == "upload" && on_tab.is_none() {
+        let files: Vec<String> = params.get("files").and_then(|f| f.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        let selector = params.get("selector").and_then(|x| x.as_str()).unwrap_or("input[type=file]");
+        return ext.upload(browser, family, &files, selector, deadline).await;
+    }
     match on_tab {
         Some(tab_id) => ext.call_on_tab(tab_id, method, params.clone(), deadline).await,
         None => ext.call(browser, family, method, params.clone(), deadline).await,

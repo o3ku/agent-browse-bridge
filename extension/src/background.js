@@ -4,17 +4,23 @@
 import { HubConnection } from './connection.js';
 import { TabManager } from './tabs.js';
 import { createChromeAdapter } from './chrome-adapter.js';
-import { DEFAULT_HUB_URL, EXT_VERSION } from './protocol.js';
+import { DEFAULT_HUB_URL, EXT_VERSION, detectBrowserKind, hostOfHubUrl } from './protocol.js';
 
 const log = (msg) => console.log(`[agent-bridge] ${msg}`);
 
+// Auto-pairing (protocol §2.1): no token yet is a normal state — the
+// connection sends pair_request to the stored hub address (default
+// ws://127.0.0.1:3220/api/ext, or the last address that paired) and the hub
+// console confirms. `paused` is the options page's explicit 断开.
 async function getConfig() {
-  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId']);
-  if (!stored.token || !stored.browserId) return null;
+  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId', 'pairedHost', 'paused']);
   return {
     hubUrl: stored.hubUrl || DEFAULT_HUB_URL,
-    token: stored.token,
-    browserId: stored.browserId,
+    token: stored.token || null,
+    browserId: stored.browserId || null,
+    pairedHost: stored.pairedHost || null,
+    paused: !!stored.paused,
+    browserKind: detectBrowserKind(navigator.userAgent, navigator.userAgentData?.brands),
   };
 }
 
@@ -36,6 +42,19 @@ handlers.status = async () => {
 
 const connection = new HubConnection({
   getConfig,
+  savePairing: async ({ token, browserId, hubUrl, pairedHost }) => {
+    // pairedHost binds the token to this exact host:port (§10): a later
+    // address change clears the pairing instead of hello-ing it elsewhere.
+    await chrome.storage.local.set({
+      token, browserId,
+      ...(hubUrl ? { hubUrl } : {}),
+      pairedHost: pairedHost || hostOfHubUrl(hubUrl),
+    });
+  },
+  clearPairing: async () => {
+    await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
+  },
+  onDisconnected: () => { tabs.abortAllUploads().catch((e) => log(e.message)); },
   createSocket: (url) => new WebSocket(url),
   handlers,
   log,
@@ -94,12 +113,17 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 chrome.alarms.create('agent-bridge-keepalive', { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'agent-bridge-keepalive') connection.ensureConnected();
+  if (alarm.name === 'agent-bridge-keepalive') {
+    connection.ensureConnected();
+    // Sweep expired cross-machine upload assemblies out of pages (§4):
+    // hub crash / SW restart must not leave up to 64 MiB sitting in a page.
+    tabs.sweepUploads().catch((e) => log(e.message));
+  }
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.hubUrl || changes.token || changes.browserId) {
+  if (changes.hubUrl || changes.token || changes.browserId || changes.pairedHost || changes.paused) {
     connection.restart().catch((e) => log(e.message));
   }
 });

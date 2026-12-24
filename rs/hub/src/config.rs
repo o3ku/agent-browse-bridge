@@ -107,9 +107,9 @@ pub struct RemoteNodeCfg {
     pub last_seen: Option<i64>,
 }
 
-/// Pairing tokens for the dedicated extension (issue #4, docs/ext-protocol.md §10). The console generates a
-/// token and shows a `#pair=<key>` link; the extension's options page stores it. The key never leaves
-/// config.yaml in plaintext through GET /api/config (masked like every credential).
+/// Pairing tokens for the dedicated extension (issue #4, docs/ext-protocol.md §2.1/§10). A token is minted
+/// when the console confirms an auto-pair request and delivered over the extension's own connection; the key
+/// never appears in any HTTP response and is masked in GET /api/config like every credential.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ExtensionCfg {
@@ -124,9 +124,26 @@ pub struct ExtTokenCfg {
     /// 32 random bytes, hex. Masked in GET /api/config like every other credential.
     pub key: String,
     pub created_at: i64,
-    /// The browser label (options page 标签, e.g. `vivaldi-dell`) that first used this token; set by the hub
-    /// on first hello and enforced from then on (protocol §2.5).
+    /// The node name (e.g. `vivaldi-dell`) this token is bound to: set at pair approval (or on first hello
+    /// for tokens from the old pairing-link flow) and enforced from then on (protocol §2.5).
     pub browser: Option<String>,
+}
+
+/// Bare browser product names that mean "this machine's <product>" and expand to `<product>-<machine>`
+/// in `browser_id_for`. Anything else after `@` (or in `defaultBrowser`) is a complete browserId routed
+/// as-is — including names not in this list (`firefox`, `msedge`, a LAN node like `edge-5` or `c`).
+/// Keep in sync with the extension's `detectBrowserKind` and the hub's pair_request kind whitelist.
+pub const BROWSER_PRODUCTS: &[&str] = &["edge", "chrome", "chromium", "vivaldi", "helium", "brave", "opera", "arc"];
+
+/// This machine's name for `<product>-<machine>` labels, sanitized to browserId characters
+/// (COMPUTERNAME, else HOSTNAME; non `[a-z0-9-]` becomes `-`, empty falls back to `pc`).
+/// One implementation for both `browser_id_for` and the pairing suggested name, so they agree
+/// even on hostnames containing `.`/`_`.
+pub fn machine_name() -> String {
+    let raw = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default().to_lowercase();
+    let clean: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
+    let clean = clean.trim_matches('-').to_string();
+    if clean.is_empty() { "pc".to_string() } else { clean.chars().take(48).collect() }
 }
 
 impl Config {
@@ -163,15 +180,22 @@ impl Config {
 }
 
 impl Config {
-    /// Relay browser id for a site: its own suffix, else `defaultBrowser`, else None (= relay default). The suffix
-    /// `name-this-computer` means the relay's `name-<COMPUTERNAME lowercase>`.
+    /// Browser id for a site: its own suffix, else `defaultBrowser`, else None (= relay default).
+    /// A suffix is a complete browserId and is used verbatim (`edge-5`, `c`, `edge-dell` — the
+    /// single-hub LAN case names remote browsers at pair confirmation, and those names must route
+    /// as-is). Only a bare browser product (`edge`, `vivaldi`, …) or the legacy `name-this-computer`
+    /// form means "this machine's <product>", and gets `-<COMPUTERNAME lowercase>` appended.
     pub fn browser_id_for(&self, site: &str) -> Option<String> {
         let raw = crate::types::browser_of(site).map(|b| b.to_string()).or_else(|| self.default_browser.clone())?;
-        let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default().to_lowercase();
-        // The relay names a browser `<product>-<machine>` (edge-dell, helium-dell). Config may give the product
-        // (`edge`, `helium-this-computer`) or the full id (`edge-dell`); only the former gets the host appended.
-        let name = raw.strip_suffix("-this-computer").unwrap_or(&raw).to_string();
-        Some(if name.ends_with(&format!("-{host}")) { name } else { format!("{name}-{host}") })
+        let host = machine_name();
+        if let Some(product) = raw.strip_suffix("-this-computer") {
+            return Some(format!("{product}-{host}"));
+        }
+        if BROWSER_PRODUCTS.contains(&raw.to_ascii_lowercase().as_str()) {
+            Some(format!("{}-{host}", raw.to_ascii_lowercase()))
+        } else {
+            Some(raw)
+        }
     }
 }
 
@@ -237,6 +261,11 @@ mod tests {
         // A full relay id (already ends in -<host>) is left alone; only a bare product gets the host appended.
         assert_eq!(c.browser_id_for(&format!("muse@edge-{host}")), Some(format!("edge-{host}")));
         assert_eq!(c.browser_id_for("muse@helium-this-computer"), Some(format!("helium-{host}")));
+        // Complete browserIds route verbatim (single hub + LAN extensions): a remote node named at
+        // pair confirmation must not gain this machine's name. Bare products still expand locally.
+        assert_eq!(c.browser_id_for("muse@edge-5"), Some("edge-5".to_string()));
+        assert_eq!(c.browser_id_for("muse@c"), Some("c".to_string()));
+        assert_eq!(c.browser_id_for("muse@vivaldi"), Some(format!("vivaldi-{host}")));
         assert_eq!(site_slug("muse@helium-this-computer"), "muse-helium-this-computer");
         assert_eq!(site_slug("hark"), "hark");
     }

@@ -8,6 +8,9 @@
   h1 { font-size: 18px; }
   label { display: block; margin: 16px 0 4px; font-weight: 600; }
   input { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #c9ccd1; border-radius: 8px; font: inherit; }
+  .row { display: flex; gap: 12px; }
+  .row .host { flex: 1; }
+  .row .port { width: 110px; }
   .hint { color: #65676b; font-size: 12px; margin-top: 4px; }
   button { margin-top: 16px; padding: 8px 16px; border: 0; border-radius: 8px; background: #1c1e21; color: #fff; font: inherit; cursor: pointer; }
   button.secondary { background: #e4e6eb; color: #1c1e21; margin-left: 8px; }
@@ -17,18 +20,18 @@
 </head>
 <body>
 <h1>Agent Bridge</h1>
-<p>把 hub 控制台生成的配对链接粘贴到这里，扩展会连接本机 hub 并驱动已登录的 muse.ai / hark.com 标签页。</p>
+<p>扩展会自动连接 hub 并请求配对，在 hub 控制台确认即可（设置 → 远程节点 → 专用扩展），无需粘贴任何链接。配对后驱动已登录的 muse.ai / hark.com 标签页。</p>
 
-<label for="pair">配对链接</label>
-<input id="pair" type="text" placeholder="http://127.0.0.1:3220/#pair=…" autocomplete="off" spellcheck="false">
-<div class="hint">链接里的密钥只保存在本机浏览器存储中；已配对时留空表示不更换密钥。</div>
+<label>hub 地址</label>
+<div class="row">
+  <div class="host"><input id="host" type="text" placeholder="127.0.0.1" autocomplete="off" spellcheck="false" aria-label="hub IP 或主机名"></div>
+  <div class="port"><input id="port" type="number" placeholder="3220" min="1" max="65535" aria-label="hub 端口"></div>
+</div>
+<div class="hint">默认本机 127.0.0.1:3220；hub 改过端口或在局域网另一台机器上时才需要改。<b>改地址 = 与旧 hub 断开、清除旧配对</b>，向新地址重新请求配对（令牌只对配对时的地址有效，不会发给新地址）。</div>
 
-<label for="browserId">浏览器标签（browserId）</label>
-<input id="browserId" type="text" placeholder="如 vivaldi-dell / edge-dell" autocomplete="off" spellcheck="false">
-<div class="hint">标签 + 主机名，须与 hub 配置里的站点浏览器一致；多个浏览器装扩展时每个标签必须不同。</div>
-
-<button id="save">保存并连接</button>
-<button id="reconnect" class="secondary">重新连接</button>
+<button id="save">保存地址</button>
+<button id="repair" class="secondary">重新配对</button>
+<button id="unpair" class="secondary">断开配对</button>
 <div id="error"></div>
 <div id="status">状态读取中…</div>
 

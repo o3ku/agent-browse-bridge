@@ -12,9 +12,14 @@ defaultBrowser: edge
 # 额外浏览器只需在 tabs 里写 站点@浏览器（如 muse@helium-this-computer），浏览器自己开着并配对扩展即可，
 # 没有单独的 browsers: 段。Firefox（BiDi 路线）已退役，只支持 Chromium 系浏览器 + Browse 扩展。
 # 页面驱动（issue #4）：默认 browse = Browse relay + 商店里的 Browse 扩展；extension = hub 自带的专用扩展
-# （extension/，load-unpacked），经 ws://127.0.0.1:<port>/api/ext 直连 hub，配对令牌由控制台「专用扩展」页
-# 生成并写进下面的 extension: 段（每浏览器一把，首次 hello 绑定浏览器标签，可吊销）。两边的 browser_id_for 规则
-# 相同：defaultBrowser / 站点@浏览器 后缀 + 本机名，如 vivaldi-dell——选项页的「浏览器标签」要填这个。
+# （extension/，load-unpacked），经 ws://127.0.0.1:<port>/api/ext 直连 hub：装好自动请求配对，控制台
+# 「专用扩展」卡片确认后 hub 下发令牌并写进下面的 extension: 段（每浏览器一把，绑定节点名，可吊销）。
+# 节点名默认 <浏览器>-<本机名>（如 vivaldi-dell），确认时可改；tabs 后缀写完整节点名原样路由
+# （如 muse@edge-5、muse@c），只有裸产品名展开为本机 <产品>-<机器名>。裸产品名白名单：
+# edge/chrome/chromium/vivaldi/helium/brave/opera/arc（含 defaultBrowser）；不在表里的裸名
+# （如 firefox、msedge）按完整节点名原样路由，不再展开。
+# 单 hub 跨机：其它机器只装扩展、options 页填本 hub 局域网 IP（本机需 web.host: 0.0.0.0 + 防火墙），
+# 不必每台跑 hub；跨机上传走分块内容传输，本机浏览器仍走路径直传。
 # driver: extension
 # extension:
 #   tokens:

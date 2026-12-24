@@ -36,7 +36,7 @@ pub struct WebDeps {
     pub updater: Arc<crate::update::Updater>,
     pub fed: Arc<Federate>,
     pub ext: Arc<ext::ExtRegistry>,
-    /// The port actually listened on (env override included); pairing links and config reloads use it.
+    /// The port actually listened on (env override included); the ext console card and config reloads use it.
     pub port: Arc<Mutex<u16>>,
 }
 
@@ -45,12 +45,13 @@ pub async fn serve(deps: Arc<WebDeps>, addr: SocketAddr, log: Arc<dyn Fn(String)
     let listener = TcpListener::bind(addr).await?;
     (log)(format!("web console listening on {addr}"));
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
         let d = deps.clone();
         tokio::spawn(async move {
             // with_upgrades: hyper 1.13 hands the 101's IO to the request's OnUpgrade only on this path (the
             // plain Connection answers an upgrade with "low level API in use"). /api/ext depends on it.
-            let _ = hyper::server::conn::http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(stream), service_fn(move |req| handle(req, d.clone()))).with_upgrades().await;
+            // `peer` rides along for the pending-pair card's source IP + pairing rate limits.
+            let _ = hyper::server::conn::http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(stream), service_fn(move |req| handle(req, d.clone(), peer))).with_upgrades().await;
         });
     }
 }
@@ -88,9 +89,10 @@ fn console_only_route(method: &Method, path: &str) -> bool {
         ("GET", "/api/config") | ("PUT", "/api/config")
         | ("POST", "/api/restart") | ("POST", "/api/update")
         | ("GET", "/api/fed/peers")
-        // Dedicated extension: pairing tokens + links. (The /api/ext WebSocket upgrade is matched earlier and
-        // authenticates by Origin + first-frame token, never by bearer.)
-        | ("GET", "/api/ext") | ("POST", "/api/ext/tokens") | ("POST", "/api/ext/tokens/revoke"))
+        // Dedicated extension: token list, pending pair requests + their approve/reject, revoke. (The
+        // /api/ext WebSocket upgrade is matched earlier and authenticates by Origin + first frame.)
+        | ("GET", "/api/ext") | ("POST", "/api/ext/pair/approve") | ("POST", "/api/ext/pair/reject")
+        | ("POST", "/api/ext/tokens/revoke"))
         || path.starts_with("/api/fed/access-keys") || path.starts_with("/api/fed/remotes")
 }
 
@@ -237,14 +239,14 @@ async fn read_body(req: Request<Incoming>) -> Result<Vec<u8>, ()> {
 
 type Boxed = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
-async fn handle(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Response<Boxed>, Infallible> {
-    match handle_inner(req, deps).await {
+async fn handle(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAddr) -> Result<Response<Boxed>, Infallible> {
+    match handle_inner(req, deps, peer).await {
         Ok(r) => Ok(r),
         Err(e) => Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()).map(|b| b.boxed())),
     }
 }
 
-async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Response<Boxed>, anyhow::Error> {
+async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAddr) -> Result<Response<Boxed>, anyhow::Error> {
     fn jresp(s: StatusCode, v: Value) -> Response<Boxed> { json_resp(s, v).map(|b| b.boxed()) }
     fn eresp(s: StatusCode, m: &str) -> Response<Boxed> { err_resp(s, m).map(|b| b.boxed()) }
     // (body uses j/e so every branch yields the same boxed body type)
@@ -276,20 +278,20 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Resp
         }
     }
 
-    // ---- dedicated extension (issue #4): WebSocket upgrade on /api/ext, console-only token management ----
+    // ---- dedicated extension (issue #4): WebSocket upgrade on /api/ext, console-only pairing ----
     // The upgrade carries no bearer token by design (a page's WebSocket cannot set headers): the Origin must be
-    // the extension's and the token arrives in the first frame (see ext::session).
+    // the extension's and the first frame is hello (token) or pair_request (see ext::session).
     if path == "/api/ext" || path.starts_with("/api/ext/") {
         if path == "/api/ext" && req.headers().get("sec-websocket-version").is_some() {
             let mut req = req;
             return Ok(match ext::ws_upgrade_response(&mut req) {
-                Ok((resp, ws_future)) => { let r = deps.ext.clone(); tokio::spawn(ext::session(r, ws_future)); resp.map(|b| b.boxed()) }
+                Ok((resp, ws_future)) => { let r = deps.ext.clone(); tokio::spawn(ext::session(r, ws_future, peer)); resp.map(|b| b.boxed()) }
                 Err((status, msg)) => eresp(status, msg),
             });
         }
         if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
-        // Tokens with links live only here (console token): /api/status, which a directed remote key may read,
-        // gets the token-free status_json (review of PR #6, must-fix 1).
+        // Token list + pending pair requests live only here (console token): /api/status, which a directed
+        // remote key may read, gets the token-free status_json (review of PR #6, must-fix 1).
         if method == Method::GET && path == "/api/ext" {
             // The pairing card shows where extension/ lives on THIS machine (next to the exe) so the user can
             // copy it into the browser's "Load unpacked" dialog; a missing folder is a 0.3.62->0.3.67 jump
@@ -301,11 +303,21 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Resp
             return Ok(jresp(StatusCode::OK, v));
         }
         let body = match read_body(req).await { Ok(b) => serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null), Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
-        if method == Method::POST && path == "/api/ext/tokens" {
-            let label = body["label"].as_str().unwrap_or("").trim().to_string();
-            return Ok(match deps.ext.create_token(&label) {
-                Ok(t) => jresp(StatusCode::OK, json!({ "id": t.id, "label": t.label, "key": t.key, "link": deps.ext.pair_link(&t.key), "createdAt": t.created_at })),
-                Err(e) => eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        // Auto-pairing decision (protocol §2.1): approve mints the token and delivers it over the waiting
+        // extension connection; the key itself never appears in any HTTP response.
+        if method == Method::POST && path == "/api/ext/pair/approve" {
+            let id = body["id"].as_str().unwrap_or("");
+            let name = body["name"].as_str().unwrap_or("");
+            return Ok(match deps.ext.approve_pair(id, name).await {
+                Ok(v) => jresp(StatusCode::OK, v),
+                Err((status, msg)) => eresp(status, &msg),
+            });
+        }
+        if method == Method::POST && path == "/api/ext/pair/reject" {
+            return Ok(if deps.ext.reject_pair(body["id"].as_str().unwrap_or("")) {
+                jresp(StatusCode::OK, json!({ "ok": true }))
+            } else {
+                eresp(StatusCode::NOT_FOUND, "配对请求不存在或已过期")
             });
         }
         if method == Method::POST && path == "/api/ext/tokens/revoke" {
@@ -1564,7 +1576,7 @@ mod remote_status_tests {
                           (Method::POST, "/api/fed/access-keys"), (Method::POST, "/api/fed/access-keys/revoke"),
                           (Method::POST, "/api/fed/access-keys/rotate"), (Method::POST, "/api/fed/remotes"),
                           (Method::POST, "/api/fed/remotes/addr"), (Method::POST, "/api/fed/remotes/remove"),
-                          (Method::GET, "/api/ext"), (Method::POST, "/api/ext/tokens"), (Method::POST, "/api/ext/tokens/revoke")] {
+                          (Method::GET, "/api/ext"), (Method::POST, "/api/ext/pair/approve"), (Method::POST, "/api/ext/pair/reject"), (Method::POST, "/api/ext/tokens/revoke")] {
             assert!(console_only_route(&m, path), "{m} {path} must be console-only");
         }
         // The grant: session surface + federation status/events/restricted update.

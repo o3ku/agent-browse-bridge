@@ -80,6 +80,16 @@ export class TabManager {
     await this.debugger.reconcile();
   }
 
+  // Cross-machine upload assembly cleanup (§4): alarm sweep of expired
+  // assemblies, and local abort of everything in flight on disconnect.
+  async sweepUploads() {
+    return this.debugger.sweepUploads();
+  }
+
+  async abortAllUploads() {
+    return this.debugger.abortAllUploads();
+  }
+
   // Marks and claims share storage.session's lifetime: after an SW restart
   // both are restored before prune/claim decisions, so a prune arriving
   // before the hub re-claims cannot close the previous claim page. The load
@@ -699,6 +709,28 @@ export class TabManager {
     return this.debugger.upload(params.site, tab.id, params);
   }
 
+  // Cross-machine upload (protocol §4): content arrives in chunks and is
+  // assembled in the page; same claimed-tab routing as upload.
+  async uploadBegin(params) {
+    const tab = await this.requireClaimedTab(params?.site);
+    return this.debugger.uploadBegin(params.site, tab.id, params);
+  }
+
+  async uploadChunk(params) {
+    const tab = await this.requireClaimedTab(params?.site);
+    return this.debugger.uploadChunk(params.site, tab.id, params);
+  }
+
+  async uploadCommit(params) {
+    const tab = await this.requireClaimedTab(params?.site);
+    return this.debugger.uploadCommit(params.site, tab.id, params);
+  }
+
+  async uploadAbort(params) {
+    const tab = await this.requireClaimedTab(params?.site);
+    return this.debugger.uploadAbort(params.site, tab.id, params);
+  }
+
   handlers() {
     const raw = {
       eval: (p) => this.eval(p),
@@ -709,6 +741,10 @@ export class TabManager {
       press: (p) => this.press(p),
       fill: (p) => this.fill(p),
       upload: (p) => this.upload(p),
+      upload_begin: (p) => this.uploadBegin(p),
+      upload_chunk: (p) => this.uploadChunk(p),
+      upload_commit: (p) => this.uploadCommit(p),
+      upload_abort: (p) => this.uploadAbort(p),
       status: () => this.status(),
       open: (p) => this.open(p),
       close: (p) => this.close(p),
