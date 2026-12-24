@@ -708,11 +708,44 @@ export class TabManager {
     }
     const tab = await this.requireClaimedTab(site);
     this.debugger.invalidateRefs(tab.id);
+    // SPA-first: clicking the page's own anchor for the target path lets the
+    // site router switch in place (what a sidebar click does) instead of a
+    // full document reload via tabs.update, which reboots the app and makes
+    // data loading visibly slow. Only an existing anchor qualifies — a
+    // synthetic anchor or bare pushState+popstate is not reliably routed
+    // (pushState changes the URL even when the router ignores it, which
+    // would fake landing). No anchor / no landing => full navigation,
+    // the last-resort path with the reload cost.
+    const spa = await this.trySpaNavigate(tab, url).catch(() => null);
+    if (spa) return { url: spa, via: 'spa' };
     const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
     await this.adapter.updateTab(tab.id, { url });
     const landed = await committed;
     const current = await this.adapter.getTab(tab.id);
-    return { url: landed || current?.url || url };
+    return { url: landed || current?.url || url, via: 'full' };
+  }
+
+  async trySpaNavigate(tab, url) {
+    const target = new URL(url);
+    const current = await this.adapter.getTab(tab.id);
+    if (!current?.url || new URL(current.url).origin !== target.origin) return null;
+    if (new URL(current.url).pathname === target.pathname) return current.url;
+    const expr = `(() => { const want = ${JSON.stringify(target.pathname)};
+      const a = [...document.querySelectorAll('a[href]')].find((x) => { try { return new URL(x.href).pathname === want; } catch { return false; } });
+      if (!a) return '';
+      a.click();
+      return a.href; })()`;
+    const outcome = await this.adapter.executeScript(tab.id, expr);
+    if (typeof outcome?.value !== 'string' || !outcome.value) return null;
+    // Router landing: poll the tab URL briefly (SPA route change is fast;
+    // a full reload here would mean the anchor was not router-intercepted,
+    // which still lands — via the document, accepted as landed).
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => this.timers.setTimeout(r, 100));
+      const t = await this.adapter.getTab(tab.id);
+      if (t?.url && new URL(t.url).pathname === target.pathname) return t.url;
+    }
+    return null;
   }
 
   async reload({ site }) {

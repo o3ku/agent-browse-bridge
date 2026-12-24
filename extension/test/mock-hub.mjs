@@ -585,7 +585,7 @@ await test('hello/welcome, tabs after connect, claim, eval, navigate, status', a
   );
   assert.deepEqual(
     await hub.request('vivaldi-dell', 'navigate', { site: 'muse', url: 'https://muse.ai/thread/2' }),
-    { url: 'https://muse.ai/thread/2' },
+    { url: 'https://muse.ai/thread/2', via: 'full' },
   );
   const status = await hub.request('vivaldi-dell', 'status');
   assert.deepEqual(status.attachedSites, []);
@@ -994,7 +994,29 @@ await test('navigate soft timeout returns current URL', async () => {
   const pending = tabs.navigate({ site: 'muse', url: 'https://muse.ai/thread/1#hash' });
   await flush();
   await timers.advance(5_000);
-  assert.deepEqual(await pending, { url: 'https://muse.ai/thread/1#hash' });
+  assert.deepEqual(await pending, { url: 'https://muse.ai/thread/1', via: 'spa' }); // same pathname: already there, no reload
+});
+
+await test('navigate prefers SPA anchor click over full reload', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{ id: 62, url: 'https://muse.ai/' }]);
+  adapter.timers = timers;
+  // Page has a router anchor for the target; clicking it routes in place.
+  adapter.evalImpl = async (tabId, expression) => {
+    if (expression.includes("querySelectorAll('a[href]')")) {
+      adapter.tabs.get(tabId).url = 'https://muse.ai/thread/9';
+      return 'https://muse.ai/thread/9';
+    }
+    return { tabId, expression };
+  };
+  const tabs = new TabManager(adapter, { sendEvent: () => true, timers });
+  await tabs.claim({ site: 'muse', tabId: 62 });
+  const updatesBefore = adapter.updateCalls.length;
+  const pending = tabs.navigate({ site: 'muse', url: 'https://muse.ai/thread/9' });
+  await flush();
+  await timers.advance(200);
+  assert.deepEqual(await pending, { url: 'https://muse.ai/thread/9', via: 'spa' });
+  assert.equal(adapter.updateCalls.length, updatesBefore, 'no tabs.update full reload');
 });
 
 await test('dispatch timeout, oversized outbound, proto_mismatch slow retry', async () => {
