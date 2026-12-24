@@ -1253,6 +1253,22 @@ impl ExtRegistry {
                         conn.claims.lock().remove(family);
                         conn.claim_tab.lock().remove(family);
                     }
+                } else if change == "activated" {
+                    // User manually focused another tab of this site: take it
+                    // over as the claim (one claim per site; manual focus wins
+                    // over last-url/marked priority in allocate_claims).
+                    let tab_id = tab_id_of(params.get("tabId")).filter(|id| *id > 0);
+                    if let Some(tab_id) = tab_id {
+                        if host_in_url(&url, family_host(family).unwrap_or("")) && conn.claim_tab.lock().get(family) != Some(&tab_id) {
+                            conn.claims.lock().insert(family.to_string(), url.clone());
+                            conn.claim_tab.lock().insert(family.to_string(), tab_id);
+                            self.last_urls.lock().entry(conn.browser_id.to_string()).or_default().insert(family.to_string(), url.clone());
+                            let (reg, c2, fam) = (self.clone(), conn.clone(), family.to_string());
+                            conn.spawn_call("claim", json!({ "site": family, "tabId": tab_id }), move |r| {
+                                reg.claim_done(&c2, &fam, "claim", Some(tab_id), r);
+                            });
+                        }
+                    }
                 } else if change == "closed" {
                     // The extension also reports `closed` when a claim is switched to another tab: only drop our
                     // bookkeeping when the closed tab is the one we believe claimed (PR #5 dropClaim).
@@ -1268,7 +1284,7 @@ impl ExtRegistry {
                 }
                 *self.status_cache.lock() = None;
                 if let Some(bus) = &self.bus {
-                    if let Some(site) = self.site_key_for(&conn.browser_id, family) { bus.page_event(&site, if change == "navigated" { "navigated" } else { "activity" }); }
+                    if let Some(site) = self.site_key_for(&conn.browser_id, family) { bus.page_event(&site, if change == "navigated" || change == "activated" { "navigated" } else { "activity" }); }
                 }
             }
             "page" => {

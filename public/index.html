@@ -2676,7 +2676,19 @@
         connect[key] = setTimeout(() => { connect[key] = null; connect[key + 'At'] = Date.now(); run(); }, ms - since);
       };
       if (selected && e.site === selected.site) {
-        gated('pageTimer', 250, () => { if (selected && e.site === selected.site) { readTx(); loadStatus(); } });
+        gated('pageTimer', 250, async () => {
+          if (!selected || e.site !== selected.site) return;
+          await loadStatus();
+          // Browser-side chat switch syncs to the console: if the page now
+          // shows another conversation and we are not awaiting a reply here,
+          // follow it instead of showing B under A's name.
+          const cur = status?.current?.[e.site];
+          if (cur?.name && selected && e.site === selected.site && cur.name !== selected.name && !awaiting.has(chatKeyOf(selected))) {
+            selectTask({ site: e.site, name: cur.name, url: cur.url || '' });
+            return;
+          }
+          readTx();
+        });
       } else {
         // Another site/tab changed: refresh status dots, throttled.
         gated('pageStatusTimer', 1000, () => loadStatus());

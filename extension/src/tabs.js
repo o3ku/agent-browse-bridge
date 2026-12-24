@@ -441,6 +441,21 @@ export class TabManager {
     this.scheduleTabs();
   }
 
+  // User manually focused a muse/hark tab that is not the claim: tell the
+  // hub so it can take over that tab (multi-tab semantics: one claim per
+  // site, manual focus wins). Claim tab activation is a no-op.
+  async onTabActivated(tabId) {
+    this.scheduleTabs();
+    try {
+      const tab = await this.adapter.getTab(tabId);
+      const site = tab?.url ? siteForUrl(tab.url) : null;
+      if (!site) return;
+      await this.loadState();
+      if (this.claims.get(site) === tabId) return;
+      this.sendEvent('tab', { site, tabId, change: 'activated', url: tab.url });
+    } catch { /* tab gone mid-activation */ }
+  }
+
   async onTabNavigated(tabId, url, { sameDocument = false } = {}) {
     // tabs.onUpdated and webNavigation.onCommitted both report the same
     // document navigation; emit one `tab` event for it.

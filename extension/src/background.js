@@ -134,7 +134,7 @@ chrome.tabs.onCreated.addListener(() => tabs.scheduleTabs());
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabs.onTabRemoved(tabId).catch((e) => log(e.message));
 });
-chrome.tabs.onActivated.addListener(() => tabs.scheduleTabs());
+chrome.tabs.onActivated.addListener((info) => { tabs.onTabActivated(info.tabId).catch((e) => log(e.message)); });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.status === 'complete') {
     if (changeInfo.url) {
