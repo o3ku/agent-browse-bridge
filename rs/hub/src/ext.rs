@@ -356,7 +356,7 @@ impl ExtRegistry {
             register_lock: tokio::sync::Mutex::new(()), persist_lock: parking_lot::Mutex::new(()),
             conns: Mutex::new(HashMap::new()), sites: Mutex::new(Vec::new()), last_urls: Mutex::new(HashMap::new()),
             status_cache: Arc::default(), generation: AtomicU64::new(1), ping_interval: Mutex::new(Duration::from_millis(PING_INTERVAL_MS)),
-            pending_pairs: Mutex::new(Vec::new()), pair_attempts: Mutex::new(HashMap::new()), pair_ttl: Mutex::new(PAIR_TTL), pair_ack_timeout: Mutex::new(Duration::from_secs(3)),
+            pending_pairs: Mutex::new(Vec::new()), pair_attempts: Mutex::new(HashMap::new()), pair_ttl: Mutex::new(PAIR_TTL), pair_ack_timeout: Mutex::new(Duration::from_secs(8)),
         })
     }
 
@@ -582,10 +582,50 @@ impl ExtRegistry {
             } };
             (pending, tok, provision)
         };
-        let (ack_tx, ack_rx) = oneshot::channel();
-        let sent = pending.tx.send(PairDecision::Approved { token: tok.key.clone(), browser: name.clone(), ack: ack_tx }).is_ok();
-        let ack_budget = *self.pair_ack_timeout.lock() + Duration::from_secs(3);
-        let delivered = sent && matches!(tokio::time::timeout(ack_budget, ack_rx).await, Ok(Ok(true)));
+        // Deliver, retrying across a reconnect: cross-host, the extension SW
+        // may be asleep / the socket half-open at confirm time, so the first
+        // pair_result can vanish without pair_ack. Reinsert the card (same
+        // requestId) and wait for the extension to rebind, then resend the
+        // SAME token; only roll back if it never comes back.
+        let mut pending = pending;
+        let mut delivered = false;
+        for attempt in 0..3 {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            let sent = pending.tx.send(PairDecision::Approved { token: tok.key.clone(), browser: name.clone(), ack: ack_tx }).is_ok();
+            let ack_budget = *self.pair_ack_timeout.lock() + Duration::from_secs(3);
+            delivered = sent && matches!(tokio::time::timeout(ack_budget, ack_rx).await, Ok(Ok(true)));
+            if delivered || attempt == 2 { break; }
+            if self.conns.lock().contains_key(&name) { delivered = true; break; } // stored it, ack lost, already hello-ed
+            (self.log)(format!("ext: 配对令牌第 {} 次下发未确认（{}，来源 {}），等扩展重连重绑后重试", attempt + 1, name, pending.source_ip));
+            let (dead_tx, dead_rx) = tokio::sync::mpsc::unbounded_channel::<PairDecision>();
+            drop(dead_rx);
+            pending.tx = dead_tx;
+            pending.expires_at = Instant::now() + Duration::from_secs(180);
+            self.pending_pairs.lock().push(PendingPair {
+                id: pending.id.clone(), request_id: pending.request_id.clone(), browser_kind: pending.browser_kind.clone(),
+                ext_version: pending.ext_version.clone(), source_ip: pending.source_ip,
+                suggested_name: pending.suggested_name.clone(), created_at_ms: pending.created_at_ms,
+                expires_at: pending.expires_at, tx: pending.tx.clone(),
+            });
+            let mut rebound = false;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if self.conns.lock().contains_key(&name) { delivered = true; rebound = true; break; }
+                let live = {
+                    let mut pairs = self.pending_pairs.lock();
+                    match pairs.iter().position(|x| x.id == pending.id && !x.tx.is_closed()) {
+                        Some(pos) => Some(pairs.remove(pos)),
+                        None => None,
+                    }
+                };
+                if let Some(p2) = live { pending = p2; rebound = true; break; }
+            }
+            if delivered { break; }
+            if !rebound {
+                self.pending_pairs.lock().retain(|x| x.id != pending.id);
+                break;
+            }
+        }
         if !delivered {
             // The extension never stored the token (socket died, or no pair_ack
             // after persisting): unbind the name again and undo the auto tabs/driver
