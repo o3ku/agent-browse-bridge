@@ -635,7 +635,7 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
                 Ok((text, Some(structured)))
             }
             "status" => {
-                let s = status(deps.clone(), false).await;
+                let s = status(deps.clone()).await;
                 let subset = json!({
                     "activity": s["activity"], "authRequired": s["authRequired"], "lastPing": s["lastPing"],
                     "heartbeatSeconds": s["heartbeatSeconds"], "current": s["current"], "caps": s["caps"],
