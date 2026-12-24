@@ -70,6 +70,9 @@ pub struct Browse {
     stuck_since: Arc<Mutex<HashMap<String, Instant>>>,
     /// Last real (non-heartbeat) relay call per tab; the page heartbeat skips tabs used recently.
     last_call: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Last SUCCESSFUL call per tab: a tab that answered seconds ago needs
+    /// no wake ping / layout probe / ensure_tab round trip on switch.
+    last_ok: Arc<Mutex<HashMap<String, Instant>>>,
     /// Relay status cache (5 s): the console polls /api/status every 2 s, relay state changes rarely.
     status_cache: Arc<Mutex<Option<(Instant, Value)>>>,
     starting: Arc<AsyncMutex<()>>,
@@ -111,6 +114,7 @@ impl Browse {
             default_browser: Arc::default(),
             stuck_since: Arc::default(),
             last_call: Arc::default(),
+            last_ok: Arc::default(),
             status_cache: Arc::default(),
             starting: Arc::default(),
             starting_at: Arc::default(),
@@ -128,6 +132,11 @@ impl Browse {
 
     /// When the tab last had a real (non-heartbeat) relay call, if ever in this process.
     pub fn last_call(&self, tab: &str) -> Option<Instant> { self.last_call.lock().get(tab).copied() }
+
+    /// Tab answered a call within `secs`: switch fast path may skip probes.
+    pub fn recently_ok(&self, tab: &str, secs: u64) -> bool {
+        self.last_ok.lock().get(tab).is_some_and(|t| t.elapsed() < Duration::from_secs(secs))
+    }
 
     /// One call at a time per tab; retries "busy"; re-spawns the relay when it is down; recovers a stuck tab.
     pub async fn call(&self, name: &str, args: Value, timeout_ms: u64) -> Result<Value> {
@@ -175,6 +184,7 @@ impl Browse {
             Ok(v) => {
                 if !tab.is_empty() {
                     self.stuck_since.lock().remove(&tab);
+                    self.last_ok.lock().insert(tab.clone(), Instant::now());
                 }
                 if let Some(f) = &self.on_call {
                     f(name, t0.elapsed().as_millis() as u64, true, None);
@@ -455,6 +465,22 @@ impl Browse {
     pub fn deferred_prune_count(&self) -> usize { self.deferred_prunes.lock().len() }
 
     pub async fn ensure_tab(&self, opts: TabOpts) -> Result<Value> {
+        // Fast path: extension claim live and tab answered recently — the
+        // open/claim round trip would only re-confirm what we just used.
+        // A stale claim surfaces as not_claimed on the next call, which
+        // reallocates and retries (ext_call).
+        if let Some(ext) = &self.ext {
+            if self.recently_ok(&opts.id, 30) {
+                if let (Some(browser), Some(family)) = (&opts.browser, family_for_url(&opts.url)) {
+                    if ext.claimed_tab(browser, family).is_some() {
+                        self.tab_opts.lock().insert(opts.id.clone(), opts.clone());
+                        self.tab_browser.lock().insert(opts.id.clone(), browser.clone());
+                        self.tab_family.lock().insert(opts.id.clone(), family.to_string());
+                        return Ok(json!({ "claimed": true, "fastPath": true }));
+                    }
+                }
+            }
+        }
         self.tab_opts.lock().insert(opts.id.clone(), opts.clone());
         if let Some(b) = &opts.browser {
             self.tab_browser.lock().insert(opts.id.clone(), b.clone());
@@ -646,7 +672,7 @@ impl Browse {
         match r {
             Ok(v) => {
                 self.trace(name, t0, true, None);
-                if !tab.is_empty() { self.stuck_since.lock().remove(&tab); }
+                if !tab.is_empty() { self.stuck_since.lock().remove(&tab); self.last_ok.lock().insert(tab.clone(), Instant::now()); }
                 // `Browse::snapshot()` reads the outline as a string; the protocol wraps it as {outline}.
                 // A reply without one is a protocol violation, not an empty page: say so instead of
                 // handing the adapters a silent empty outline to misread as "nothing on the page".

@@ -654,20 +654,52 @@ export class TabManager {
 
   // ---- eval / navigate / reload / status (protocol §4) ----
 
-  async eval({ site, expression }) {
+  async eval({ site, expression }, context) {
     if (typeof expression !== 'string' || !expression) {
       throw new ExtError('invalid_params', 'eval requires expression');
     }
     const tab = await this.requireClaimedTab(site);
     let outcome;
     try {
-      outcome = await this.adapter.executeScript(tab.id, expression);
+      outcome = await this.raceEval(tab.id, this.adapter.executeScript(tab.id, expression), context);
     } catch (e) {
       if (e?.via) this.evalVia[site] = e.via;
       throw classifyEvalFailure(e);
     }
     if (outcome?.via) this.evalVia[site] = outcome.via;
     return { value: serializeEvalResult(outcome?.value) };
+  }
+
+  // An eval whose page navigates mid-flight (chat switch, reload, discard)
+  // may never settle: the nonce path awaits a resolve in the destroyed
+  // context, and executeScript itself can hang on a discarded tab. Race it
+  // against navigation (500 ms grace for click-evals that return as the SPA
+  // route changes) and the dispatch abort signal, so one hung eval cannot
+  // stall the site queue for the full method cap.
+  raceEval(tabId, promise, context) {
+    return new Promise((resolve, reject) => {
+      let done = false, grace = null, unsub = null;
+      const finish = (fn, v) => {
+        if (done) return; done = true;
+        if (grace) clearTimeout(grace);
+        if (unsub) { try { unsub(); } catch { /* ignore */ } }
+        fn(v);
+      };
+      promise.then((v) => finish(resolve, v), (e) => finish(reject, e));
+      if (typeof this.adapter.onNavigate === 'function') {
+        unsub = this.adapter.onNavigate(tabId, () => {
+          if (grace || done) return;
+          grace = setTimeout(() => finish(reject,
+            new ExtError('internal', 'eval interrupted by navigation (target closed)')), 500);
+        });
+      }
+      const signal = context?.signal;
+      if (signal) {
+        if (signal.aborted) finish(reject, new ExtError('timeout', 'eval abandoned by hub deadline'));
+        else signal.addEventListener?.('abort', () =>
+          finish(reject, new ExtError('timeout', 'eval abandoned by hub deadline')), { once: true });
+      }
+    });
   }
 
   async navigate({ site, url }) {
@@ -761,7 +793,7 @@ export class TabManager {
 
   handlers() {
     const raw = {
-      eval: (p) => this.eval(p),
+      eval: (p, c) => this.eval(p, c),
       navigate: (p) => this.navigate(p),
       reload: (p) => this.reload(p),
       snapshot: (p) => this.snapshot(p),
@@ -781,19 +813,32 @@ export class TabManager {
       release: (p) => this.release(p),
       prune: (p) => this.prune(p),
     };
-    // Idle detach counts *any* request for the tab, eval included (§6):
-    // every site-scoped handler resets that site's idle timer and holds
-    // the attach while it runs.
+    // Page methods for one site run one at a time (the hub serializes per
+    // tab, but after a hub deadline it moves on while the old handler may
+    // still be running here — without this queue, hung evals pile up on
+    // the page). A request abandoned while queued never runs.
+    const QUEUED = new Set(['eval', 'navigate', 'reload', 'snapshot', 'click', 'press', 'fill',
+      'upload', 'upload_begin', 'upload_chunk', 'upload_commit', 'upload_abort']);
+    this.siteQueues = this.siteQueues || new Map();
     const wrapped = {};
     for (const [method, handler] of Object.entries(raw)) {
-      wrapped[method] = async (params) => {
+      wrapped[method] = async (params, context) => {
         const site = params?.site;
-        const request = this.debugger.beginRequest(site);
-        try {
-          return await handler(params);
-        } finally {
-          this.debugger.endRequest(request);
-        }
+        const run = async () => {
+          if (context?.abandoned) throw new ExtError('timeout', `${method} abandoned while queued`);
+          // Idle detach counts *any* request for the tab, eval included (§6).
+          const request = this.debugger.beginRequest(site);
+          try {
+            return await handler(params, context);
+          } finally {
+            this.debugger.endRequest(request);
+          }
+        };
+        if (!QUEUED.has(method) || !site) return run();
+        const prev = this.siteQueues.get(site) || Promise.resolve();
+        const next = prev.then(run, run);
+        this.siteQueues.set(site, next.catch(() => {}));
+        return next;
       };
     }
     return wrapped;

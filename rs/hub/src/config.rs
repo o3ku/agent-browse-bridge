@@ -66,10 +66,8 @@ pub struct WebCfg {
     /// GitHub token with repo read scope: lets the update check/download work on a private repository.
     #[serde(rename = "releaseToken")]
     pub release_token: Option<String>,
-    /// owner/repo for self-update releases (default o3ku/agent-browse-bridge). Fork installs set this
-    /// to the fork so the 6 h check + console update button follow the fork's releases.
-    #[serde(rename = "releaseRepo")]
-    pub release_repo: Option<String>,
+    // No `releaseRepo`: self-update is fixed to o3ku/agent-browse-bridge.
+    // An old config's `web.releaseRepo` is ignored + warned about.
 }
 
 /// Pairing tokens for the dedicated extension (issue #4, docs/ext-protocol.md §2.1/§10). A token is minted
@@ -240,6 +238,9 @@ pub fn dead_key_warnings(text: &str) -> Vec<String> {
     let mut out: Vec<String> = DEAD.iter().filter(|(k, _)| has(&root, k)).map(|(k, why)| format!("config: `{k}:` 未移植/不生效，已忽略（{why}），可从 config.yaml 删除")).collect();
     if let Some(serde_yaml::Value::Mapping(web)) = root.get("web") {
         if has(web, "enabled") { out.push("config: `web.enabled` 不生效，已忽略（控制台总是启动），可从 config.yaml 删除".to_string()); }
+        if web.get("releaseRepo").and_then(|v| v.as_str()).is_some_and(|x| !x.trim().is_empty()) {
+            out.push("config: `web.releaseRepo` 不生效，已忽略（自更新固定 o3ku/agent-browse-bridge），可从 config.yaml 删除".to_string());
+        }
     }
     out
 }
@@ -364,14 +365,14 @@ mod tests {
              defaultTask:\n  site: hark\n  name: Main chat\n\
              channels:\n  console:\n    enabled: true\n  feishu:\n    enabled: false\n    appId: cli_xxx\n    appSecret: xxx\n\
              notify:\n  enabled: true\n  pollMs: 20000\n\
-             web:\n  enabled: false\n  port: 3220\n\
+             web:\n  enabled: false\n  releaseRepo: iiwu/agent-browse-bridge\n  port: 3220\n\
              someFutureKey: true\n";
         let c: Config = serde_yaml::from_str(text).expect("old config still parses");
         assert_eq!(c.sites(), vec!["hark".to_string()]);
         assert_eq!(c.web.as_ref().and_then(|w| w.port), Some(3220));
         let w = dead_key_warnings(text);
-        assert_eq!(w.len(), 8, "one warning per dead key: {w:?}");
-        for key in ["browsers", "channels", "notify", "defaultTask", "web.enabled", "cdp", "remoteAccess", "remotes"] {
+        assert_eq!(w.len(), 9, "one warning per dead key: {w:?}");
+        for key in ["browsers", "channels", "notify", "defaultTask", "web.enabled", "web.releaseRepo", "cdp", "remoteAccess", "remotes"] {
             assert!(w.iter().any(|m| m.contains(key) && m.contains("不生效")), "warning for {key}: {w:?}");
         }
         // `driver:` is live again (browse | extension); the removed CDP value warns separately instead of being dead.

@@ -79,10 +79,11 @@ pub const SOCKET_CAP_BYTES: usize = 64 * 1024 * 1024;
 /// Extension-side execution caps (protocol §4). The hub's own deadline is the caller's, clamped to these.
 pub fn ext_cap_ms(method: &str) -> u64 {
     match method {
-        // Eval is read-mostly page JS (activity/list/probe/transcript): 30 s is
-        // already generous, and a 120 s cap let one hung page stall polling
-        // for two minutes. Uploads keep the long budget.
-        "eval" => 30_000,
+        // Eval cap is only a ceiling: the caller's deadline (30 s for
+        // read-mostly page JS, 120 s for download phases) governs, and is
+        // sent to the extension as deadlineMs so its dispatch timer matches
+        // instead of firing at a fixed 120 s long after the hub gave up.
+        "eval" => 120_000,
         "upload" | "upload_commit" => 120_000,
         "upload_begin" | "upload_chunk" => 30_000,
         "snapshot" | "click" | "fill" => 60_000,
@@ -255,7 +256,7 @@ impl Conn {
         let id = format!("h-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id.clone(), tx);
-        match self.send_text(&json!({ "id": id, "method": method, "params": params }).to_string()) {
+        match self.send_text(&json!({ "id": id, "method": method, "params": params, "deadlineMs": budget_ms }).to_string()) {
             Ok(()) => {}
             Err(SendRefused::TooLarge) => {
                 self.pending.lock().remove(&id);

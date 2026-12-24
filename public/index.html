@@ -186,7 +186,7 @@
   .taskmenu button:hover { background:var(--panel2); }
   .taskmenu button.danger { color:var(--err); }
   .taskmenu button:disabled { color:var(--mut); cursor:default; }
-  .dlg-back { position:fixed; inset:0; z-index:70; background:rgba(0,0,0,.35); display:flex; align-items:center; justify-content:center; }
+  .dlg-back { position:fixed; inset:0; z-index:100; /* above .set-back (90): rename-node dialog opens from inside settings */ background:rgba(0,0,0,.35); display:flex; align-items:center; justify-content:center; }
   .dlg { background:var(--panel); border:1px solid var(--line); border-radius:14px; box-shadow:var(--sh); width:min(420px, 92vw); padding:18px 20px; }
   .dlg h3 { margin:0 0 8px; font-size:14.5px; }
   .dlg p { margin:0 0 12px; font-size:12.5px; color:var(--mut); line-height:1.5; }
@@ -206,6 +206,7 @@
   .taskitem.cur .st.off::after { content:''; position:absolute; left:-3px; top:3px; width:13px; height:1.5px; background:var(--panel); transform:rotate(-45deg); }
   @keyframes ab-pulse { 0%, 100% { opacity:1; } 50% { opacity:.35; } }
   @media (prefers-reduced-motion: reduce) { .taskitem.cur .st.busy { animation:none; } }
+  .taskitem .curmark { flex:0 0 auto; color:#f37a1f; font-size:10px; line-height:1; }
   .sitegroup .curhint { padding:3px 8px; font-size:11.5px; color:var(--mut); }
   .sitegroup.blocked .title, .sitegroup.blocked .taskitem .n { color:var(--mut); }
   .sitegroup.blocked .taskitem.sel .n { color:var(--fg); }
@@ -425,7 +426,7 @@
   .palette .pitem.sel { background:var(--sel); box-shadow:inset 2px 0 0 var(--acc); }
   .palette .pempty { padding:18px; text-align:center; color:var(--mut); font-size:13px; }
   .palette .phint { padding:7px 14px; border-top:1px solid var(--line); font-size:11.5px; color:var(--mut); }
-  .lightbox { position:fixed; inset:0; z-index:90; background:rgba(0,0,0,.82); display:flex; align-items:center; justify-content:center; padding:24px; box-sizing:border-box; cursor:zoom-out; }
+  .lightbox { position:fixed; inset:0; z-index:110; background:rgba(0,0,0,.82); display:flex; align-items:center; justify-content:center; padding:24px; box-sizing:border-box; cursor:zoom-out; }
   .lightbox img { max-width:100%; max-height:100%; border-radius:8px; box-shadow:0 8px 40px rgba(0,0,0,.5); }
   .lightbox .lbx { position:absolute; top:14px; right:14px; width:36px; height:36px; border:0; border-radius:50%; background:rgba(255,255,255,.14); color:#fff; font-size:18px; cursor:pointer; }
   .dlg textarea { width:100%; box-sizing:border-box; font:inherit; font-size:13.5px; padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); margin-bottom:14px; min-height:76px; max-height:200px; resize:vertical; }
@@ -928,7 +929,6 @@
       <h3>站点</h3>
       <div id="sitePending" data-pairbox="sites"></div>
       <div id="siteList"><p class="hint">读取中…</p></div>
-      <p class="hint cfgpathline">配置文件 <code id="cfgpath"></code></p>
     </div>
     <div class="setsec" id="set-ext">
       <h2>专用扩展</h2>
@@ -944,6 +944,7 @@
         <a class="hint" id="aboutReleases" target="_blank" rel="noopener">发布说明</a>
         <span class="hint" id="aboutMsg"></span>
       </div>
+      <p class="hint cfgpathline">配置文件 <code id="cfgpath"></code></p>
     </div>
     </div>
    </div>
@@ -1102,6 +1103,12 @@
   let extInfo = null; // dedicated extension: { browsers, tokens, expectedOrigin, driver } from /api/ext
   let lastCurrentKey = '';
   const currentName = (site) => { const c = status?.current?.[site]; return c && c.name ? c.name : ''; };
+  const urlIdOf = (u) => (String(u || '').match(/\/(?:thread|project)\/([\w-]+)/) || [])[1] || '';
+  // The task the remote page currently shows (sidebar mark only; never drives tab selection).
+  const isPageCurrent = (site, task) => { const c = status?.current?.[site]; if (!c) return false;
+    const cid = urlIdOf(c.url), tid = urlIdOf(task.url);
+    if (cid && tid) return cid === tid;
+    return !!c.name && c.name === task.name; };
   // ---- tasks (site-centric navigation) ----
   let taskLists = {}; // actual sites only (from /api/tasks + status.sites); never invent hark/muse
   let restoreTask = (() => { try { const v = JSON.parse(localStorage.getItem(LS.chat) || 'null'); return v && v.site && v.name && v.site.split('@').length <= 2 ? v : null; } catch { return null; } })(); // { site, name }
@@ -1274,14 +1281,14 @@
   function renderChatTabs() {
     const bar = $('#chatTabs'); if (!bar) return;
     const key = JSON.stringify([pinnedTabs, selected && tabKeyOf(selected), [...tabUnread],
-      pinnedTabs.map((t) => currentName(t.site) === t.name ? agentStateOf(t.site).kind : 'offline')]);
+      pinnedTabs.map((t) => isPageCurrent(t.site, t) ? agentStateOf(t.site).kind : 'offline')]);
     if (bar.__key === key) return; bar.__key = key;
     bar.hidden = !pinnedTabs.length;
     if (!pinnedTabs.length) { bar.replaceChildren(); return; }
     bar.replaceChildren(...pinnedTabs.map((t) => {
       const active = !!selected && selected.site === t.site && selected.name === t.name;
       // Activity belongs to the task the page currently shows; only that tab gets the live state dot.
-      const live = currentName(t.site) === t.name;
+      const live = isPageCurrent(t.site, t);
       const ag = live ? agentStateOf(t.site) : { kind: 'offline', label: '页面当前显示该站点的其他会话' };
       const el = document.createElement('div');
       el.className = 'ctab' + (active ? ' active' : '') + (t.pinned ? ' pinned' : ''); el.role = 'tab'; el.setAttribute('aria-selected', String(active));
@@ -1439,17 +1446,17 @@
         g.querySelector('.title').appendChild(nb);
       }
       for (const task of shownTasks) {
-        const cur = currentName(site) === task.name;
+        const cur = isPageCurrent(site, task);
         const d = document.createElement('div'); d.className = 'taskitem' + (task.kind === 'main' ? ' main' : '') + (selected && selected.site === site && selected.name === task.name ? ' sel' : '') + (cur ? ' cur' : '');
         const act = cur ? ((status?.activity || {})[site] || null) : null;
         const state = !act ? 'idle' : act.blocked ? 'off' : act.awaiting ? 'await' : act.busy ? 'busy' : 'idle';
         const stateTitle = { idle: '页面正在显示这个任务（空闲）', busy: act?.text || '正在回复', await: act?.awaiting === 'choice' ? '等待你的选择' : '请求授权', off: '无法发送：' + (act?.blocked || '') }[state];
-        if (cur) d.title = stateTitle;
+        if (cur) d.title = '浏览器页面当前显示这个会话 · ' + stateTitle;
         const caps = (status?.caps || {})[site] || {};
         const canAny = task.kind !== 'main' && (caps.rename || caps.archive || caps.del);
         const ord = /^(.*) #(\d+)$/.exec(task.name);
         const shown = ord ? `${ord[1]} (${ord[2]})` : task.name;
-        d.innerHTML = `<span class="st ${state}"></span><span class="n" title="${esc(task.name)}">${esc(shown)}</span>`;
+        d.innerHTML = `<span class="st ${state}"></span><span class="n" title="${esc(task.name)}">${esc(shown)}</span>` + (cur ? '<span class="curmark" title="浏览器页面当前显示这个会话" aria-label="页面当前">▶</span>' : '');
         d.onclick = () => selectTask({ site, name: task.name, url: task.url });
         d.tabIndex = 0;
         d.onkeydown = (e) => { if (e.target === d && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); d.click(); } };
@@ -1467,9 +1474,9 @@
         g.appendChild(d);
       }
       const cn = currentName(site);
-      if (!t.loading && cn && !t.tasks.some((x) => x.name === cn || (x.url && x.url === status?.current?.[site]?.url))) {
+      if (!t.loading && cn && !t.tasks.some((x) => isPageCurrent(site, x))) {
         const e = document.createElement('div'); e.className = 'curhint'; e.title = cn;
-        e.textContent = cn.startsWith('https://') ? '当前页面未匹配到会话' : '页面当前显示：' + cn; g.appendChild(e);
+        e.textContent = cn.startsWith('https://') || /^[0-9a-f-]{36}$/i.test(cn) ? '▶ 页面当前会话未在列表中' : '▶ 页面当前显示：' + cn; g.appendChild(e);
       }
       if (t.error) { const e = document.createElement('div'); e.className = 'hint'; e.style.padding = '4px 8px'; e.textContent = t.error; g.appendChild(e); }
       list.appendChild(g);
@@ -1619,11 +1626,18 @@
     tx.prevH = convEl.scrollHeight; tx.prevTop = convEl.scrollTop;
     convEl.innerHTML = '';
     const col = document.createElement('div'); col.className = 'txcol';
-    if (!tx.showing || tx.opening) {
-      const b = document.createElement('div'); b.className = 'banner' + (tx.opening && tx.messages.length ? ' slim' : ''); b.innerHTML = tx.opening ? (tx.messages.length ? '<span>正在切换到最新内容…</span>' : '<span>正在让浏览器页面切换到这个任务…</span>') : `<span>浏览器页面当前显示的是该站的另一个任务。</span><button class="ghost sm">切回此任务</button>`;
-      const bb = b.querySelector('button'); if (bb) bb.onclick = () => selectTask(t); col.appendChild(b);
+    // One hint at a time: switching/loading > page-elsewhere > load-older > empty.
+    if (tx.opening) {
+      const b = document.createElement('div'); b.className = 'banner slim';
+      b.innerHTML = '<span>' + (tx.messages.length ? '正在切换，加载最新内容…' : '正在切换到这个会话…') + '</span>';
+      col.appendChild(b);
+    } else if (!tx.showing) {
+      const b = document.createElement('div'); b.className = 'banner slim';
+      b.innerHTML = '<span>浏览器当前显示其他会话（左侧栏 ▶ 为页面当前）。</span><button class="ghost sm">切回此会话</button>';
+      b.querySelector('button').onclick = () => selectTask(t); col.appendChild(b);
+    } else if (tx.hasMoreOlder && tx.messages.length) {
+      const lm = document.createElement('div'); lm.className = 'loadmore'; lm.textContent = tx.loading ? '加载更早的消息…' : '↑ 加载更早的消息'; lm.onclick = () => loadOlder(); col.appendChild(lm);
     }
-    if (tx.hasMoreOlder) { const lm = document.createElement('div'); lm.className = 'loadmore'; lm.textContent = tx.loading ? '加载更早的消息…' : '↑ 加载更早的消息'; lm.onclick = () => loadOlder(); col.appendChild(lm); }
     let lastDate = null, lastTime = null;
     const usedDom = new Map();
     const unreadIdx = tx.unreadAfter ? tx.messages.findIndex((x) => x.id === tx.unreadAfter) : -1;
@@ -1648,7 +1662,7 @@
         usedDom.set(ck, { sig, el }); col.appendChild(el); }
     }
     msgDomCache = usedDom;
-    if (!tx.messages.length && tx.showing) col.appendChild(Object.assign(document.createElement('div'), { className: 'hint', style: 'padding:12px;text-align:center', textContent: '（暂无消息）' }));
+    if (!tx.messages.length && tx.showing && !tx.opening && !tx.loading) col.appendChild(Object.assign(document.createElement('div'), { className: 'hint', style: 'padding:12px;text-align:center', textContent: '（暂无消息）' }));
     if (tx.showing && tx.activity && tx.activity.blocked) { const bb = document.createElement('div'); bb.className = 'banner error'; bb.innerHTML = '<span>无法发送：' + esc(tx.activity.blocked) + '</span>'; col.appendChild(bb); }
     outText.placeholder = tx.activity && tx.activity.blocked ? '暂时无法发送' : '输入消息…';
     {
@@ -1897,28 +1911,71 @@
     renderTasks();
   }
   $('#logoBtn').onclick = showOverview;
-  async function selectTask(t) {
+  // Chat tabs are the hub user's focus: only hub actions change `selected`.
+  // Remote page switches update the sidebar ▶ mark (status.current), never this.
+  let selectSeq = 0;
+  async function selectTask(t, healed) {
+    // Re-clicking the tab already showing: just refresh, no reopen round trip.
+    if (!healed && selected && selected.site === t.site && selected.name === t.name && tx.showing && !tx.opening) { readTx(); return; }
+    const mySeq = ++selectSeq;
     restoreTask = null;
     if (selected && (selected.site !== t.site || selected.name !== t.name)) markSeen();
     $('.col.tx').classList.remove('home');
     selected = t; localStorage.setItem(LS.chat, JSON.stringify(t)); document.body.classList.add('show-tx'); tabUnread.delete(tabKeyOf(t)); ensureTab(t); renderAgentBar(); renderChatTabs(); renderTasks();
-    const c = cacheGet(t); tx = { messages: c?.messages || [], hasMoreOlder: c?.hasMoreOlder ?? true, showing: true, url: c?.url || '', loading: false, stick: true, opening: true, unreadAfter: seenMap[chatKeyOf(t)] || '', below: 0 };
+    // Cached transcript renders immediately; the open round trip only refreshes it.
+    const c = cacheGet(t); tx = { messages: c?.messages || [], hasMoreOlder: c?.hasMoreOlder ?? true, showing: true, url: c?.url || t.url || '', loading: false, stick: true, opening: true, unreadAfter: seenMap[chatKeyOf(t)] || '', below: 0 };
     renderTx();
     const me = selected, myTx = tx;
-    // Selecting a task drives the site's tab to it (navigates the existing tab, never opens a new one).
     try {
-      // The open response already carries the transcript: no second read needed unless a reply is awaited.
-      // No messages held for this task yet (new cache): the hub must not answer "unchanged" with an empty list.
       const r = await api('POST', '/api/session/open', { ...t, full: !myTx.messages.length });
-      const idOf = (u) => (String(u || '').match(/\/(?:thread|project)\/([\w-]+)/) || [])[1] || '';
-      if (r && idOf(t.url) && idOf(r.url) && idOf(t.url) !== idOf(r.url)) { if (selected === me) toast('页面打开的会话与选中不一致，已拒绝显示，请重试', 'error'); }
-      else if (selected === me && tx === myTx && r && !r.superseded && r.showing && Array.isArray(r.messages) && !r.unchanged) {
+      if (selected !== me || tx !== myTx || mySeq !== selectSeq) return;
+      if (r && urlIdOf(t.url) && urlIdOf(r.url) && urlIdOf(t.url) !== urlIdOf(r.url)) {
+        myTx.showing = false; myTx.url = r.url || myTx.url;
+      } else if (r && !r.superseded && r.showing && Array.isArray(r.messages) && !r.unchanged) {
         mergeTx(r.messages); myTx.showing = true; myTx.url = r.url || myTx.url; myTx.activity = r.activity || null; myTx.hasMoreOlder = r.hasMoreOlder; cachePut(me);
+        if (r.url && r.url !== t.url) { const pt = pinnedTabs.find((x) => tabKeyOf(x) === tabKeyOf(t)); if (pt) { pt.url = r.url; saveTabs(); } }
+      } else if (r && !r.superseded) {
+        myTx.showing = !!r.showing; myTx.url = r.url || myTx.url; myTx.activity = r.activity || null;
       }
-    } catch (e) { if (selected === me) toast(e.message); }
-    if (selected !== me || tx !== myTx) return;
-    myTx.opening = false; renderTx(); renderAgentBar(); schedulePoll();
+    } catch (e) {
+      if (selected !== me || tx !== myTx || mySeq !== selectSeq) return;
+      myTx.opening = false; renderTx();
+      if (!healed && /不一致|没有任务|not found|未落到|仍未显示/.test(e.message)) { await healStaleTab(t); return; }
+      toast(e.message, 'error');
+    }
+    if (selected !== me || tx !== myTx || mySeq !== selectSeq) return;
+    myTx.opening = false; renderTx(); renderAgentBar(); renderTasks(); schedulePoll();
+    loadStatus(true); // sidebar ▶ mark catches up with where the page landed
     if (awaiting.has(chatKeyOf(me)) || myTx.dirty) { myTx.dirty = false; await readTx(); }
+  }
+  // The tab's task was renamed/deleted on the site: refresh the list once and
+  // rebind (same URL, new name / same name, new URL) or drop the dead tab.
+  async function healStaleTab(t) {
+    await loadTasks(true);
+    const tasks = taskLists[t.site]?.tasks || [];
+    const byUrl = urlIdOf(t.url) ? tasks.find((x) => urlIdOf(x.url) === urlIdOf(t.url)) : null;
+    const byName = tasks.find((x) => x.name === t.name);
+    const pt = pinnedTabs.find((x) => tabKeyOf(x) === tabKeyOf(t));
+    if (byUrl && byUrl.name !== t.name) {
+      if (pt) { pt.name = byUrl.name; pt.url = byUrl.url; saveTabs(); }
+      toast('会话已改名为「' + byUrl.name + '」，tab 已同步');
+      await selectTask({ site: t.site, name: byUrl.name, url: byUrl.url }, true);
+      return;
+    }
+    if (byName && byName.url && byName.url !== t.url) {
+      if (pt) { pt.url = byName.url; saveTabs(); }
+      await selectTask({ site: t.site, name: t.name, url: byName.url }, true);
+      return;
+    }
+    if (!byUrl && !byName && !taskLists[t.site]?.error) {
+      pinnedTabs = pinnedTabs.filter((x) => tabKeyOf(x) !== tabKeyOf(t)); tabUnread.delete(tabKeyOf(t)); saveTabs();
+      toast('会话「' + t.name + '」已不存在，tab 已移除', 'error');
+      const next = pinnedTabs[pinnedTabs.length - 1];
+      if (next) openPinned(next); else showOverview();
+      renderChatTabs(); renderTasks();
+      return;
+    }
+    toast('打开「' + t.name + '」失败，请重试', 'error');
   }
   async function readTx() {
     if (!selected) return;
@@ -1932,16 +1989,17 @@
     try {
       const r = await api('POST', '/api/session/read', { ...me, full: !myTx.messages.length });
       if (selected !== me || tx !== myTx) return;
-      const idOf = (u) => (String(u || '').match(/\/(?:thread|project)\/([\w-]+)/) || [])[1] || '';
-      if (idOf(me.url) && idOf(r.url) && idOf(me.url) !== idOf(r.url)) { toast('页面会话与选中不一致，已拒绝显示，请重新打开', 'error'); return; }
-      tx.showing = r.showing; tx.url = r.url || tx.url;
+      // Page moved to another conversation (remote user switched): keep the
+      // hub tab, mark showing=false; the sidebar ▶ shows where the page is.
+      tx.showing = r.showing && !(urlIdOf(me.url) && urlIdOf(r.url) && urlIdOf(me.url) !== urlIdOf(r.url));
+      tx.url = r.url || tx.url;
       tx.activity = r.showing ? r.activity || null : null;
       if (r.unchanged) { clearAwaited(me, myTx); renderTx(); renderAgentBar(); return; }
       if (r.showing) { const before = tx.messages.length; mergeTx(r.messages); if (tx.messages.length > before) tx.hasMoreOlder = r.hasMoreOlder; cachePut(me); }
       { const aw = awaiting.get(chatKeyOf(me)); const step = tx.activity && tx.activity.text; if (aw && step && aw.steps[aw.steps.length - 1] !== step) { aw.steps.push(step); if (aw.steps.length > 8) aw.steps.shift(); } }
       clearAwaited(me, myTx);
       myTx.readFails = 0;
-      renderTx(); renderAgentBar();
+      renderTx(); renderAgentBar(); renderTasks();
     } catch (e) { myTx.readFails = (myTx.readFails || 0) + 1; /* transient; schedulePoll backs off */ }
     finally {
       myTx.reading = false;
@@ -2634,23 +2692,20 @@
         if (connect[key]) return; // one trailing run at the interval boundary, never pushed back
         connect[key] = setTimeout(() => { connect[key] = null; connect[key + 'At'] = Date.now(); run(); }, ms - since);
       };
+      // Sidebar always mirrors the remote page (▶ mark + list); the chat tab
+      // is the hub user's focus and never follows a remote switch.
+      gated('pageStatusTimer', 300, async () => {
+        await loadStatus(true);
+        const cur = status?.current?.[e.site];
+        const known = (taskLists[e.site]?.tasks || []).some((x) => isPageCurrent(e.site, x));
+        if (e.kind === 'navigated' && cur && !known) {
+          const now = Date.now();
+          if (now - (connect['listAt:' + e.site] || 0) > 10000) { connect['listAt:' + e.site] = now; loadTasks(true); }
+        }
+        renderTasks(); renderChatTabs();
+      });
       if (selected && e.site === selected.site) {
-        gated('pageTimer', 250, async () => {
-          if (!selected || e.site !== selected.site) return;
-          await loadStatus();
-          // Browser-side chat switch syncs to the console: if the page now
-          // shows another conversation and we are not awaiting a reply here,
-          // follow it instead of showing B under A's name.
-          const cur = status?.current?.[e.site];
-          if (cur?.name && selected && e.site === selected.site && cur.name !== selected.name && !awaiting.has(chatKeyOf(selected))) {
-            selectTask({ site: e.site, name: cur.name, url: cur.url || '' });
-            return;
-          }
-          readTx();
-        });
-      } else {
-        // Another site/tab changed: refresh status dots, throttled.
-        gated('pageStatusTimer', 1000, () => loadStatus());
+        gated('pageTimer', 250, () => { if (selected && e.site === selected.site) readTx(); });
       }
     });
     // The hub writes a "live" event after the replay; everything before it is history, everything after it is news.
@@ -2734,8 +2789,7 @@
   const FIELDS = [
     ['driver', '页面驱动（空=自动：配对扩展后用扩展）', 'select', ['', 'extension', 'browse'], { optional: true }, '连接'],
     ['web.host', '监听地址（空=127.0.0.1；局域网填 0.0.0.0）', 'text', null, { optional: true, ph: '127.0.0.1' }, '连接'],
-    ['web.port', '控制台端口', 'number', null, null, '控制台与更新'],
-    ['web.releaseRepo', '自更新仓库（空=上游）', 'text', null, null, '控制台与更新'],
+    ['web.port', '控制台端口', 'number', null, null, '连接'],
     ['tracker.pollMs', '轮询间隔 ms', 'number', null, null, '高级'],
     ['tracker.quietPolls', '完成判定静默次数', 'number', null, null, '高级'],
     ['tracker.timeoutMs', '最长等待 ms', 'number', null, null, '高级'],

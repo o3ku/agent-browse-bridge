@@ -139,7 +139,9 @@ impl SiteAdapter for HarkAdapter {
         // Wake probe (see muse ensure_ready): 8 s ping on a previously used tab; failure reopens immediately
         // instead of burning the 45 s + reload + 30 s chain.
         let mut reopened = false;
-        if self.ctx.browse.last_call(&self.ctx.tab_id).is_some() {
+        // Skip the wake ping when the tab answered seconds ago (the common
+        // chat-switch case: pre-read probe just succeeded on this tab).
+        if self.ctx.browse.last_call(&self.ctx.tab_id).is_some() && !self.ctx.browse.recently_ok(&self.ctx.tab_id, 20) {
             if let Err(e) = self.ctx.browse.ping(&self.ctx.tab_id).await {
                 // not_connected/not_claimed is driver state, not a hung tab:
                 // reopening would churn tabs and mask the cause. Only a
@@ -152,7 +154,7 @@ impl SiteAdapter for HarkAdapter {
             }
         }
         self.ctx.browse.ensure_tab(opts.clone()).await?;
-        Self::require_layout(&self, &self.ctx, opts.clone()).await?;
+        if !self.ctx.browse.recently_ok(&self.ctx.tab_id, 20) { Self::require_layout(&self, &self.ctx, opts.clone()).await?; }
         // The SPA occasionally lands in a half-rendered state (no composer): one reload fixes it. A page that is
         // still loading (a navigation we just started) is left alone.
         if !wait_composer(&self.ctx.browse, &self.ctx.tab_id, PROBE, if reopened { 30_000 } else { 45_000 }).await {
@@ -191,8 +193,11 @@ impl SiteAdapter for HarkAdapter {
     async fn current_task(&self) -> Result<Option<Task>> {
         let url = self.base().url().await?;
         if url.contains("/project/") {
-            // hark maps a project uuid to its name only after a listing (a cheap DOM read, no navigation).
-            let name = self.current_project_name().await?;
+            // Name from the last listing's id->name map first (the page
+            // heuristic only recognizes repo-like names); heuristic second.
+            let pid = url_identity(&url).unwrap_or_default();
+            let mapped = self.projects.lock().get(&pid).cloned();
+            let name = match mapped { Some(n) => Some(n), None => self.current_project_name().await? };
             let Some(name) = name.filter(|n| !n.is_empty()) else {
                 let u = url.trim_start_matches("https://hark.com/project/").to_string();
                 return Ok(Some(Task { id: u.clone(), name: u, kind: TaskKind::Project, url: Some(url) }));

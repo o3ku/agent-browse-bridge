@@ -176,6 +176,18 @@ export function createChromeAdapter() {
         chrome.webNavigation.onHistoryStateUpdated.addListener(onHistory);
       });
     },
+    // Fires on main-frame commit/history change; returns unsubscribe.
+    // Used to abandon an eval whose page context navigation destroyed
+    // (executeScript's promise may then never settle).
+    onNavigate(tabId, cb) {
+      const hit = (d) => { if (d.tabId === tabId && d.frameId === 0) cb(d.url); };
+      chrome.webNavigation.onCommitted.addListener(hit);
+      chrome.webNavigation.onHistoryStateUpdated.addListener(hit);
+      return () => {
+        chrome.webNavigation.onCommitted.removeListener(hit);
+        chrome.webNavigation.onHistoryStateUpdated.removeListener(hit);
+      };
+    },
     // Page-event observer (protocol §5, stage 4): programmatic injection
     // into the claim tab only — no manifest content script, so non-claim
     // muse/hark tabs never run it. Bridge (ISOLATED) first so no observer

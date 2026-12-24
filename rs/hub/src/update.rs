@@ -13,15 +13,6 @@ use std::time::Duration;
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const REPO: &str = "o3ku/agent-browse-bridge";
 
-/// `owner/repo` only — no URL, path traversal or extra segments. The repo string is interpolated
-/// into api.github.com URLs and decides whose exe self-update installs, so anything else is
-/// rejected at config save and again here before use (review, security).
-pub fn valid_release_repo(s: &str) -> bool {
-    let Some((owner, repo)) = s.split_once('/') else { return false };
-    let seg = |x: &str| !x.is_empty() && x != "." && x != ".."
-        && x.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    !repo.contains('/') && seg(owner) && seg(repo)
-}
 const ASSET: &str = "windows-x86_64.zip";
 
 #[derive(Clone, Debug, Default)]
@@ -39,9 +30,6 @@ pub struct Updater {
     pub exe: PathBuf,
     /// GitHub token for a PRIVATE repo (releases/API answer 404 anonymously). Empty = public repo.
     pub token: parking_lot::Mutex<String>,
-    /// owner/repo whose GitHub Releases feed the update check. Default upstream; a fork build sets
-    /// web.releaseRepo (or AGENT_BRIDGE_RELEASE_REPO) so its installs update from the fork.
-    pub repo: parking_lot::Mutex<String>,
 }
 
 impl Updater {
@@ -54,10 +42,10 @@ impl Updater {
     }
     pub fn new() -> Arc<Self> {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-bridge.exe"));
-        Arc::new(Updater { state: parking_lot::Mutex::new(UpdateState::default()), exe, token: parking_lot::Mutex::new(std::env::var("AGENT_BRIDGE_RELEASE_TOKEN").unwrap_or_default()),
-            repo: parking_lot::Mutex::new(std::env::var("AGENT_BRIDGE_RELEASE_REPO").ok()
-                .filter(|r| valid_release_repo(r.trim())).map(|r| r.trim().to_string())
-                .unwrap_or_else(|| REPO.to_string())) })
+        // Self-update is fixed to upstream REPO: web.releaseRepo /
+        // AGENT_BRIDGE_RELEASE_REPO in old configs/env are ignored, so a
+        // machine once pointed at a fork cannot stay stuck there.
+        Arc::new(Updater { state: parking_lot::Mutex::new(UpdateState::default()), exe, token: parking_lot::Mutex::new(std::env::var("AGENT_BRIDGE_RELEASE_TOKEN").unwrap_or_default()) })
     }
 
     pub fn snapshot(&self) -> Value {
@@ -73,8 +61,8 @@ impl Updater {
             "applied": self.apply_error(),
             "checkedAt": s.checked_at,
             "installing": s.installing,
-            "repo": format!("https://github.com/{}", self.repo.lock()),
-            "releases": format!("https://github.com/{}/releases", self.repo.lock()),
+            "repo": format!("https://github.com/{REPO}"),
+            "releases": format!("https://github.com/{REPO}/releases"),
         })
     }
 
@@ -99,12 +87,9 @@ impl Updater {
     }
 
     async fn check_inner(&self) -> Result<Option<(String, String)>> {
-        if !valid_release_repo(&self.repo.lock()) {
-            bail!("web.releaseRepo {:?} is not owner/repo; refusing to check for updates", self.repo.lock().clone());
-        }
         let client = reqwest_shim()?;
         let token = self.token.lock().clone();
-        let resp = get_authed(&client, &format!("https://api.github.com/repos/{}/releases/latest", self.repo.lock()), &token, None).send().await.map_err(|e| anyhow!("github: {e}"))?;
+        let resp = get_authed(&client, &format!("https://api.github.com/repos/{REPO}/releases/latest"), &token, None).send().await.map_err(|e| anyhow!("github: {e}"))?;
         if !resp.status().is_success() { bail!("github: HTTP {}", resp.status()); }
         let v: Value = resp.json().await.map_err(|e| anyhow!("github: {e}"))?;
         let tag = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
@@ -182,16 +167,6 @@ mod tests {
         assert_eq!(cmp_version("v2", "2.0.0"), Equal);
     }
 
-    #[test]
-    fn release_repo_shape_is_owner_slash_repo_only() {
-        for ok in ["o3ku/agent-browse-bridge", "iiwu/agent-browse-bridge", "a.b-c_d/e.f-g_h"] {
-            assert!(super::valid_release_repo(ok), "{ok}");
-        }
-        for bad in ["", "noslash", "a/b/c", "../evil", "owner/..", "https://evil.example/x",
-                    "owner/repo?x=1", "owner/repo#frag", "/repo", "owner/", "own er/repo", "owner/re po"] {
-            assert!(!super::valid_release_repo(bad), "{bad}");
-        }
-    }
 
     /// The CI packs with PowerShell's Compress-Archive, whose entry names use backslashes ("page\\muse\\x.js").
     /// Point AB_ZIP at a downloaded Release zip to prove the real layout yields >= 25 assets (skipped otherwise).

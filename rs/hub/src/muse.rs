@@ -363,7 +363,9 @@ impl SiteAdapter for MuseAdapter {
         // reopen the tab immediately and go straight to the shorter composer wait. A never-used tab skips the
         // probe (ensure_tab creates it fresh).
         let mut reopened = false;
-        if self.ctx.browse.last_call(&self.ctx.tab_id).is_some() {
+        // Skip the wake ping when the tab answered seconds ago (the common
+        // chat-switch case: pre-read probe just succeeded on this tab).
+        if self.ctx.browse.last_call(&self.ctx.tab_id).is_some() && !self.ctx.browse.recently_ok(&self.ctx.tab_id, 20) {
             if let Err(e) = self.ctx.browse.ping(&self.ctx.tab_id).await {
                 // not_connected/not_claimed is driver state, not a hung tab:
                 // reopening would churn tabs and mask the cause. Only a
@@ -376,7 +378,7 @@ impl SiteAdapter for MuseAdapter {
             }
         }
         self.ctx.browse.ensure_tab(opts.clone()).await?;
-        Self::require_layout(&self, &self.ctx, opts.clone()).await?;
+        if !self.ctx.browse.recently_ok(&self.ctx.tab_id, 20) { Self::require_layout(&self, &self.ctx, opts.clone()).await?; }
         if !wait_composer(&self.ctx.browse, &self.ctx.tab_id, PROBE, if reopened { 30_000 } else { 45_000 }).await {
             // A thread that is archived (or otherwise read-only) renders without a composer, and a reload cannot
             // fix that: go back to Main chat so the next action has a usable page.

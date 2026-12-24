@@ -1,7 +1,7 @@
 # agent-bridge 配置样例（Rust hub）。复制为 config.yaml 放在 hub 根目录（exe / page / public 同级，
 # 或用环境变量 AGENT_BRIDGE_ROOT 指到该目录）后按需修改；没有 ~/.config 之类的备用位置。
 # 密钥不要提交到仓库。这里只列真正生效的字段；旧 config 里的死配置段（channels / notify / browsers /
-# defaultTask / web.enabled / remoteAccess / remotes（IM 通道未移植；有向远程节点已移除）留着不会报错，启动时会 log 警告
+# defaultTask / web.enabled / web.releaseRepo / remoteAccess / remotes（IM 通道未移植；有向远程节点已移除）留着不会报错，启动时会 log 警告
 # 「未移植/不生效」，可直接删掉。
 
 relay: http://127.0.0.1:19988        # OpenCode Browse relay（默认 19988）
@@ -43,7 +43,7 @@ web:                                 # 内置控制台 http://127.0.0.1:3220/#to
   # MCP 入口 POST /mcp（Streamable HTTP，Bearer 同 token）；agent 接入也可用 POST /api/ask。
   # token: <固定 token>              # 不填则每次启动随机，打印在启动日志里；也可用环境变量 AGENT_BRIDGE_WEB_TOKEN
   # releaseToken: <github token>     # 私有仓库自更新用（repo 读权限）；也可用环境变量 AGENT_BRIDGE_RELEASE_TOKEN
-  # releaseRepo: owner/repo          # 自更新的 GitHub 仓库（默认 o3ku/agent-browse-bridge）；fork 安装填 fork，如 iiwu/agent-browse-bridge
+  # 自更新固定 o3ku/agent-browse-bridge（旧 config 的 web.releaseRepo 会被忽略并警告）
 
 # 跨机：单 hub + 专用扩展（见上 driver 段）；旧版有向远程节点的 remoteAccess / remotes 段已移除，
 # 旧 config 里留着会被忽略并在启动时警告，控制台保存时自动删掉。

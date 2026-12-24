@@ -823,7 +823,12 @@ export class HubConnection {
       }, target);
       return;
     }
-    const timeoutMs = METHOD_TIMEOUTS_MS[method] ?? 30_000;
+    // Hub budget wins when present (plus slack for the reply frame): a
+    // 30 s hub eval must not sit in dispatch for the 120 s method cap,
+    // piling up behind a hung page while the hub already moved on.
+    const capMs = METHOD_TIMEOUTS_MS[method] ?? 30_000;
+    const hubMs = Number(frame.deadlineMs);
+    const timeoutMs = Number.isFinite(hubMs) && hubMs > 0 ? Math.min(capMs, hubMs + 2000) : capMs;
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const state = { abandoned: false };
     const context = {

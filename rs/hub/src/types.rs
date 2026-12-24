@@ -347,7 +347,14 @@ pub fn page_task_matches(task: &Task, page: &Task) -> bool {
     if page.kind == TaskKind::Main { return false; }
     let base = strip_ordinal(&task.name);
     let ordinal = base != task.name;
-    let page_name_known = !page.name.trim().is_empty() && page.url.as_deref() != Some(page.name.as_str());
+    // Unknown name forms: empty, the URL itself, or just the URL identity
+    // (hark falls back to the project uuid when its name heuristic misses,
+    // e.g. a Chinese project name — that uuid must not read as a real name
+    // and veto an identity match).
+    let page_id0 = page.url.as_deref().and_then(url_identity);
+    let page_name_known = !page.name.trim().is_empty()
+        && page.url.as_deref() != Some(page.name.as_str())
+        && page_id0.as_deref() != Some(page.name.as_str());
     let name_ok = !page_name_known || page.name == task.name || page.name == base;
     let task_id = task.url.as_deref().and_then(url_identity);
     let page_id = page.url.as_deref().and_then(url_identity);
@@ -403,6 +410,12 @@ mod identity_tests {
         let main = Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: None };
         assert!(!page_task_matches(&main, &page_a));
         assert!(page_task_matches(&main, &main));
+        // Hark uuid-as-name (name heuristic missed): identity decides.
+        let hark = Task { id: "自动化测试".into(), name: "自动化测试".into(), kind: TaskKind::Project, url: Some("https://hark.com/project/34159f79-09bc-4a5a-91ff-ff86a2270eaa".into()) };
+        let hark_page = Task { id: "34159f79-09bc-4a5a-91ff-ff86a2270eaa".into(), name: "34159f79-09bc-4a5a-91ff-ff86a2270eaa".into(), kind: TaskKind::Project, url: Some("https://hark.com/project/34159f79-09bc-4a5a-91ff-ff86a2270eaa".into()) };
+        assert!(page_task_matches(&hark, &hark_page));
+        let hark_other = Task { url: Some("https://hark.com/project/other".into()), ..hark_page.clone() };
+        assert!(!page_task_matches(&hark, &hark_other));
         assert_eq!(url_identity("https://hark.com/project/abc-123?x=1").as_deref(), Some("abc-123"));
         assert_eq!(url_identity("https://muse.ai/"), None);
     }

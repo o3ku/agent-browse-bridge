@@ -387,7 +387,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         let mut v: Value = serde_yaml::from_str(&cfg).unwrap_or(Value::Null);
         // Removed federation sections never round-trip: not shown, and the console's next
         // save drops them from the file instead of resurrecting dead keys.
-        if let Some(map) = v.as_object_mut() { map.remove("remoteAccess"); map.remove("remotes"); }
+        strip_dead_config_keys(&mut v);
         mask_secrets(&mut v);
         return Ok(jresp(StatusCode::OK, json!({ "path": deps.cfg_path, "config": v })));
     }
@@ -395,11 +395,6 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
         let body = match read_body(req).await { Ok(b) => b, Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
         let Ok(mut v) = serde_json::from_slice::<Value>(&body) else { return Ok(eresp(StatusCode::BAD_REQUEST, "bad json")) };
-        if let Some(repo) = v.pointer("/web/releaseRepo").and_then(|x| x.as_str()) {
-            if !repo.trim().is_empty() && !crate::update::valid_release_repo(repo.trim()) {
-                return Ok(eresp(StatusCode::BAD_REQUEST, "web.releaseRepo must be owner/repo"));
-            }
-        }
         // Same lock as ext persist: a save racing a pair mint/revoke must not
         // interleave read-overlay-write with the registry's own write.
         let _cfg_guard = deps.ext.config_lock();
@@ -786,10 +781,19 @@ fn is_masked(s: &str) -> bool {
 /// Tokens are only ever minted or revoked through their own APIs, so a config PUT carrying an
 /// older list must never decide what the file says (PR #2 review: that resurrected revoked
 /// keys; the same path would resurrect revoked extension tokens — or dead remote keys).
-fn overlay_managed_sections(v: &mut Value, ext_cfg: crate::config::ExtensionCfg) {
+/// Dead config keys never round-trip through GET/PUT: removed federation
+/// sections and `web.releaseRepo` (self-update fixed to upstream) are
+/// stripped, so the console's next save cleans them out of the file.
+fn strip_dead_config_keys(v: &mut Value) {
     let Some(map) = v.as_object_mut() else { return };
     map.remove("remoteAccess");
     map.remove("remotes");
+    if let Some(web) = map.get_mut("web").and_then(|w| w.as_object_mut()) { web.remove("releaseRepo"); }
+}
+
+fn overlay_managed_sections(v: &mut Value, ext_cfg: crate::config::ExtensionCfg) {
+    strip_dead_config_keys(v);
+    let Some(map) = v.as_object_mut() else { return };
     if ext_cfg.tokens.is_empty() && ext_cfg.auto_tabs.is_empty() && !ext_cfg.auto_driver { map.remove("extension"); }
     else if let Ok(x) = serde_json::to_value(&ext_cfg) { map.insert("extension".into(), x); }
 }
@@ -894,6 +898,9 @@ fn sse(deps: Arc<WebDeps>) -> Response<Boxed> {
         loop {
             tokio::select! {
                 Ok((kind, e)) = sub.recv() => {
+                    // Page moved: status caches must not keep showing the old
+                    // current task/activity when the console re-reads status.
+                    if kind == "page" { if let Some(site) = e.get("site").and_then(|x| x.as_str()) { deps.sessions.invalidate_activity(site); } }
                     let ev = match kind { "log" => "log", "trace" => "trace", "inbound" => "inbound", "page" => "page", _ => "reply" };
                     if tx.send(frame(ev, &e)).await.is_err() { return; }
                 }
@@ -972,6 +979,7 @@ mod tests {
         // old config still carries the removed federation sections.
         let mut incoming = json!({
             "tabs": { "muse": "muse" },
+            "web": { "host": "0.0.0.0", "port": 3220, "releaseRepo": "iiwu/agent-browse-bridge" },
             "remoteAccess": {"keys": [
                 {"id": "k1", "label": "b", "key": "aaaa1111bbbb2222", "createdAt": 1}]},
             "remotes": [{"node": "n1", "name": "c", "addr": "192.168.1.5:3220", "key": "eeee5555ffff6666", "addedAt": 3}],
@@ -985,6 +993,8 @@ mod tests {
         overlay_managed_sections(&mut incoming, live_ext);
         assert!(incoming.get("remoteAccess").is_none(), "removed section stripped, not resurrected");
         assert!(incoming.get("remotes").is_none(), "removed section stripped, not resurrected");
+        assert!(incoming["web"].get("releaseRepo").is_none(), "fork self-update repo stripped; update is fixed upstream");
+        assert_eq!(incoming["web"]["port"], json!(3220), "live web fields survive dead-key stripping");
         let tokens = incoming["extension"]["tokens"].as_array().unwrap();
         assert_eq!(tokens.len(), 1); assert_eq!(tokens[0]["id"], "t1"); assert_eq!(tokens[0]["browser"], "vivaldi-dell");
         assert_eq!(incoming["extension"]["autoTabs"], json!(["muse@vivaldi-dell"]), "auto-provision provenance survives a config save");

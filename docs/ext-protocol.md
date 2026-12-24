@@ -113,7 +113,7 @@
 
 与现有 `SiteAdapter` 原语一一对应，`page/**/*.js` 不改。`site` 在协议里恒为**站点族名**（`muse` | `hark`），不是 hub 站点键（`muse@vivaldi`）。hub 按（连接的 browserId, 族名）用 `browser_id_for` 反查站点键，再用于 `bus.page_event`、claim 表与日志；扩展不认站点名以外的路由。
 
-**超时 = 扩展侧执行的上限**（到期回 `error.code = "timeout"`，不再等待页内脚本）。hub 侧每调用点自定更短截止（沿用今天 8 s / 120 s），到期放弃并**静默丢弃**该 id 的迟到响应（记 debug 日志）；hub 截止 ≤ 扩展上限。
+**超时 = 扩展侧执行的上限**（到期回 `error.code = "timeout"`，不再等待页内脚本）。hub 侧每调用点自定更短截止，并以帧字段 `deadlineMs` 下发：扩展 dispatch 计时取 min(方法上限, deadlineMs + 2 s)，到期回 timeout 并放弃该 handler（eval 另在页面导航中断时提前放弃）；hub 到期放弃并**静默丢弃**该 id 的迟到响应（记 debug 日志）；hub 截止 ≤ 扩展上限。
 
 `target` 拆成显式 `ref` | `selector` 两字段（二选一），不用 ref 形态启发式判定。
 

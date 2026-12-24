@@ -1,8 +1,8 @@
 # agent-bridge installer (Windows, PowerShell 5.1+). No Node needed.
 #
 #   irm https://raw.githubusercontent.com/o3ku/agent-browse-bridge/main/install.ps1 | iex      (download + run)
-#   fork build:  $env:AGENT_BRIDGE_REPO='iiwu/agent-browse-bridge'; irm https://raw.githubusercontent.com/iiwu/agent-browse-bridge/main/install.ps1 | iex
-#                (or .\install.ps1 -Repo iiwu/agent-browse-bridge) — downloads + self-update then follow that repo
+#   one-off download source:  .\install.ps1 -Repo owner/repo  (or $env:AGENT_BRIDGE_REPO)
+#                downloads that repo's release this once; self-update always follows o3ku/agent-browse-bridge
 #   .\install.ps1                                                                                   (inside an unzipped Release)
 #   .\install.ps1 -Uninstall                                                                        (remove autostart)
 #
@@ -29,6 +29,7 @@ param(
   [switch]$NoAutostart,   # everything except the Startup-folder entry (tests, second installs)
   [switch]$Force          # stop a running agent-bridge without asking (non-interactive)
 )
+if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { Write-Host "  -Repo must be owner/repo" -ForegroundColor Red; exit 1 }
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -221,15 +222,15 @@ if ($Driver -eq 'extension' -and ((Get-Content $cfg -Raw) -notmatch '(?m)^\s*dri
   Add-Content $cfg "`ndriver: extension   # the hub's own extension (see Settings -> 专用扩展 in the console)"
   Say "config.yaml: driver: extension"
 }
-if ($Repo -ne 'o3ku/agent-browse-bridge') {
-  $cfgText = Get-Content $cfg -Raw -Encoding UTF8
-  if ($cfgText -notmatch '(?m)^\s*releaseRepo:\s*\S') {
-    if ($cfgText -match '(?m)^web:.*$') { $cfgText = $cfgText -replace '(?m)^(web:.*)$', "`$1`n  releaseRepo: $Repo" }
-    else { $cfgText = $cfgText.TrimEnd() + "`nweb:`n  releaseRepo: $Repo`n" }
-    [IO.File]::WriteAllText($cfg, $cfgText, (New-Object Text.UTF8Encoding $false))
-    Say "config.yaml releaseRepo -> $Repo (self-update follows this repo)"
-  }
+# Self-update is fixed to upstream: strip any stale web.releaseRepo left by
+# an old fork install, whatever this run downloads from.
+$cfgText = Get-Content $cfg -Raw -Encoding UTF8
+$stripped = $cfgText -replace '(?m)^[ \t]*releaseRepo:.*\r?\n?', ''
+if ($stripped -ne $cfgText) {
+  [IO.File]::WriteAllText($cfg, $stripped, (New-Object Text.UTF8Encoding $false))
+  Say "removed web.releaseRepo from config.yaml (self-update is fixed to o3ku/agent-browse-bridge)"
 }
+if ($Repo -ne 'o3ku/agent-browse-bridge') { Say "note: downloading from $Repo this once; self-update still follows o3ku/agent-browse-bridge" }
 $token = ((Select-String -Path $cfg -Pattern '^\s*token:\s*(\S+)' | Select-Object -First 1).Matches.Groups[1].Value)
 $port = ((Select-String -Path $cfg -Pattern '^\s*port:\s*(\d+)' | Select-Object -First 1).Matches.Groups[1].Value)
 if (-not $port) { $port = '3220' }

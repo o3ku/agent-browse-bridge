@@ -214,13 +214,13 @@ class MockHub {
     queueMicrotask(() => p.socket.serverClose(4007, 'pair rejected'));
   }
 
-  request(browserId, method, params = {}) {
+  request(browserId, method, params = {}, deadlineMs) {
     const conn = this.connections.get(browserId);
     assert.ok(conn, `no connection for ${browserId}`);
     const id = `h-${++this.seq}`;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      conn.socket.deliver(JSON.stringify({ id, method, params }));
+      conn.socket.deliver(JSON.stringify({ id, method, params, ...(deadlineMs ? { deadlineMs } : {}) }));
     });
   }
 
@@ -334,6 +334,15 @@ class FakeAdapter {
   async executeScript(tabId, expression) {
     this.evalCalls.push([tabId, expression]);
     return { value: await this.evalImpl(tabId, expression), via: this.evalVia || 'direct' };
+  }
+  onNavigate(tabId, cb) {
+    this.navListeners = this.navListeners || new Map();
+    if (!this.navListeners.has(tabId)) this.navListeners.set(tabId, new Set());
+    this.navListeners.get(tabId).add(cb);
+    return () => this.navListeners.get(tabId)?.delete(cb);
+  }
+  fireNavigate(tabId, url) {
+    for (const cb of this.navListeners?.get(tabId) || []) cb(url);
   }
   waitNavigation(tabId, timeoutMs) {
     this.navWaiters = this.navWaiters || new Map();
@@ -3147,5 +3156,51 @@ await test('welcome.browserId syncs renamed node into storage', async () => {
   assert.equal(config.browserId, 'new-node');
   connection.stop();
 });
+
+await test('hub deadlineMs caps dispatch; eval interrupted by navigation; site queue', async () => {
+  // Dispatch timeout follows the hub budget (+2 s slack), not the 120 s cap.
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
+  const connection = new HubConnection({
+    getConfig: async () => ({ hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell', pairedHost: 'x' }),
+    createSocket: hub.createSocket,
+    handlers: { eval: () => new Promise(() => {}) },
+    timers, random: () => 0.5,
+  });
+  await connection.ensureConnected(); await flush();
+  const timedOut = assert.rejects(
+    hub.request('vivaldi-dell', 'eval', { site: 'muse', expression: '1' }, 30000),
+    (e) => e.code === 'timeout' && /timed out after 32000 ms/.test(e.message));
+  await flush();
+  await timers.advance(32_000);
+  await timedOut;
+  connection.stop();
+
+  // Eval hanging across a navigation rejects after the grace, and the
+  // per-site queue then lets the next eval run (no pile-up).
+  const adapter = new FakeAdapter([{ id: 11, url: 'https://muse.ai/thread/a', active: true }]);
+  const timers2 = new FakeTimers();
+  const hub2 = new MockHub({ tokens: { ['b'.repeat(64)]: null } });
+  const ext = makeExtension({ hub: hub2, adapter, timers: timers2,
+    config: { hubUrl: 'ws://x/api/ext', token: 'b'.repeat(64), browserId: 'vivaldi-dell' } });
+  await ext.connection.ensureConnected(); await flush();
+  await hub2.request('vivaldi-dell', 'claim', { site: 'muse', tabId: 11 });
+  adapter.evalImpl = async (tabId, expression) => {
+    if (expression === 'hang') return new Promise(() => {});
+    return 'ok:' + expression;
+  };
+  const hung = assert.rejects(
+    hub2.request('vivaldi-dell', 'eval', { site: 'muse', expression: 'hang' }, 30000),
+    (e) => /interrupted by navigation/.test(e.message));
+  const queued = hub2.request('vivaldi-dell', 'eval', { site: 'muse', expression: 'next' }, 30000);
+  await flush();
+  adapter.fireNavigate(11, 'https://muse.ai/thread/b');
+  // grace timer is a real setTimeout in tabs.js; wait it out
+  await new Promise((r) => setTimeout(r, 650));
+  await hung;
+  assert.deepEqual(await queued, { value: 'ok:next' });
+  ext.connection.stop();
+});
+
 
 console.log(`mock-hub: ${passed} test groups passed`);

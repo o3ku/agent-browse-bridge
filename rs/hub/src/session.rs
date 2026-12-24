@@ -132,8 +132,13 @@ impl Sessions {
         out
     }
 
-    /// A page-change event arrived for this site: drop the cached activity so the next status read is fresh.
-    pub fn invalidate_activity(&self, site: &str) { self.activity_cache.lock().remove(site); }
+    /// A page-change event arrived for this site: drop cached activity and
+    /// current-task so the next status read mirrors the remote page at once
+    /// (sidebar page-current mark), instead of up to 5 s later.
+    pub fn invalidate_activity(&self, site: &str) {
+        self.activity_cache.lock().remove(site);
+        *self.current_cache.lock() = None;
+    }
 
     pub async fn blocked(&self) -> HashMap<SiteId, String> {
         self.activities().await.into_iter().map(|(k, v)| (k, v.blocked.unwrap_or_default())).collect()
@@ -141,7 +146,7 @@ impl Sessions {
 
     pub async fn current(&self) -> HashMap<SiteId, Option<Task>> {
         if let Some((at, m)) = self.current_cache.lock().as_ref() {
-            if at.elapsed() < Duration::from_secs(5) { return m.clone(); }
+            if at.elapsed() < Duration::from_millis(1500) { return m.clone(); }
         }
         // Sites in parallel: each leg is a page eval on its own tab.
         let pairs: Vec<(SiteId, Option<Task>)> = futures::future::join_all(self.hub.sites().into_iter().map(|site| async move {
@@ -216,7 +221,41 @@ impl Sessions {
 
     /// Open the task in its site tab (switch page if needed) and return what `read` would. Two quick selections of
     /// the same site: the older one is dropped before it drives the tab, so the page loads once, not twice.
+    /// Open with one self-heal retry: a stale name/URL mapping (task renamed
+    /// or deleted on the site) refreshes the task list once and rebinds by
+    /// URL identity or name instead of surfacing a bare mismatch error.
     pub async fn open(&self, r: &TaskRef) -> Result<ReadOut> {
+        match self.open_once(r).await {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                let msg = e.to_string();
+                if !(msg.contains("不一致") || msg.contains("没有任务") || msg.contains("not found") || msg.contains("未落到")) {
+                    return Err(e);
+                }
+                let Ok(tasks) = self.tasks(&r.site, true).await else { return Err(e) };
+                let rid = r.url.as_deref().and_then(url_identity);
+                let by_url = rid.as_ref().and_then(|id| tasks.iter().find(|t| t.url.as_deref().and_then(url_identity).as_ref() == Some(id)));
+                let by_name = tasks.iter().find(|t| t.name == r.name);
+                let healed = match (by_url, by_name) {
+                    (Some(t), _) if t.name != r.name => Some(TaskRef { site: r.site.clone(), name: t.name.clone(), url: t.url.clone(), full: r.full }),
+                    (_, Some(t)) if t.url.is_some() && t.url != r.url => Some(TaskRef { site: r.site.clone(), name: r.name.clone(), url: t.url.clone(), full: r.full }),
+                    _ => None,
+                };
+                match healed {
+                    Some(r2) => {
+                        self.hub.bus.log("info", format!("open {}:{} 映射已刷新为 {}:{}", r.site, r.name, r2.site, r2.name));
+                        self.open_once(&r2).await
+                    }
+                    None if by_url.is_none() && by_name.is_none() => {
+                        Err(anyhow!("[{}] 会话「{}」已不存在（可能已被删除或改名），请刷新列表", r.site, r.name))
+                    }
+                    None => Err(e),
+                }
+            }
+        }
+    }
+
+    async fn open_once(&self, r: &TaskRef) -> Result<ReadOut> {
         let my = { let mut s = self.open_seq.lock(); let e = s.entry(r.site.clone()).or_insert(0); *e += 1; *e };
         // Fast path: the tab already shows this task (re-selecting it, or switching back to the site's current
         // chat) — one probe read answers, skipping ensure_ready + navigation + the site lock entirely. When it
