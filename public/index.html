@@ -35,7 +35,7 @@
   body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; display:flex; flex-direction:column; }
   header { flex:none; display:flex; align-items:center; gap:20px; height:50px; padding:0 18px; border-bottom:1px solid var(--line); background:var(--panel); }
   header h1 { display:flex; align-items:center; gap:9px; font-size:16px; margin:0; font-weight:650; letter-spacing:-.03em; white-space:nowrap; }
-  .brand { width:28px; height:28px; display:block; color:#fff; background:#3167de; border-radius:8px; }
+  .brand { width:28px; height:28px; display:block; }
   header .dot { width:8px; height:8px; border-radius:50%; background:var(--mut); display:inline-block; box-shadow:0 0 0 3px color-mix(in srgb, var(--mut) 22%, transparent); transition:background .2s; }
   header .dot.ok { background:var(--ok); box-shadow:0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent); } header .dot.err { background:var(--err); box-shadow:0 0 0 3px color-mix(in srgb, var(--err) 22%, transparent); }
   header .dot { margin:0 6px; vertical-align:1px; width:7px; height:7px; }
@@ -832,7 +832,7 @@
 <div id="notices" role="status"></div>
 <header>
   <button class="icon" id="toggleList" title="隐藏会话列表（Ctrl+\）" aria-label="显示/隐藏会话列表"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
-  <button id="logoBtn" title="agent-bridge · 返回会话概览" aria-label="返回会话概览"><svg class="brand" viewBox="0 0 32 32" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M5 21h22M6 17q10-17 20 0M10 13v8m12-8v8m-6-12v12"/></svg></button>
+  <button id="logoBtn" title="agent-bridge · 返回会话概览" aria-label="返回会话概览"><svg class="brand" viewBox="0 0 32 32" aria-hidden="true"><path fill="#f37a1f" d="M6.4 20.6v8.9l7.5-8.9z"/><rect x="2.2" y="4.4" width="27.6" height="18.5" rx="4.9" fill="#fff" stroke="#f37a1f" stroke-width="2.3"/><path stroke="#f37a1f" stroke-width="2.7" d="M16 9.4 8.6 18.5M16 9.4v9.1M23.4 9.4v9.1M12.3 14h11.1"/></svg></button>
   <div class="tools">
     <button id="statusBtn" title="连接状态" aria-haspopup="menu" aria-expanded="false"><span class="dot" id="hdot"></span><span id="runtime">连接中</span><span id="verDot" hidden title="有新版本"></span></button>
     <button class="icon" id="diagBtn" title="诊断" aria-label="诊断" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg></button>
