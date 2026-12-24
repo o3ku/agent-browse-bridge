@@ -2872,6 +2872,8 @@ mod ws_tests {
     #[tokio::test]
     async fn init_after_startup_preserves_live_tokens() {
         let (reg, _g) = registry(Duration::from_secs(3600));
+        *reg.auto_tabs.lock() = vec!["muse@edge-x".to_string()];
+        *reg.local_browsers.lock() = vec!["edge-x".to_string()];
         let tok = reg.create_token("edge-x").unwrap();
         // Config PUT re-init with a stale file (no extension section) must not
         // drop the live token.
@@ -2948,7 +2950,9 @@ mod ws_tests {
     async fn rename_node_syncs_config_and_old_name_hello_alias() {
         let (reg, _g) = registry(Duration::from_secs(3600));
         let path = reg.cfg_path.lock().clone().unwrap();
-        std::fs::write(&path, "driver: extension\ndefaultBrowser: vivaldi\ntabs:\n  muse@edge-x: muse\n  hark: hark\nextension:\n  autoTabs: [muse@edge-x]\n  localBrowsers: [edge-x]\n  tokens: []\n").unwrap();
+        std::fs::write(&path, "driver: extension\ndefaultBrowser: edge-x\ntabs:\n  muse@edge-x: muse\n  hark: hark\nextension:\n  autoTabs: [muse@edge-x]\n  localBrowsers: [edge-x]\n  tokens: []\n").unwrap();
+        *reg.auto_tabs.lock() = vec!["muse@edge-x".to_string()];
+        *reg.local_browsers.lock() = vec!["edge-x".to_string()];
         let tok = reg.create_token("edge-x").unwrap();
         reg.bind_token_in_memory(&tok.id, "edge-x");
         reg.persist().unwrap();
