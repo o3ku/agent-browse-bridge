@@ -174,7 +174,25 @@ impl Sessions {
             let t = match a { Some(a) => tokio::time::timeout(Duration::from_secs(6), a.current_task()).await.ok().and_then(|r| r.ok()).flatten(), None => None };
             (site, t)
         })).await;
-        let out: HashMap<SiteId, Option<Task>> = pairs.into_iter().collect();
+        // Enrich the page-current task from the last listing by identity:
+        // with the sidebar collapsed (or an older extension) the page name
+        // is unreadable and arrives as the raw URL, which matched nothing
+        // in the sidebar even though the id was the listed chat's.
+        let mut out: HashMap<SiteId, Option<Task>> = pairs.into_iter().collect();
+        {
+            let cache = self.task_cache.lock();
+            for (site, cur) in out.iter_mut() {
+                let Some(cur) = cur else { continue };
+                let Some(cid) = task_identity(cur) else { continue };
+                if let Some((_, tasks)) = cache.get(site) {
+                    if let Some(known) = tasks.iter().find(|t| task_identity(t).as_deref() == Some(cid.as_str())) {
+                        cur.id = cid;
+                        if name_is_unknown(&cur.name) && !name_is_unknown(&known.name) { cur.name = known.name.clone(); }
+                        if cur.url.is_none() { cur.url = known.url.clone(); }
+                    }
+                }
+            }
+        }
         *self.current_cache.lock() = Some((Instant::now(), out.clone()));
         out
     }
@@ -190,7 +208,7 @@ impl Sessions {
                 .filter(|u| url_identity(u).as_deref() == Some(id))
                 .unwrap_or_else(|| if family_of(&r.site) == "hark" { format!("https://hark.com/project/{id}") } else { format!("https://muse.ai/thread/{id}") });
             let cached = self.task_cache.lock().get(&r.site)
-                .and_then(|(_, t)| t.iter().find(|t| t.url.as_deref().and_then(url_identity).as_deref() == Some(id)).cloned());
+                .and_then(|(_, t)| t.iter().find(|t| task_identity(t).as_deref() == Some(id)).cloned());
             let task = match cached {
                 Some(c) => c,
                 None => Task { id: id.to_string(), name: r.name.clone(), kind: if family_of(&r.site) == "hark" { TaskKind::Project } else { TaskKind::Side }, url: Some(url) },
@@ -272,12 +290,13 @@ impl Sessions {
                     return Err(e);
                 }
                 let Ok(tasks) = self.tasks(&r.site, true).await else { return Err(e) };
-                let rid = r.url.as_deref().and_then(url_identity);
-                let by_url = rid.as_ref().and_then(|id| tasks.iter().find(|t| t.url.as_deref().and_then(url_identity).as_ref() == Some(id)));
+                let rid = r.id.as_deref().map(str::trim).filter(|i| !i.is_empty() && *i != r.name).map(str::to_string)
+                    .or_else(|| r.url.as_deref().and_then(url_identity));
+                let by_url = rid.as_ref().and_then(|id| tasks.iter().find(|t| task_identity(t).as_ref() == Some(id)));
                 let by_name = tasks.iter().find(|t| t.name == r.name);
                 let healed = match (by_url, by_name) {
-                    (Some(t), _) if t.name != r.name => Some(TaskRef { site: r.site.clone(), name: t.name.clone(), id: None, url: t.url.clone(), full: r.full }),
-                    (_, Some(t)) if t.url.is_some() && t.url != r.url => Some(TaskRef { site: r.site.clone(), name: r.name.clone(), id: None, url: t.url.clone(), full: r.full }),
+                    (Some(t), _) if t.name != r.name && !name_is_unknown(&t.name) => Some(TaskRef { site: r.site.clone(), name: t.name.clone(), id: task_identity(t), url: t.url.clone(), full: r.full }),
+                    (_, Some(t)) if t.url.is_some() && t.url != r.url => Some(TaskRef { site: r.site.clone(), name: r.name.clone(), id: task_identity(t), url: t.url.clone(), full: r.full }),
                     _ => None,
                 };
                 match healed {

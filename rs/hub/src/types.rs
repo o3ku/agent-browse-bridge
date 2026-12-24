@@ -334,6 +334,26 @@ pub fn url_identity(url: &str) -> Option<String> {
     None
 }
 
+/// Identity of a task from its URL, else from its id field when that id is
+/// a real thread/project id (not the name, not a URL, not "main"). Older
+/// extensions / cached refs may carry the id without a usable URL.
+pub fn task_identity(task: &Task) -> Option<String> {
+    if let Some(id) = task.url.as_deref().and_then(url_identity) { return Some(id); }
+    let id = task.id.trim();
+    if id.is_empty() || id == task.name || id == "main" { return None; }
+    if let Some(x) = url_identity(id) { return Some(x); }
+    if id.contains("://") || id.contains(char::is_whitespace) { return None; }
+    Some(id.to_string())
+}
+
+/// Is this name just an unknown-identity placeholder (URL / thread/<id> /
+/// bare uuid), never a display name worth adopting over a known one?
+pub fn name_is_unknown(name: &str) -> bool {
+    let n = name.trim();
+    n.is_empty() || n.contains("://") || n.starts_with("thread/") || n.starts_with("project/")
+        || (n.len() == 36 && n.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+}
+
 /// Does the page's current task provably IS `task`? The console must never
 /// show B's transcript under A's name, so this is strict:
 /// - both URLs carry an identity: ids must match AND the page's readable
@@ -353,13 +373,13 @@ pub fn page_task_matches(task: &Task, page: &Task) -> bool {
     // (hark falls back to the project uuid when its name heuristic misses,
     // e.g. a Chinese project name — that uuid must not read as a real name
     // and veto an identity match).
-    let page_id0 = page.url.as_deref().and_then(url_identity);
-    let page_name_known = !page.name.trim().is_empty()
+    let page_id0 = task_identity(page);
+    let page_name_known = !name_is_unknown(&page.name)
         && page.url.as_deref() != Some(page.name.as_str())
         && page_id0.as_deref() != Some(page.name.as_str());
     let name_ok = !page_name_known || page.name == task.name || page.name == base;
-    let task_id = task.url.as_deref().and_then(url_identity);
-    let page_id = page.url.as_deref().and_then(url_identity);
+    let task_id = task_identity(task);
+    let page_id = task_identity(page);
     match (task_id, page_id) {
         // Identity is authoritative; name is display only and may have been
         // renamed since the caller learned it.
@@ -424,6 +444,13 @@ mod identity_tests {
         assert!(page_task_matches(&hark, &hark_page));
         let hark_other = Task { url: Some("https://hark.com/project/other".into()), ..hark_page.clone() };
         assert!(!page_task_matches(&hark, &hark_other));
+        // Older extension / collapsed sidebar: page name is the raw URL and
+        // the listed task carries only its id (no URL) — identity still binds.
+        let listed = Task { id: "d2d0f334-1111-2222-3333-444444444444".into(), name: "Deploy updated Cloudflare worker".into(), kind: TaskKind::Side, url: None };
+        let page = Task { id: "d2d0f334-1111-2222-3333-444444444444".into(), name: "https://muse.ai/thread/d2d0f334-1111-2222-3333-444444444444".into(), kind: TaskKind::Side, url: Some("https://muse.ai/thread/d2d0f334-1111-2222-3333-444444444444".into()) };
+        assert!(page_task_matches(&listed, &page));
+        assert!(name_is_unknown("thread/d2d0f334-1111-2222-3333-444444444444"));
+        assert!(!name_is_unknown("Deploy updated Cloudflare worker"));
         assert_eq!(url_identity("https://hark.com/project/abc-123?x=1").as_deref(), Some("abc-123"));
         assert_eq!(url_identity("https://muse.ai/"), None);
     }

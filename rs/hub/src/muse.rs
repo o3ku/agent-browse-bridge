@@ -433,7 +433,8 @@ impl SiteAdapter for MuseAdapter {
         if url.contains("/thread/") {
             let name = self.current_thread_name().await?;
             let name = name.unwrap_or_else(|| url.clone());
-            Ok(Some(Task { id: name.clone(), name, kind: TaskKind::Side, url: Some(url) }))
+            let id = url_identity(&url).unwrap_or_else(|| name.clone());
+            Ok(Some(Task { id, name, kind: TaskKind::Side, url: Some(url) }))
         } else {
             Ok(Some(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) }))
         }
@@ -698,7 +699,8 @@ impl SiteAdapter for MuseAdapter {
             // No reverse-map fallback: a stale thread_urls entry would label
             // B's page as A. Empty name = unknown; identity decides.
             let name = if name.is_empty() { url.clone() } else { name };
-            Some(Task { id: name.clone(), name, kind: TaskKind::Side, url: Some(url) })
+            let id = url_identity(&url).unwrap_or_else(|| name.clone());
+            Some(Task { id, name, kind: TaskKind::Side, url: Some(url) })
         } else if url == HOME { Some(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) }) } else { None };
         Ok(Probe { task, activity: Activity { text: a.text, busy: a.busy, blocked: if a.blocked.is_empty() { None } else { Some(a.blocked) }, awaiting: if a.awaiting == "choice" || a.awaiting == "approval" { Some(a.awaiting) } else { None } }, signature: parsed["sig"].as_str().unwrap_or("").to_string() })
     }

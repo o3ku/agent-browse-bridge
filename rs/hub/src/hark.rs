@@ -202,7 +202,7 @@ impl SiteAdapter for HarkAdapter {
                 let u = url.trim_start_matches("https://hark.com/project/").to_string();
                 return Ok(Some(Task { id: u.clone(), name: u, kind: TaskKind::Project, url: Some(url) }));
             };
-            return Ok(Some(Task { id: name.clone(), name, kind: TaskKind::Project, url: Some(url) }));
+            return Ok(Some(Task { id: pid, name, kind: TaskKind::Project, url: Some(url) }));
         }
         Ok(Some(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(CHAT.into()) }))
     }

@@ -1103,15 +1103,19 @@
   let extInfo = null; // dedicated extension: { browsers, tokens, expectedOrigin, driver } from /api/ext
   let lastCurrentKey = '';
   const currentName = (site) => { const c = status?.current?.[site]; return c && c.name ? c.name : ''; };
-  const urlIdOf = (u) => (String(u || '').match(/\/(?:thread|project)\/([\w-]+)/) || [])[1] || '';
-  // The task the remote page currently shows (sidebar mark only; never drives tab selection).
-  const isPageCurrent = (site, task) => { const c = status?.current?.[site]; if (!c) return false;
-    const cid = urlIdOf(c.url), tid = urlIdOf(task.url);
-    if (cid && tid) return cid === tid;
-    return !!c.name && c.name === task.name; };
+  const urlIdOf = (u) => (String(u || '').match(/(?:^|\/)(?:thread|project)\/([\w-]+)/) || [])[1] || '';
+  // Unknown-identity placeholder names (raw URL / thread/<id> / bare uuid):
+  // the page name was unreadable (sidebar collapsed, older extension).
+  // Never adopt one over a known display name, never match by it.
+  const nameUnknown = (n) => { const s = String(n || '').trim(); return !s || s.includes('://') || /^(thread|project)\//.test(s) || /^[0-9a-f-]{36}$/i.test(s); };
   // Chat identity is the thread/project id; name is display only and can
   // change. Keys/comparisons use id when known, name only as fallback.
-  const idOfTask = (t) => urlIdOf(t?.url) || (t?.id && t.id !== t.name ? t.id : '') || '';
+  const idOfTask = (t) => urlIdOf(t?.url) || urlIdOf(t?.id) || urlIdOf(t?.name) || (t?.id && t.id !== t.name && t.id !== 'main' && !String(t.id).includes('://') ? t.id : '') || '';
+  // The task the remote page currently shows (sidebar mark only; never drives tab selection).
+  const isPageCurrent = (site, task) => { const c = status?.current?.[site]; if (!c) return false;
+    const cid = idOfTask(c), tid = idOfTask(task);
+    if (cid && tid) return cid === tid;
+    return !nameUnknown(c.name) && c.name === task.name; };
   const sameTask = (a, b) => !!a && !!b && a.site === b.site && ((idOfTask(a) && idOfTask(b)) ? idOfTask(a) === idOfTask(b) : a.name === b.name);
   // ---- tasks (site-centric navigation) ----
   let taskLists = {}; // actual sites only (from /api/tasks + status.sites); never invent hark/muse
@@ -1257,8 +1261,16 @@
     return true;
   }
   function ensureTab(t) {
-    const ex = pinnedTabs.find((x) => tabKeyOf(x) === tabKeyOf(t));
-    if (ex) { ex.usedAt = Date.now(); if (t.url) ex.url = t.url; if (idOfTask(t)) ex.id = idOfTask(t); ex.name = t.name; saveTabs(); return ex; }
+    // A legacy tab persisted before ids (keyed by name) and the same chat
+    // now carrying its id are ONE tab: merge instead of spawning a second
+    // (URL-named) tab that later steals the selection.
+    const ex = pinnedTabs.find((x) => x.site === t.site && (sameTask(x, t) || (!nameUnknown(t.name) && x.name === t.name && (!idOfTask(x) || !idOfTask(t)))));
+    if (ex) {
+      ex.usedAt = Date.now(); if (t.url) ex.url = t.url; if (idOfTask(t)) ex.id = idOfTask(t);
+      if (!nameUnknown(t.name)) ex.name = t.name;
+      pinnedTabs = pinnedTabs.filter((x) => x === ex || !(x.site === t.site && (sameTask(x, ex) || (!nameUnknown(ex.name) && x.name === ex.name && (!idOfTask(x) || idOfTask(x) === idOfTask(ex))))));
+      saveTabs(); return ex;
+    }
     if (pinnedTabs.length >= TAB_MAX && !evictTab()) { toast('tab 已满（' + TAB_MAX + ' 个且都已钉住），先关掉或取消钉住一个', 'error'); return null; }
     const tab = { site: t.site, name: t.name, id: idOfTask(t), url: t.url || '', pinned: false, usedAt: Date.now() };
     pinnedTabs.push(tab); saveTabs(); return tab;
@@ -1362,9 +1374,19 @@
         // follow the list's current name for the same id.
         for (const [site, g] of Object.entries(taskLists)) {
           for (const task of g.tasks || []) {
-            const tid = idOfTask(task); if (!tid) continue;
-            for (const tab of pinnedTabs) if (tab.site === site && idOfTask(tab) === tid && tab.name !== task.name) { tab.name = task.name; saveTabs(); }
-            if (selected && selected.site === site && idOfTask(selected) === tid && selected.name !== task.name) selected = { ...selected, name: task.name };
+            const tid = idOfTask(task);
+            for (const tab of pinnedTabs) {
+              if (tab.site !== site) continue;
+              const same = (tid && idOfTask(tab) === tid) || (!nameUnknown(task.name) && tab.name === task.name);
+              if (!same) continue;
+              if (tid && !idOfTask(tab)) tab.id = tid;
+              if (task.url && !tab.url) tab.url = task.url;
+              if (!nameUnknown(task.name) && tab.name !== task.name) tab.name = task.name;
+              saveTabs();
+            }
+            if (selected && selected.site === site && ((tid && idOfTask(selected) === tid) || (!nameUnknown(task.name) && selected.name === task.name))) {
+              selected = { ...selected, id: idOfTask(selected) || tid, url: selected.url || task.url, name: nameUnknown(task.name) ? selected.name : task.name };
+            }
           }
         }
         renderTasks(); renderChatTabs();
@@ -1934,7 +1956,7 @@
     // list when possible, else omit url and let the hub resolve by name.
     if (!t.url || (t.name !== 'Main chat' && !urlIdOf(t.url))) {
       const known = (taskLists[t.site]?.tasks || []).find((x) => (idOfTask(t) && idOfTask(x) === idOfTask(t)) || x.name === t.name);
-      t = { ...t, name: known?.name || t.name, id: idOfTask(t) || idOfTask(known || {}), url: known?.url || undefined };
+      t = { ...t, name: (known && !nameUnknown(known.name)) ? known.name : t.name, id: idOfTask(t) || idOfTask(known || {}), url: known?.url || undefined };
     }
     // Re-clicking the tab already showing: just refresh, no reopen round trip.
     if (!healed && sameTask(selected, t) && tx.showing && !tx.opening) { readTx(); return; }
@@ -1957,7 +1979,12 @@
         myTx.showing = false; myTx.url = r.url || myTx.url;
       } else if (r && !r.superseded && r.showing && Array.isArray(r.messages) && !r.unchanged) {
         mergeTx(r.messages); myTx.showing = true; myTx.url = r.url || myTx.url; myTx.activity = r.activity || null; myTx.hasMoreOlder = r.hasMoreOlder; cachePut(me);
-        if (r.url && r.url !== t.url) { const pt = pinnedTabs.find((x) => tabKeyOf(x) === tabKeyOf(t)); if (pt) { pt.url = r.url; saveTabs(); } }
+        { const rid = urlIdOf(r.url) || idOfTask(r.task || {});
+          if (rid || r.url) {
+            if (selected === me) { if (!idOfTask(me) && rid) me.id = rid; if (r.url) me.url = r.url; if (nameUnknown(me.name) && r.task && !nameUnknown(r.task.name)) me.name = r.task.name; localStorage.setItem(LS.chat, JSON.stringify(me)); }
+            const pt = pinnedTabs.find((x) => x.site === t.site && (sameTask(x, t) || (rid && idOfTask(x) === rid) || x.name === t.name));
+            if (pt) { if (r.url) pt.url = r.url; if (rid) pt.id = rid; if (nameUnknown(pt.name) && !nameUnknown(t.name)) pt.name = t.name; saveTabs(); }
+          } }
       } else if (r && !r.superseded) {
         myTx.showing = !!r.showing; myTx.url = r.url || myTx.url; myTx.activity = r.activity || null;
       }
@@ -1976,23 +2003,28 @@
   // rebind (same URL, new name / same name, new URL) or drop the dead tab.
   async function healStaleTab(t) {
     await loadTasks(true);
+    // The user may have clicked another tab while the list refreshed:
+    // healing must never steal the selection back.
+    if (!selected || !sameTask(selected, t)) return;
     const tasks = taskLists[t.site]?.tasks || [];
-    const byUrl = urlIdOf(t.url) ? tasks.find((x) => urlIdOf(x.url) === urlIdOf(t.url)) : null;
-    const byName = tasks.find((x) => x.name === t.name);
-    const pt = pinnedTabs.find((x) => tabKeyOf(x) === tabKeyOf(t));
-    if (byUrl && byUrl.name !== t.name) {
-      if (pt) { pt.name = byUrl.name; pt.url = byUrl.url; saveTabs(); }
-      toast('会话已改名为「' + byUrl.name + '」，tab 已同步');
-      await selectTask({ site: t.site, name: byUrl.name, url: byUrl.url }, true);
+    const tid = idOfTask(t);
+    const byId = tid ? tasks.find((x) => idOfTask(x) === tid) : null;
+    const byName = nameUnknown(t.name) ? null : tasks.find((x) => x.name === t.name);
+    const found = byId || byName;
+    if (found) {
+      const name = nameUnknown(found.name) ? t.name : found.name;
+      const pt = pinnedTabs.find((x) => x.site === t.site && (sameTask(x, t) || x.name === t.name));
+      if (pt) { pt.name = name; if (idOfTask(found)) pt.id = idOfTask(found); if (found.url) pt.url = found.url; saveTabs(); }
+      if (name !== t.name) toast('会话已改名为「' + name + '」，tab 已同步');
+      await selectTask({ site: t.site, name, id: idOfTask(found) || tid, url: found.url || t.url }, true);
       return;
     }
-    if (byName && byName.url && byName.url !== t.url) {
-      if (pt) { pt.url = byName.url; saveTabs(); }
-      await selectTask({ site: t.site, name: t.name, url: byName.url }, true);
-      return;
-    }
-    if (!byUrl && !byName && !taskLists[t.site]?.error) {
-      pinnedTabs = pinnedTabs.filter((x) => tabKeyOf(x) !== tabKeyOf(t)); tabUnread.delete(tabKeyOf(t)); saveTabs();
+    // Drop the tab only on strong evidence: the list loaded successfully
+    // with entries and neither id nor name is in it. A failed/empty list
+    // (older extension, collapsed sidebar) proves nothing — keep the tab
+    // and the selection exactly where the user put them.
+    if (!taskLists[t.site]?.error && tasks.length) {
+      pinnedTabs = pinnedTabs.filter((x) => !(x.site === t.site && (sameTask(x, t) || x.name === t.name))); tabUnread.delete(tabKeyOf(t)); saveTabs();
       toast('会话「' + t.name + '」已不存在，tab 已移除', 'error');
       const next = pinnedTabs[pinnedTabs.length - 1];
       if (next) openPinned(next); else showOverview();
@@ -2390,6 +2422,11 @@
       stale.length ? `<div class="linkrow"><span class="dot err"></span><b>扩展版本旧</b><span class="hint">${esc(stale.map((b) => b.id + ' ' + b.extVersion).join('、'))}，hub 内置 ${esc(bundled)}；打开目录后在扩展页刷新</span></div>` : '',
     ].join('');
     setHtml(box, dirRow + notes);
+    { let el = document.getElementById('extStaleBanner');
+      if (stale.length) {
+        if (!el) { el = document.createElement('div'); el.id = 'extStaleBanner'; el.className = 'banner error'; $('#notices').prepend(el); }
+        el.textContent = '扩展版本旧：' + stale.map((b) => b.id + ' ' + b.extVersion).join('、') + '，hub 内置 ' + bundled + '；在浏览器扩展页刷新专用扩展（旧版仍可兼容使用）';
+      } else if (el) el.remove(); }
     const cb = $('#extCopyDir'); if (cb) cb.onclick = async () => { const ok = await copyText(dir); toast(ok ? '路径已复制' : '复制失败', ok ? undefined : 'error'); };
     const ob2 = $('#extOpenDir2'); if (ob2) ob2.onclick = async () => { try { await api('POST', '/api/ext/open-dir'); } catch (e) { toast('打开失败：' + e.message, 'error'); } };
   }
