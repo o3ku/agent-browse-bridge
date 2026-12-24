@@ -974,21 +974,19 @@
     <div class="setsec" id="set-peers">
       <h2>远程节点</h2>
       <p class="hint setlead">本节点 <span class="mono" id="fedNode">…</span> · 地址 <code id="fedAddr">?</code></p>
-      <h3>远程节点（我控制的）<span class="hint"> · 旧方式，单 hub 连各机扩展后可不用</span></h3>
-      <p class="hint">粘贴对方生成的<b>远程访问链接</b>即可控制它——单向的：它因此<b>不能</b>反过来控制本机。</p>
+      <h3>我控制的节点<span class="hint"> · 旧方式</span></h3>
       <div class="frow"><input id="remoteLink" type="text" placeholder="http://192.168.1.5:3220/#remote=…" autocomplete="off" spellcheck="false" aria-label="远程访问链接"><button class="primary" id="remoteAddBtn">添加</button></div>
       <table id="remotes"><thead><tr><th>名称</th><th>版本</th><th>地址</th><th></th></tr></thead><tbody></tbody></table>
-      <h3>本机远程访问（谁能控制我）<span class="hint"> · 旧方式</span></h3>
-      <p class="hint">为每台主控机器生成一条链接（标签填机器名），到那台机器上粘贴添加。持有链接者只能读写本机会话，<b>不能改配置、重启或管理密钥</b>；吊销/轮换后旧链接立即失效。链接含密钥，不要外发。</p>
+      <h3>能控制我的链接<span class="hint"> · 旧方式</span></h3>
+      <p class="hint">链接含密钥，不要外发；持链接者不能改配置/重启，吊销/轮换后旧链接失效。</p>
       <div class="frow wrap"><input id="accessLabel" type="text" placeholder="主控端标签，如 b" autocomplete="off" aria-label="主控端标签"><input id="accessHost" type="text" placeholder="本机局域网地址" autocomplete="off" spellcheck="false" aria-label="链接中的本机地址"><button class="primary" id="accessGenBtn">生成链接</button></div>
       <div id="accessKeys"></div>
-      <h3>专用扩展（本机浏览器驱动，issue #4）</h3>
-      <p class="hint">在浏览器里「加载已解压的扩展」选 Release 里的 <code>extension/</code> 即可：扩展会自动连本机 hub 并请求配对，在下方确认（可改节点名，须与 <code>config.yaml</code> 里这台机器的浏览器标签一致，如 <code>edge-&lt;机器名&gt;</code>；局域网另一台机器的浏览器用完整节点名，如 <code>muse@edge-5</code>（后缀原样路由）），令牌由 hub 直接下发到扩展，不用粘贴任何链接。确认配对后站点与 <code>driver: extension</code> 会自动写入配置（显式 <code>driver: browse</code> 除外）。每把令牌绑定一个浏览器，可单独吊销；吊销后扩展会自动重新请求配对。</p>
+      <h3>专用扩展</h3>
+      <p class="hint">浏览器「加载已解压的扩展」选 <code>extension/</code> 后自动请求配对，下方确认（节点名可改，如 <code>edge-&lt;机器名&gt;</code>；跨机引用用 <code>muse@&lt;节点名&gt;</code>）；确认后自动补站点并切 <code>driver: extension</code>，重启生效（显式 <code>driver: browse</code> 除外）。</p>
       <div id="extGuide"></div>
       <div id="extPending"></div>
       <div id="extBrowsers"></div>
       <div id="extTokens"></div>
-      <p class="hint">旧 PIN 配对已在 v0.3.61 删除：只靠 PIN 配对的节点升级后互通断开，需在被控端生成访问链接、主控端粘贴重新添加（<code>.runtime/peers.json</code> 不再读取，文件保留不动）。</p>
     </div>
     <div class="setsec" id="set-about">
       <h2>关于与更新</h2>
@@ -2316,7 +2314,7 @@
     if (hostInput && !hostInput.value && hosts[0]) hostInput.value = hosts[0];
     // Remotes I control.
     const remotes = fedInfo?.remotes || [];
-    setHtml($('#remotes tbody'), remotes.map((r) => `<tr><td>${esc(r.name)}</td><td class="mono">${verCell(r.node)}</td><td class="mono" title="节点 id ${esc(r.node)}">${esc(r.addr)}</td><td>${upgradeBtn(r.node)}<button class="ghost sm" data-remoteaddr="${esc(r.node)}">改地址</button> <button class="ghost sm" data-removeremote="${esc(r.node)}">移除</button></td></tr>`).join('') || '<tr><td colspan=4 class="hint">还没有远程节点——在对方机器生成访问链接，粘贴到上面</td></tr>');
+    setHtml($('#remotes tbody'), remotes.map((r) => `<tr><td>${esc(r.name)}</td><td class="mono">${verCell(r.node)}</td><td class="mono" title="节点 id ${esc(r.node)}">${esc(r.addr)}</td><td>${upgradeBtn(r.node)}<button class="ghost sm" data-remoteaddr="${esc(r.node)}">改地址</button> <button class="ghost sm" data-removeremote="${esc(r.node)}">移除</button></td></tr>`).join('') || '<tr><td colspan=4 class="hint">暂无</td></tr>');
     $('#remotes tbody').querySelectorAll('[data-removeremote]').forEach((b) => b.onclick = () => removeRemote(b.dataset.removeremote));
     $('#remotes tbody').querySelectorAll('[data-remoteaddr]').forEach((b) => b.onclick = () => editRemoteAddr(b.dataset.remoteaddr));
     wireUpgrade($('#remotes tbody'));
@@ -2324,7 +2322,7 @@
     const keys = fedInfo?.accessKeys || [];
     const host = ($('#accessHost')?.value || '').trim();
     const linkOf = (k) => host && k.link ? k.link.replace(/^http:\/\/[^/]+/, 'http://' + (host.includes(':') && !host.endsWith(']') ? host : host + ':' + (fedInfo?.port || location.port))) : k.link;
-    setHtml($('#accessKeys'), keys.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.createdAt ? hm(k.createdAt) : ''}</span><code title="${esc(linkOf(k))}">${esc(linkOf(k))}</code><button class="ghost sm" data-copykey="${esc(k.id)}">复制链接</button><button class="ghost sm" data-rotatekey="${esc(k.id)}">轮换</button><button class="ghost sm" data-revokekey="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">还没有发出的访问链接</p>');
+    setHtml($('#accessKeys'), keys.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.createdAt ? hm(k.createdAt) : ''}</span><code title="${esc(linkOf(k))}">${esc(linkOf(k))}</code><button class="ghost sm" data-copykey="${esc(k.id)}">复制链接</button><button class="ghost sm" data-rotatekey="${esc(k.id)}">轮换</button><button class="ghost sm" data-revokekey="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">暂无</p>');
     $('#accessKeys').querySelectorAll('[data-copykey]').forEach((b) => b.onclick = async () => { const k = keys.find((x) => x.id === b.dataset.copykey); const ok = k && await copyText(linkOf(k)); toast(ok ? '链接已复制，到主控端粘贴添加' : '复制失败', ok ? undefined : 'error'); });
     $('#accessKeys').querySelectorAll('[data-revokekey]').forEach((b) => b.onclick = () => revokeKey(b.dataset.revokekey));
     $('#accessKeys').querySelectorAll('[data-rotatekey]').forEach((b) => b.onclick = () => rotateKey(b.dataset.rotatekey));
@@ -2371,42 +2369,42 @@
     const guide3 = boundConn.length && !boundDown.length && !unboundConn.length
       ? [true, '站点已绑定并连接：' + boundConn.map((b) => b.id).join('/')]
       : boundConn.length && boundDown.length
-        ? [false, '部分连接：' + boundConn.map((b) => b.id).join('/') + ' 已连接，' + boundDown.map((b) => b.id).join('/') + ' 未连接（打开那个浏览器）']
+        ? [false, boundConn.map((b) => b.id).join('/') + ' 已连接，' + boundDown.map((b) => b.id).join('/') + ' 未连接（打开该浏览器）']
         : boundConn.length && unboundConn.length
-          ? [false, '已连接 ' + boundConn.map((b) => b.id).join('/') + '；' + unboundConn.map((b) => b.id).join('/') + ' 已配对，重启 hub 后绑定生效']
+          ? [false, boundConn.map((b) => b.id).join('/') + ' 已连接；' + unboundConn.map((b) => b.id).join('/') + ' 已配对，重启 hub 后绑定']
           : unboundConn.length && explicitDriver
-          ? [false, '已配对 ' + unboundConn.map((b) => b.id).join('/') + '，但 driver: ' + explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在上方「连接」改 driver 为 extension（或清空）并重启后生效']
+          ? [false, '已配对 ' + unboundConn.map((b) => b.id).join('/') + '，但显式 driver: ' + explicitDriver + ' 未自动生成站点，仍走 Browse；改 driver 为 extension（或清空）并重启']
           : unboundConn.length
-            ? [false, '已配对并连接 ' + unboundConn.map((b) => b.id).join('/') + '，站点已写入配置，重启 hub 后绑定生效并出现在顶栏']
+            ? [false, '已配对 ' + unboundConn.map((b) => b.id).join('/') + '，站点已写入，重启 hub 后出现在顶栏']
             : boundDown.length
-              ? [false, '站点已绑定 ' + boundDown.map((b) => b.id).join('/') + '，浏览器未连接（打开浏览器，扩展会自动连上）']
+              ? [false, '站点已绑定 ' + boundDown.map((b) => b.id).join('/') + '，浏览器未连接（打开浏览器自动连上）']
               : pending.length
-                ? [false, explicitDriver ? '在下方确认配对（driver: ' + explicitDriver + ' 显式设置，不自动生成站点）' : '在下方确认配对（站点自动生成，确认后询问是否重启生效）']
+                ? [false, explicitDriver ? '在下方确认配对（显式 driver: ' + explicitDriver + '，不自动生成站点）' : '在下方确认配对（自动生成站点，确认后询问重启）']
                 : toks0.length
-                  ? [false, '已配对，等待浏览器连接（打开浏览器；若刚改过配置，重启 hub 后生效）']
-                  : [false, '确认配对后站点自动生成，重启生效后节点出现在顶栏'];
+                  ? [false, '已配对，等待浏览器连接（打开浏览器；改过配置需重启 hub）']
+                  : [false, '确认配对后自动生成站点，重启后出现在顶栏'];
     setHtml($('#extGuide'),
-      step(!!extInfo?.extensionPresent, '扩展目录就绪（下方可打开）') +
-      step(conn.length > 0 || pending.length > 0 || toks0.length > 0, '浏览器加载已解压扩展后自动请求配对') +
+      step(!!extInfo?.extensionPresent, '扩展目录就绪') +
+      step(conn.length > 0 || pending.length > 0 || toks0.length > 0, '加载扩展后自动请求配对') +
       step(guide3[0], esc(guide3[1])) +
-      (stale.length ? `<div class="linkrow"><span class="dot err"></span><b>扩展版本旧</b><span class="hint">${esc(stale.map((b) => b.id + ' ' + b.extVersion).join('、'))}，随 hub 的是 ${esc(bundled)}：打开目录后在浏览器扩展页点刷新</span><button class="ghost sm" id="extOpenDir">打开扩展目录</button></div>` : ''));
-    const rows = browsers.length ? browsers.map((b) => `<div class="linkrow"><span class="dot ${b.connected ? 'ok' : 'err'}"></span><b class="mono">${esc(b.id)}</b><span class="hint">${b.connected ? `扩展 ${esc(b.extVersion || '?')} · 协议 ${esc(String(b.protoVersion ?? '?'))} · ${ago(b.sinceSec || 0)}` : '未连接'} · 站点 ${esc((b.sites || []).join(', ') || '-')}${b.connected ? ` · ${Object.keys(b.claims || {}).length} 个 claim` : ''}</span></div>`).join('') : '<p class="hint">还没有已配对的浏览器：加载扩展后它会自动请求配对，确认后站点自动生成（显式 <code>driver: browse</code> 除外）</p>';
+      (stale.length ? `<div class="linkrow"><span class="dot err"></span><b>扩展版本旧</b><span class="hint">${esc(stale.map((b) => b.id + ' ' + b.extVersion).join('、'))}，hub 内置 ${esc(bundled)}；打开目录后在扩展页刷新</span><button class="ghost sm" id="extOpenDir">打开扩展目录</button></div>` : ''));
+    const rows = browsers.length ? browsers.map((b) => `<div class="linkrow"><span class="dot ${b.connected ? 'ok' : 'err'}"></span><b class="mono">${esc(b.id)}</b><span class="hint">${b.connected ? `扩展 ${esc(b.extVersion || '?')} · 协议 ${esc(String(b.protoVersion ?? '?'))} · ${ago(b.sinceSec || 0)}` : '未连接'} · 站点 ${esc((b.sites || []).join(', ') || '-')}${b.connected ? ` · ${Object.keys(b.claims || {}).length} 个 claim` : ''}</span></div>`).join('') : '<p class="hint">暂无已配对浏览器</p>';
     const dir = extInfo?.extensionDir || '';
-    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '在浏览器的「加载已解压的扩展」里选它，装好后自动请求配对' : '<span style="color:var(--err)">这个安装里没有 extension/ ——从 Release zip 复制过来，或重跑 install.ps1 -Driver extension'}</span></span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button><button class="ghost sm" id="extOpenDir2">打开目录</button></div>` : '';
+    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '' : '<span style="color:var(--err)">安装里没有 extension/，重跑 install.ps1 -Driver extension'}</span></span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button><button class="ghost sm" id="extOpenDir2">打开目录</button></div>` : '';
     const runDriver = extInfo?.driver || status?.relay?.driver || '';
     const driverNote = explicitDriver
-      ? ` · 配置 <code>driver: ${esc(explicitDriver)}</code>（显式），页面走 Browse relay，配对不自动生成站点`
+      ? `配置 <code>driver: ${esc(explicitDriver)}</code>（显式），仍走 Browse，配对不自动生成站点`
       : cfgDriver.toLowerCase() === 'extension' && runDriver !== 'extension'
-        ? ' · 配置已是 <code>driver: extension</code>，重启 hub 后生效（当前仍走 Browse relay）'
+        ? '配置 <code>driver: extension</code>，重启 hub 后生效（当前 Browse）'
         : runDriver === 'extension' && cfgDriver.toLowerCase() !== 'extension'
-          ? ' · 配置已回到 Browse（driver 未设置），重启 hub 后生效（当前仍走扩展）'
-          : runDriver === 'extension' ? '' : ' · 当前走 Browse relay，配对确认后自动切扩展（重启生效）';
-    setHtml(box, dirRow + rows + `<p class="hint">期望 Origin <code>${esc(extInfo?.expectedOrigin || '')}</code>${driverNote}</p>`);
+          ? '配置已回到 Browse，重启 hub 后生效（当前扩展）'
+          : runDriver === 'extension' ? '' : '当前 Browse，确认配对后自动切扩展（重启生效）';
+    setHtml(box, dirRow + rows + (driverNote ? `<p class="hint">${driverNote}</p>` : ''));
     const cb = $('#extCopyDir'); if (cb) cb.onclick = async () => { const ok = await copyText(dir); toast(ok ? '路径已复制' : '复制失败', ok ? undefined : 'error'); };
     const ob2 = $('#extOpenDir2'); if (ob2) ob2.onclick = async () => { try { await api('POST', '/api/ext/open-dir'); } catch (e) { toast('打开失败：' + e.message, 'error'); } };
     const ob = $('#extOpenDir'); if (ob) ob.onclick = async () => { try { await api('POST', '/api/ext/open-dir'); } catch (e) { toast('打开失败：' + e.message, 'error'); } };
     const toks = extInfo?.tokens || [];
-    setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser && k.browser !== k.label ? '已绑定 ' + esc(k.browser) : k.browser ? '已配对' : '未使用（旧配对链接令牌）'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">还没有已配对的浏览器</p>');
+    setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser && k.browser !== k.label ? '已绑定 ' + esc(k.browser) : k.browser ? '已配对' : '未使用（旧配对链接令牌）'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">暂无</p>');
     $('#extTokens').querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
   }
   async function loadExt() {
@@ -2738,7 +2736,7 @@
     ['driver', '页面驱动（空=自动：配对扩展后用扩展）', 'select', ['', 'extension', 'browse'], { optional: true }, '连接'],
     ['web.host', '监听地址（空=127.0.0.1；局域网填 0.0.0.0）', 'text', null, { optional: true, ph: '127.0.0.1' }, '连接'],
     ['web.port', '控制台端口', 'number', null, null, '控制台与更新'],
-    ['web.releaseRepo', '自更新仓库（owner/repo，空=上游）', 'text', null, null, '控制台与更新'],
+    ['web.releaseRepo', '自更新仓库（空=上游）', 'text', null, null, '控制台与更新'],
     ['tracker.pollMs', '轮询间隔 ms', 'number', null, null, '高级'],
     ['tracker.quietPolls', '完成判定静默次数', 'number', null, null, '高级'],
     ['tracker.timeoutMs', '最长等待 ms', 'number', null, null, '高级'],
@@ -2754,7 +2752,7 @@
         curGroup = group;
         if (group === '高级') {
           const d = document.createElement('details'); d.className = 'cfg-adv full';
-          const sum = document.createElement('summary'); sum.textContent = '高级（轮询与完成判定）'; d.appendChild(sum);
+          const sum = document.createElement('summary'); sum.textContent = '高级'; d.appendChild(sum);
           groupBox = document.createElement('div'); groupBox.className = 'form'; d.appendChild(groupBox); f.appendChild(d);
         } else {
           const h = document.createElement('div'); h.className = 'cfg-group full'; h.textContent = group; f.appendChild(h);
@@ -2786,8 +2784,6 @@
       i.value = type === 'password' ? (v ? '********' + String(v).slice(-4) : '') : (Array.isArray(v) ? v.join(', ') : (v ?? ''));
       groupBox.append(l, i);
     }
-    const note = document.createElement('div'); note.className = 'full hint'; note.textContent = '控制台端口改动需重启 hub 生效。';
-    f.appendChild(note);
   }
   const del = (o, p) => { const ks = p.split('.'); const last = ks.pop(); let t = o; for (const k of ks) { if (t == null || typeof t !== 'object') return; t = t[k]; } if (t && typeof t === 'object') delete t[last]; };
   function collect() {
