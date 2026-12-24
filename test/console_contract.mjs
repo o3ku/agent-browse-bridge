@@ -60,4 +60,20 @@ ok(html.includes("path === 'web.port'"), 'settings validates web.port');
 ok(html.includes('需要有效数字'), 'settings rejects empty/invalid numbers instead of writing 0');
 ok(html.includes('/api/restart') && html.includes('/api/config'), 'settings save/restart APIs wired');
 
+// Session lifecycle endpoints (list/create/delete/send/read/open/stop/decide).
+for (const ep of ['/api/tasks', '/api/session/create', '/api/session/open', '/api/session/read',
+  '/api/session/send', '/api/session/stop', '/api/session/decide', '/api/session/older']) {
+  ok(html.includes(ep), `session endpoint wired: ${ep}`);
+}
+ok(html.includes("manage(t, 'delete')") && html.includes("manage(t, 'archive')")
+  && html.includes("manage(t, 'rename'"), 'session rename/archive/delete actions wired');
+ok(html.includes('/api/ext/pair/approve') && html.includes('/api/ext/pair/reject'),
+  'pair approve/reject endpoints wired');
+ok(html.includes('extStaleBanner') && html.includes('bundledExtVersion'),
+  'extension stale-version banner wired');
+const optsHtml = read('extension/options.html');
+ok(optsHtml.includes('id="pair"') && optsHtml.includes('id="unpair"'),
+  'options page has manual pair + disconnect buttons');
+ok(opts.includes('paused: true'), 'disconnect pauses the extension');
+
 console.log(`console-contract: ${n} checks passed`);

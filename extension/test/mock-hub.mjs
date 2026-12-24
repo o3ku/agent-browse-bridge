@@ -3232,4 +3232,24 @@ await test('hub deadlineMs caps dispatch; eval interrupted by navigation; site q
 });
 
 
+await test('disconnect: paused/stop never reconnect; unpause with pairing reconnects', async () => {
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
+  const config = { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell', paused: true };
+  const ext = makeExtension({ hub, adapter: new FakeAdapter(), timers, config });
+  await ext.connection.ensureConnected();
+  await flush();
+  assert.equal(hub.connectCount, 0, 'paused (断开配对) never connects');
+  config.paused = false;
+  await ext.connection.restart();
+  await flush();
+  assert.equal(ext.connection.state, 'connected', 'paired extension reconnects after unpause');
+  ext.connection.stop();
+  const before = hub.connectCount;
+  await timers.advance(5 * 60_000);
+  await flush();
+  assert.equal(hub.connectCount, before, 'stopped connection stays down');
+});
+
+
 console.log(`mock-hub: ${passed} test groups passed`);
