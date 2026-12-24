@@ -97,7 +97,17 @@ if (-not $src) {
   $src = Join-Path $env:TEMP "agent-bridge-$Version"
   if (Test-Path $src) { Remove-Item $src -Recurse -Force }
   New-Item -ItemType Directory -Path $src | Out-Null
-  Expand-Archive -Path $zip -DestinationPath $src -Force
+  # Not Expand-Archive -Force: that calls ZipFile.ExtractToDirectory(src, dst, overwrite), a 3-arg
+  # overload missing from .NET Framework (Windows PowerShell 5.1) -> "Cannot find an overload ...
+  # argument count: 3". $src was just recreated empty, so the 2-arg overload (everywhere) suffices.
+  try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $src)
+  } catch {
+    if (Test-Path $src) { Remove-Item $src -Recurse -Force }
+    New-Item -ItemType Directory -Path $src | Out-Null
+    Expand-Archive -Path $zip -DestinationPath $src
+  }
   Say "unzipped to $src"
 }
 
