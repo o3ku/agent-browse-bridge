@@ -8,11 +8,11 @@
 - **debugger 不长占**：按需 attach + 空闲 5–10 s 超时 detach（扩展侧计时，hub 在 `welcome.policy` 下发策略；空闲定义见 §6）；一次发送流程（snapshot→click→fill）共用一次 attach。`eval` / `navigate` / 事件观察不走 debugger。
 - **不做广播式自动发现**：不扫端口、不 mDNS。扩展装好自动连默认 `ws://127.0.0.1:3220/api/ext`（或上次配对成功的地址，存 `chrome.storage.local`）；hub 改过端口/在局域网另一台机器时，options 页只改 IP/端口。之后自动连接 + 断线重连。hub 侧靠连接注册表发现浏览器。
 - **配对（自动发现 + 控制台确认）**：未配对扩展连上后发 `pair_request`（浏览器类型/扩展版本/随机请求 ID，无令牌）；hub 控制台出现待确认卡片（可改节点名，默认 `edge-<机器名>`，显示来源 IP），确认后 hub 生成 `rand_hex(32)` 长期密钥经该连接下发，扩展存储后走 `hello` 自动重连。**不做** 6 位一次性码，也不再有配对链接粘贴；确认闸门就是安全边界——待确认请求限流（总数/单 IP/每分钟）+ 10 分钟超时，拒绝后扩展长退避不刷卡片。每浏览器一把独立密钥，可单独吊销；吊销后扩展清除令牌、回到待配对。旧配对链接签发的令牌继续可用。
-- **多浏览器**：每浏览器一条 WS 连接；hub 按（浏览器, 站点）分配 claim，`@后缀` 路由、无后缀走 `defaultBrowser`，与现有 `browser_id_for` 规则一致。单浏览器为主，`@` 路由次要。
+- **多浏览器 / 单 hub 跨机**：每浏览器一条 WS 连接，浏览器可以在局域网其它机器上（扩展 options 页填 hub 的局域网 IP/端口，hub 需 `web.host: 0.0.0.0` + 防火墙放行）；hub 按（浏览器, 站点）分配 claim。`@后缀` 是**完整 browserId、原样路由**（配对确认时定的节点名，如 `muse@edge-5`、`muse@c`）；只有裸浏览器产品名（`edge`/`vivaldi`/…，含 `defaultBrowser: edge`）与旧 `name-this-computer` 形式展开为本机 `<产品>-<机器名>`。这样三台机器只跑一个 hub、每台只装扩展，不需要每台 hub + federation。
 
 ## 1. 传输与帧格式
 
-- 传输：loopback WebSocket，hub 控制台同端口 `/api/ext`。本机不新增任何无鉴权端口；浏览器侧不监听 TCP。hub 校验升级请求 `Origin` 必须是 `chrome-extension://<id>`（http/https/null → 403），防任意本机网页发起升级占握手槽（WebSocket 不受 CORS 约束）。期望 `<id>` 由 manifest 固定 `key` 推导（SHA-256 前 16 字节映射 a–p），hub 按推导值严格比对，不接受任意扩展 origin。
+- 传输：WebSocket，hub 控制台同端口 `/api/ext`（本机 loopback 或局域网，见 §0 单 hub 跨机；局域网为明文 `ws://`，与远程节点同一取舍，跨网走 Tailscale）。本机不新增任何无鉴权端口；浏览器侧不监听 TCP。hub 校验升级请求 `Origin` 必须是 `chrome-extension://<id>`（http/https/null → 403），防任意本机网页发起升级占握手槽（WebSocket 不受 CORS 约束）。期望 `<id>` 由 manifest 固定 `key` 推导（SHA-256 前 16 字节映射 a–p），hub 按推导值严格比对，不接受任意扩展 origin。
 - 每帧一个 JSON 文本帧，三种形态：
 
 ```jsonc
@@ -127,6 +127,10 @@
 | `press` | `{site, ref? \| selector?, key}` | `{}` | 30 s | **否** |
 | `fill` | `{site, ref? \| selector?, value, submit, force}` | `{}` | 60 s | **否**（含 submit 时） |
 | `upload` | `{site, files: [本机绝对路径…], selector?: "input[type=file]"}` | `{}` | 120 s | **否** |
+| `upload_begin` | `{site, files: [{name, size, type?}], selector?}` | `{uploadId}` | 30 s | 否 |
+| `upload_chunk` | `{site, uploadId, fileIndex, offset, data: <base64>}` | `{received}` | 30 s | 是（已覆盖分片重发为 no-op） |
+| `upload_commit` | `{site, uploadId}` | `{}` | 120 s | **否** |
+| `upload_abort` | `{site, uploadId}` | `{}` | 5 s | 是 |
 | `status` | `{}` | `{browserId, extVersion, tabs, attachedSites: ["muse"], evalVia: {muse: "direct" \| "nonce"}}` | 5 s | 是 |
 | `open` | `{site, url, active?: bool, fresh?: bool, restoreWindow?: bool}` | `{tabId}` | 15 s | 是 |
 | `close` | `{site}` | `{}` | 5 s | 是 |
@@ -142,7 +146,8 @@
 - `click`：`ref` 或 `selector` **都是可信点击**（按需 attach → `DOM.scrollIntoViewIfNeeded` + `DOM.getBoxModel` + 视口/遮挡校验 + `Input.dispatchMouseEvent`；selector 先 `DOM.querySelector` 解析为 backendDOMNodeId）。DOM click 只作 CDP 失败时的兜底，且 result 标 `via: "dom"`。被遮挡/不可见 → `not_actionable`（§9）。`click` 因此在 §6 的 attach 列表内。
 - `press`：`key` 集合至少 `Enter, Escape, Tab, Shift+Tab, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, a-z, 0-9`，其它 → `invalid_params`。`ref`/`selector` 可解析则先 focus；`selector: "body"` 不 focus。
 - `fill`：focus → `Input.insertText(value)`（多行原样）→ `submit: true` 对焦点元素 dispatch Enter（keyDown 带 `text: "\r"` + keyUp）；`force: true` 跳过可见/可用检查但仍须可编辑，否则 `not_actionable`，且 `force` 同时替换原有内容（focus 后全选 + Backspace 再插入，与 relay/旧驱动一致）。
-- `upload` 按需 attach → `DOM.setFileInputFiles({files, nodeId})`（nodeId 由 selector 解析）；selector 解析不到时先在 MAIN world 点附件按钮（`Attach file`/`Add attachment`）等 800 ms 再查一次（hark 的 input 按需创建），仍无才 `invalid_params`。文件由**浏览器进程**直接读取 hub 所在机器上的本机绝对路径——hub 与浏览器恒在同一台机器，内容不经扩展、不过 WS；大小上限沿用现有 32/64 MiB（单文件/总）。
+- `upload`（本机浏览器，连接来源为 loopback）：按需 attach → `DOM.setFileInputFiles({files, nodeId})`（nodeId 由 selector 解析）；selector 解析不到时先在 MAIN world 点附件按钮（`Attach file`/`Add attachment`）等 800 ms 再查一次（hark 的 input 按需创建），仍无才 `invalid_params`。文件由**浏览器进程**直接读取 hub 所在机器上的本机绝对路径，内容不经扩展、不过 WS（快路径）；大小上限沿用现有 32/64 MiB（单文件/总）。
+- **跨机 upload**（连接来源非 loopback，单 hub + 局域网扩展）：hub 的临时路径在被控机上不存在，扩展也不能写临时文件供 `setFileInputFiles`。hub 改走 `upload_begin`（声明 `[{name,size}]`，≤16 文件、单文件 ≤32 MiB、总 ≤64 MiB）→ `upload_chunk` 顺序分片（384 KiB 原始字节/片，base64 后 ≈512 KiB，守 1 MiB 帧上限；offset 必须等于已收字节，已覆盖分片重发为 no-op，其它乱序 `invalid_params`）→ `upload_commit`。扩展把分片累积在页面 MAIN 世界（`window.__abUpload`，5 分钟过期），commit 时构造 `File` 对象经 `DataTransfer` 赋给 selector 的 input 并派发 `input`/`change` 事件（input 不存在时同样先点附件按钮等 800 ms）；`upload_abort` 清页面累积。任一步失败 hub 尽力 abort；整笔 upload 仍非幂等（§7）。页面导航会丢累积，commit 回 `invalid_params` 需整笔重来。
 - `status`：hub 以连接/attach/tabs 事件维护状态，`status` 只在「诊断」刷新时调用，不随控制台 2 s 轮询。
 - `close_tab` 供控制台「关闭遗留页」用（现 `POST /api/tabs/close`）；只关 muse/hark host 的页，其它 host → `invalid_params`。
 

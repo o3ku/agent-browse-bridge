@@ -77,7 +77,8 @@ pub const SOCKET_CAP_BYTES: usize = 64 * 1024 * 1024;
 /// Extension-side execution caps (protocol §4). The hub's own deadline is the caller's, clamped to these.
 pub fn ext_cap_ms(method: &str) -> u64 {
     match method {
-        "eval" | "upload" => 120_000,
+        "eval" | "upload" | "upload_commit" => 120_000,
+        "upload_begin" | "upload_chunk" => 30_000,
         "snapshot" | "click" | "fill" => 60_000,
         "press" | "navigate" | "reload" => 30_000,
         "open" => 15_000,
@@ -183,6 +184,9 @@ pub struct Conn {
     pub ext_version: Arc<str>,
     pub proto_version: u64,
     pub connected_at: Instant,
+    /// TCP peer of this connection: loopback = browser on the hub machine (upload paths are local);
+    /// anything else is a LAN browser whose filesystem the hub's temp paths do not exist on (§4).
+    pub peer_ip: IpAddr,
     tx: tokio::sync::mpsc::UnboundedSender<Out>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, ExtError>>>>>,
     next_id: Arc<AtomicU64>,
@@ -586,6 +590,52 @@ impl ExtRegistry {
         self.conn(&browser).ok_or_else(|| ExtError::not_connected(&browser))?.call(method, params, deadline).await
     }
 
+    /// Upload files to a claimed page (§4). A loopback browser shares this machine's filesystem, so the
+    /// local paths go straight to `DOM.setFileInputFiles` (fast path, no content over the wire). A LAN
+    /// browser (single hub, extensions on other machines) cannot read hub temp paths: content is sent
+    /// as base64 chunks — 384 KiB raw per frame, ~512 KiB encoded, under the 1 MiB hub -> extension
+    /// cap — and the extension assembles File objects in the page. Any failure mid-sequence aborts
+    /// the page-side assembly; the upload as a whole stays non-idempotent (§7).
+    pub async fn upload(&self, browser: &str, family: &str, paths: &[String], selector: &str, deadline: Instant) -> std::result::Result<Value, ExtError> {
+        use base64::Engine;
+        let conn = self.conn(browser).ok_or_else(|| ExtError::not_connected(browser))?;
+        if conn.peer_ip.is_loopback() {
+            return self.call(browser, family, "upload", json!({ "files": paths, "selector": selector }), deadline).await;
+        }
+        // Read everything before begin: a missing/oversized file fails before any page state exists.
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut total = 0usize;
+        for path in paths {
+            let bytes = std::fs::read(path).map_err(|e| ExtError::new("invalid_params", format!("upload file unreadable: {path}: {e}")))?;
+            if bytes.len() > 32 * 1024 * 1024 { return Err(ExtError::new("too_large", format!("upload file exceeds 32 MiB: {path}"))); }
+            total += bytes.len();
+            if total > 64 * 1024 * 1024 { return Err(ExtError::new("too_large", "upload total exceeds 64 MiB")); }
+            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "upload".into());
+            files.push((name, bytes));
+        }
+        if files.is_empty() || files.len() > 16 { return Err(ExtError::new("invalid_params", "upload needs 1..=16 files")); }
+        let meta: Vec<Value> = files.iter().map(|(name, b)| json!({ "name": name, "size": b.len() })).collect();
+        let begun = self.call(browser, family, "upload_begin", json!({ "files": meta, "selector": selector }), deadline).await?;
+        let upload_id = begun.get("uploadId").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if upload_id.is_empty() { return Err(ExtError::new("internal", "upload_begin reply missing uploadId")); }
+        let seq = async {
+            for (i, (_, bytes)) in files.iter().enumerate() {
+                for (j, chunk) in bytes.chunks(384 * 1024).enumerate() {
+                    self.call(browser, family, "upload_chunk", json!({
+                        "uploadId": upload_id, "fileIndex": i, "offset": j * 384 * 1024,
+                        "data": base64::engine::general_purpose::STANDARD.encode(chunk),
+                    }), deadline).await?;
+                }
+            }
+            self.call(browser, family, "upload_commit", json!({ "uploadId": upload_id }), deadline).await
+        }.await;
+        if seq.is_err() {
+            let _ = self.call(browser, family, "upload_abort", json!({ "uploadId": upload_id }),
+                Instant::now() + Duration::from_secs(5)).await;
+        }
+        seq
+    }
+
     /// Claim allocation from a `tabs` event (§3): for every site bound to this browser, pick the candidate by
     /// last URL -> marked -> most recently accessed, `claim` it (idempotent on the extension side; we skip when
     /// nothing changed), or `open` the site's home when there is no candidate. Bookkeeping is optimistic and
@@ -849,7 +899,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
     // ---- validate + bind + supersede/duplicate + register, atomically ----
     // The lock guards bookkeeping only; the refusal write happens after it is released, so a hello whose
     // socket never drains cannot hold the lock against other registrations or a revoke.
-    let verdict = admit_hello(&registry, &browser, token, &ext_version, proto, tx).await;
+    let verdict = admit_hello(&registry, &browser, token, &ext_version, proto, peer.ip(), tx).await;
     let (conn, newly_bound) = match verdict {
         Ok(v) => v,
         Err((code, message, close)) => {
@@ -915,7 +965,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
 /// Validate the hello's token, bind it to this browser, supersede a same-token connection or refuse a
 /// different token, and register the new connection — all under the registry lock. The refusal (code,
 /// message, close code) is returned, never written to the socket here.
-async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ext_version: &str, proto: u64, tx: tokio::sync::mpsc::UnboundedSender<Out>) -> std::result::Result<(Arc<Conn>, bool), (&'static str, String, u16)> {
+async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ext_version: &str, proto: u64, peer_ip: IpAddr, tx: tokio::sync::mpsc::UnboundedSender<Out>) -> std::result::Result<(Arc<Conn>, bool), (&'static str, String, u16)> {
     let _g = registry.register_lock.lock().await;
     let tok = match registry.find_token(token) {
         Some(t) => t,
@@ -943,7 +993,7 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
     }
     let newly_bound = registry.bind_token_in_memory(&tok.id, browser);
     let conn = Arc::new(Conn {
-        browser_id: browser.to_string().into(), token_id: tok.id.clone().into(), generation: registry.generation.fetch_add(1, Ordering::SeqCst), ext_version: ext_version.to_string().into(), proto_version: proto, connected_at: Instant::now(),
+        browser_id: browser.to_string().into(), token_id: tok.id.clone().into(), generation: registry.generation.fetch_add(1, Ordering::SeqCst), ext_version: ext_version.to_string().into(), proto_version: proto, connected_at: Instant::now(), peer_ip,
         tx, pending: Arc::default(), next_id: Arc::new(AtomicU64::new(1)),
         tabs: Arc::default(), claims: Arc::default(), claim_tab: Arc::default(), attached: Arc::default(), tabs_seen: Arc::default(), last_rx: Arc::new(Mutex::new(Instant::now())),
     });

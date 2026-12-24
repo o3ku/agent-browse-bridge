@@ -163,15 +163,23 @@ impl Config {
 }
 
 impl Config {
-    /// Relay browser id for a site: its own suffix, else `defaultBrowser`, else None (= relay default). The suffix
-    /// `name-this-computer` means the relay's `name-<COMPUTERNAME lowercase>`.
+    /// Browser id for a site: its own suffix, else `defaultBrowser`, else None (= relay default).
+    /// A suffix is a complete browserId and is used verbatim (`edge-5`, `c`, `edge-dell` — the
+    /// single-hub LAN case names remote browsers at pair confirmation, and those names must route
+    /// as-is). Only a bare browser product (`edge`, `vivaldi`, …) or the legacy `name-this-computer`
+    /// form means "this machine's <product>", and gets `-<COMPUTERNAME lowercase>` appended.
     pub fn browser_id_for(&self, site: &str) -> Option<String> {
         let raw = crate::types::browser_of(site).map(|b| b.to_string()).or_else(|| self.default_browser.clone())?;
         let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default().to_lowercase();
-        // The relay names a browser `<product>-<machine>` (edge-dell, helium-dell). Config may give the product
-        // (`edge`, `helium-this-computer`) or the full id (`edge-dell`); only the former gets the host appended.
-        let name = raw.strip_suffix("-this-computer").unwrap_or(&raw).to_string();
-        Some(if name.ends_with(&format!("-{host}")) { name } else { format!("{name}-{host}") })
+        if let Some(product) = raw.strip_suffix("-this-computer") {
+            return Some(format!("{product}-{host}"));
+        }
+        const PRODUCTS: &[&str] = &["edge", "chrome", "chromium", "vivaldi", "helium", "brave", "opera", "arc"];
+        if PRODUCTS.contains(&raw.to_ascii_lowercase().as_str()) {
+            Some(format!("{}-{host}", raw.to_ascii_lowercase()))
+        } else {
+            Some(raw)
+        }
     }
 }
 
@@ -237,6 +245,11 @@ mod tests {
         // A full relay id (already ends in -<host>) is left alone; only a bare product gets the host appended.
         assert_eq!(c.browser_id_for(&format!("muse@edge-{host}")), Some(format!("edge-{host}")));
         assert_eq!(c.browser_id_for("muse@helium-this-computer"), Some(format!("helium-{host}")));
+        // Complete browserIds route verbatim (single hub + LAN extensions): a remote node named at
+        // pair confirmation must not gain this machine's name. Bare products still expand locally.
+        assert_eq!(c.browser_id_for("muse@edge-5"), Some("edge-5".to_string()));
+        assert_eq!(c.browser_id_for("muse@c"), Some("c".to_string()));
+        assert_eq!(c.browser_id_for("muse@vivaldi"), Some(format!("vivaldi-{host}")));
         assert_eq!(site_slug("muse@helium-this-computer"), "muse-helium-this-computer");
         assert_eq!(site_slug("hark"), "hark");
     }

@@ -33,6 +33,8 @@ export class DebuggerSessions {
     this.idleDetachMs = DEFAULT_IDLE_DETACH_MS;
     this.sessions = new Map(); // site -> session (attached or attaching)
     this.detaching = new Map(); // tabId -> in-flight self-initiated detach
+    this.uploads = new Map(); // uploadId -> cross-machine upload state (§4)
+    this.uploadSeq = 0;
   }
 
   // welcome.policy (protocol §2/§6). Out-of-range values are clamped to a
@@ -633,6 +635,137 @@ export class DebuggerSessions {
     } finally {
       this.endRequest(site);
     }
+  }
+
+  // ---- cross-machine upload (protocol §4) ----
+  // The hub is on another LAN machine, so its temp paths mean nothing here
+  // and an extension cannot write a temp file for DOM.setFileInputFiles.
+  // Content therefore arrives as base64 chunks (each hub frame <= 1 MiB),
+  // is accumulated in the page itself (MAIN world, window.__abUpload), and
+  // commit constructs File objects and assigns them to the input via
+  // DataTransfer + input/change events — the same surface a user pick
+  // produces. Local browsers keep the path fast path in upload() above.
+
+  async pageEval(tabId, expression) {
+    const r = await this.adapter.executeScript(tabId, expression);
+    return r?.value;
+  }
+
+  async uploadBegin(site, tabId, params = {}) {
+    const files = params.files;
+    const selector = params.selector ?? 'input[type=file]';
+    if (!Array.isArray(files) || files.length === 0 || files.length > 16
+      || files.some((f) => !f || typeof f.name !== 'string' || !f.name
+        || !Number.isSafeInteger(f.size) || f.size < 0 || f.size > 32 * 1024 * 1024)) {
+      throw new ExtError('invalid_params', 'upload_begin files must be [{name, size}] (<=16 files, <=32 MiB each)');
+    }
+    if (files.reduce((a, f) => a + f.size, 0) > 64 * 1024 * 1024) {
+      throw new ExtError('invalid_params', 'upload_begin total exceeds 64 MiB');
+    }
+    if (typeof selector !== 'string' || !selector) {
+      throw new ExtError('invalid_params', 'upload selector must be a non-empty string');
+    }
+    const uploadId = `u${++this.uploadSeq}`;
+    const meta = files.map((f) => ({ name: f.name, size: f.size, type: typeof f.type === 'string' ? f.type : '' }));
+    await this.pageEval(tabId,
+      `(() => { window.__abUpload = window.__abUpload || {};`
+      + `window.__abUpload[${JSON.stringify(uploadId)}] = { files: ${JSON.stringify(meta)}.map((m) => ({ ...m, parts: [], received: 0 })) };`
+      + `return true; })()`);
+    this.uploads.set(uploadId, {
+      site, tabId, selector,
+      files: meta.map((m) => ({ ...m, received: 0 })),
+      expires: Date.now() + 5 * 60_000,
+    });
+    return { uploadId };
+  }
+
+  uploadState(site, tabId, params) {
+    const st = this.uploads.get(params?.uploadId);
+    if (!st || st.site !== site || st.tabId !== tabId || st.expires < Date.now()) {
+      if (st) this.uploads.delete(params.uploadId);
+      throw new ExtError('invalid_params', 'unknown or expired uploadId; restart the upload');
+    }
+    return st;
+  }
+
+  async uploadChunk(site, tabId, params = {}) {
+    const st = this.uploadState(site, tabId, params);
+    const { fileIndex, offset, data } = params;
+    const file = st.files[fileIndex];
+    if (!file || !Number.isSafeInteger(offset) || typeof data !== 'string'
+      || !/^[A-Za-z0-9+/=]+$/.test(data)) {
+      throw new ExtError('invalid_params', 'upload_chunk needs fileIndex, offset and base64 data');
+    }
+    // Sequential offsets only; a repeated chunk (hub retry after a lost
+    // response) at an already-covered offset is a no-op, anything else
+    // would corrupt assembly.
+    const byteLen = Math.floor(data.replace(/=+$/, '').length * 3 / 4);
+    if (offset < file.received && offset + byteLen <= file.received) return { received: file.received };
+    if (offset !== file.received || offset + byteLen > file.size) {
+      throw new ExtError('invalid_params', `upload_chunk offset ${offset} != received ${file.received} (size ${file.size})`);
+    }
+    const got = await this.pageEval(tabId,
+      `(() => { const u = window.__abUpload && window.__abUpload[${JSON.stringify(params.uploadId)}];`
+      + `if (!u) return -1; const f = u.files[${fileIndex}];`
+      + `if (f.received !== ${offset}) return f.received;`
+      + `const bin = atob(${JSON.stringify(data)}); const bytes = new Uint8Array(bin.length);`
+      + `for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);`
+      + `f.parts.push(bytes); f.received += bytes.length; return f.received; })()`);
+    if (got !== offset + byteLen) {
+      throw new ExtError('invalid_params', `upload assembly lost (page received ${got}); restart the upload`);
+    }
+    file.received = got;
+    st.expires = Date.now() + 5 * 60_000;
+    return { received: got };
+  }
+
+  async uploadCommit(site, tabId, params = {}) {
+    const st = this.uploadState(site, tabId, params);
+    if (st.files.some((f) => f.received !== f.size)) {
+      throw new ExtError('invalid_params', 'upload_commit before all chunks arrived');
+    }
+    this.beginRequest(site);
+    try {
+      // Same on-demand input handling as upload(): hark creates its file
+      // input only after the attach button is clicked.
+      const assign = () => this.pageEval(tabId,
+        `(() => { const u = window.__abUpload && window.__abUpload[${JSON.stringify(params.uploadId)}];`
+        + `if (!u) return 'lost';`
+        + `const input = document.querySelector(${JSON.stringify(st.selector)});`
+        + `if (!input) return 'no-input';`
+        + `const dt = new DataTransfer();`
+        + `for (const f of u.files) dt.items.add(new File(f.parts, f.name, { type: f.type || undefined }));`
+        + `input.files = dt.files;`
+        + `input.dispatchEvent(new Event('input', { bubbles: true }));`
+        + `input.dispatchEvent(new Event('change', { bubbles: true }));`
+        + `delete window.__abUpload[${JSON.stringify(params.uploadId)}];`
+        + `return 'ok'; })()`);
+      let r = await assign();
+      if (r === 'no-input') {
+        await this.adapter.executeScript(tabId, ATTACH_BUTTON_CLICK).catch((e) => {
+          this.log(`upload 点附件按钮失败：${e.message}`);
+        });
+        await new Promise((res) => this.timers.setTimeout(res, 800));
+        r = await assign();
+      }
+      if (r !== 'ok') {
+        throw new ExtError('invalid_params', r === 'lost'
+          ? 'upload assembly lost (page navigated?); restart the upload'
+          : `selector not found: ${st.selector}`);
+      }
+      this.uploads.delete(params.uploadId);
+      return {};
+    } finally {
+      this.endRequest(site);
+    }
+  }
+
+  async uploadAbort(site, tabId, params = {}) {
+    this.uploads.delete(params?.uploadId);
+    await this.pageEval(tabId,
+      `(() => { if (window.__abUpload) delete window.__abUpload[${JSON.stringify(String(params?.uploadId ?? ''))}]; return true; })()`)
+      .catch(() => {});
+    return {};
   }
 }
 

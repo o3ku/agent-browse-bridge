@@ -1423,6 +1423,60 @@ await test('fill: insertText verbatim + submit Enter, force/editable rules; uplo
   connection.stop();
 });
 
+await test('cross-machine upload: chunked content assembled in page (protocol §4)', async () => {
+  const { adapter, req, connection } = await makeStage3();
+  // Run the injected expressions for real against page stubs.
+  const input = { files: null, events: [], dispatchEvent(e) { this.events.push(e.type); return true; } };
+  globalThis.window = globalThis;
+  globalThis.document = { querySelector: (sel) => (sel === 'input[type=file]' ? input : null) };
+  globalThis.DataTransfer = class { constructor() { this.items = { add: (f) => this._f.push(f) }; this._f = []; } get files() { return this._f; } };
+  adapter.evalImpl = async (tabId, expression) => eval(expression);
+  try {
+    const data = Buffer.from('hello cross-machine upload');
+    const b64 = data.toString('base64');
+    const { uploadId } = await req('upload_begin', {
+      site: 'muse', files: [{ name: 'a.txt', size: data.length, type: 'text/plain' }],
+    });
+    assert.ok(uploadId);
+    // Out-of-order chunk refused; sequential chunks accepted; a repeat of a
+    // covered chunk is a no-op (hub retry after a lost response).
+    await assert.rejects(
+      req('upload_chunk', { site: 'muse', uploadId, fileIndex: 0, offset: 5, data: b64 }),
+      (e) => e.code === 'invalid_params',
+    );
+    const half = Math.floor(data.length / 2);
+    assert.deepEqual(
+      await req('upload_chunk', { site: 'muse', uploadId, fileIndex: 0, offset: 0, data: data.subarray(0, half).toString('base64') }),
+      { received: half },
+    );
+    assert.deepEqual(
+      await req('upload_chunk', { site: 'muse', uploadId, fileIndex: 0, offset: 0, data: data.subarray(0, half).toString('base64') }),
+      { received: half },
+    );
+    // Commit before complete refused.
+    await assert.rejects(req('upload_commit', { site: 'muse', uploadId }), (e) => e.code === 'invalid_params');
+    await req('upload_chunk', { site: 'muse', uploadId, fileIndex: 0, offset: half, data: data.subarray(half).toString('base64') });
+    assert.deepEqual(await req('upload_commit', { site: 'muse', uploadId }), {});
+    assert.equal(input.files.length, 1);
+    assert.equal(input.files[0].name, 'a.txt');
+    assert.equal(await input.files[0].text(), 'hello cross-machine upload');
+    assert.deepEqual(input.events, ['input', 'change']);
+    // Oversized declarations refused at begin.
+    await assert.rejects(
+      req('upload_begin', { site: 'muse', files: [{ name: 'big', size: 33 * 1024 * 1024 }] }),
+      (e) => e.code === 'invalid_params',
+    );
+    // Abort clears page state.
+    const second = await req('upload_begin', { site: 'muse', files: [{ name: 'b.txt', size: 1 }] });
+    await req('upload_abort', { site: 'muse', uploadId: second.uploadId });
+    assert.equal(globalThis.__abUpload[second.uploadId], undefined);
+  } finally {
+    delete globalThis.window; delete globalThis.document; delete globalThis.DataTransfer;
+    delete globalThis.__abUpload;
+  }
+  connection.stop();
+});
+
 await test('debugger_busy, external detach, release/navigation/tab-gone reasons', async () => {
   const { adapter, req, attachEvents, tabs, connection } = await makeStage3();
 
