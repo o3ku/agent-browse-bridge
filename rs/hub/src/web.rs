@@ -23,6 +23,19 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::ReceiverStream;
 
+/// MCP tool calls currently executing. A hub restart interrupts them, so the restart endpoint refuses
+/// (409) while any are in flight unless the console confirms with `force` — the check must be
+/// server-side, or a call starting between the console's busy check and the restart slips through.
+static MCP_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct McpGuard;
+impl McpGuard {
+    fn new() -> Self { MCP_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Self }
+}
+impl Drop for McpGuard {
+    fn drop(&mut self) { MCP_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
+}
+fn mcp_in_flight() -> usize { MCP_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) }
+
 pub struct WebDeps {
     pub cfg: Config,
     pub cfg_path: PathBuf,
@@ -335,8 +348,8 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         }
         if method == Method::POST && path == "/api/ext/tokens/revoke" {
             return Ok(match deps.ext.revoke_token(body["id"].as_str().unwrap_or("")).await {
-                Ok(true) => jresp(StatusCode::OK, json!({ "ok": true })),
-                Ok(false) => eresp(StatusCode::NOT_FOUND, "no such token"),
+                Ok(v) if v["ok"].as_bool() == Some(true) => jresp(StatusCode::OK, v),
+                Ok(_) => eresp(StatusCode::NOT_FOUND, "no such token"),
                 Err(e) => eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             });
         }
@@ -376,6 +389,18 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
     }
     if method == Method::POST && path == "/api/restart" {
         if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
+        // Busy guard (race-proof half; the console checks reply-busy itself and asks): an MCP call in
+        // flight or a pending pair request would be cut by the restart, so refuse unless the console
+        // confirmed with {force:true} after naming what is busy. Pending pairs re-request after the
+        // restart, MCP calls do not.
+        let force = read_body(req).await.ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["force"].as_bool()).unwrap_or(false);
+        let (mcp, pending) = (mcp_in_flight(), deps.ext.pending_count());
+        if !force && (mcp > 0 || pending > 0) {
+            return Ok(jresp(StatusCode::CONFLICT, json!({ "ok": false, "error": "hub busy: restart would interrupt in-flight work",
+                "mcpInFlight": mcp, "pendingPairs": pending })));
+        }
         // Console "save & restart": answer first, then exit so the supervisor relaunches the hub with the
         // new config (port/token changes only take effect at startup). Console-only (above):
         // a remote key must not restart this hub. The supervisor's relaunch
@@ -481,7 +506,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         // The registries own their sections: a console page that loaded its config before a key was
         // revoked (or rotated) would otherwise PUT the stale list back and resurrect it (review of
         // PR #2). Whatever the payload says, the live access keys / remotes / extension tokens win.
-        overlay_managed_sections(&mut v, deps.fed.access_keys(), deps.fed.remotes(), deps.ext.tokens());
+        overlay_managed_sections(&mut v, deps.fed.access_keys(), deps.fed.remotes(), deps.ext.extension_cfg());
         let yaml = serde_yaml::to_string(&v).unwrap_or_default();
         if let Err(e) = std::fs::write(&deps.cfg_path, yaml) { return Ok(eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())); }
         // Keep directed-access state in sync with what was just saved (the overlay above made the
@@ -650,7 +675,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
             crate::mcp::Action::Accepted => None,
             crate::mcp::Action::Call { id, name, args } => Some(match crate::mcp::validate_args(&name, &args) {
                 Some(problem) => crate::mcp::tool_error(id, &problem),
-                None => mcp_call(deps.clone(), id, &name, &args).await,
+                None => { let _guard = McpGuard::new(); mcp_call(deps.clone(), id, &name, &args).await }
             }),
         };
         return Ok(match out {
@@ -1119,14 +1144,14 @@ fn is_masked(s: &str) -> bool {
 /// dropping them when empty. Keys/tokens are only ever minted or revoked through their own APIs, so a
 /// config PUT carrying an older list must never decide what the file says (PR #2 review: that resurrected
 /// revoked keys; the same path would have resurrected revoked extension tokens).
-fn overlay_managed_sections(v: &mut Value, access_keys: Vec<crate::config::RemoteKeyCfg>, remotes: Vec<crate::config::RemoteNodeCfg>, ext_tokens: Vec<crate::config::ExtTokenCfg>) {
+fn overlay_managed_sections(v: &mut Value, access_keys: Vec<crate::config::RemoteKeyCfg>, remotes: Vec<crate::config::RemoteNodeCfg>, ext_cfg: crate::config::ExtensionCfg) {
     let Some(map) = v.as_object_mut() else { return };
     if access_keys.is_empty() { map.remove("remoteAccess"); }
     else if let Ok(x) = serde_json::to_value(crate::config::RemoteAccessCfg { keys: access_keys }) { map.insert("remoteAccess".into(), x); }
     if remotes.is_empty() { map.remove("remotes"); }
     else if let Ok(x) = serde_json::to_value(&remotes) { map.insert("remotes".into(), x); }
-    if ext_tokens.is_empty() { map.remove("extension"); }
-    else if let Ok(x) = serde_json::to_value(crate::config::ExtensionCfg { tokens: ext_tokens }) { map.insert("extension".into(), x); }
+    if ext_cfg.tokens.is_empty() && ext_cfg.auto_tabs.is_empty() && !ext_cfg.auto_driver { map.remove("extension"); }
+    else if let Ok(x) = serde_json::to_value(&ext_cfg) { map.insert("extension".into(), x); }
 }
 
 fn restore_masked_secrets(new: &mut Value, old: &Value) {
@@ -1345,6 +1370,7 @@ async fn status(deps: Arc<WebDeps>, force_remote: bool) -> Value {
         "sites": sites,
         "remote": remote,
         "configPath": deps.cfg_path,
+        "mcpInFlight": mcp_in_flight(),
         "notify": null,
         "counts": {"logs": deps.hub.bus.logs.lock().len(), "traces": deps.hub.bus.traces.lock().len(), "inbound": deps.hub.bus.inbounds.lock().len(), "replies": deps.hub.bus.replies.lock().len()},
     })
@@ -1622,17 +1648,21 @@ mod remote_status_tests {
                 {"id": "t2", "label": "revoked", "key": "cccc3333dddd4444", "createdAt": 2}]}
         });
         let live_keys = vec![crate::config::RemoteKeyCfg { id: "k1".into(), label: "live".into(), key: "aaaa1111bbbb2222".into(), created_at: 1 }];
-        let live_tokens = vec![crate::config::ExtTokenCfg { id: "t1".into(), label: "live".into(), key: "aaaa1111bbbb2222".into(), created_at: 1, browser: Some("vivaldi-dell".into()) }];
-        overlay_managed_sections(&mut incoming, live_keys, vec![], live_tokens);
+        let live_ext = crate::config::ExtensionCfg {
+            tokens: vec![crate::config::ExtTokenCfg { id: "t1".into(), label: "live".into(), key: "aaaa1111bbbb2222".into(), created_at: 1, browser: Some("vivaldi-dell".into()) }],
+            auto_tabs: vec!["muse@vivaldi-dell".into()], auto_driver: true };
+        overlay_managed_sections(&mut incoming, live_keys, vec![], live_ext);
         let keys = incoming["remoteAccess"]["keys"].as_array().unwrap();
         assert_eq!(keys.len(), 1); assert_eq!(keys[0]["id"], "k1");
         assert!(incoming.get("remotes").is_none(), "no remote left -> section gone, not resurrected");
         let tokens = incoming["extension"]["tokens"].as_array().unwrap();
         assert_eq!(tokens.len(), 1); assert_eq!(tokens[0]["id"], "t1"); assert_eq!(tokens[0]["browser"], "vivaldi-dell");
+        assert_eq!(incoming["extension"]["autoTabs"], json!(["muse@vivaldi-dell"]), "auto-provision provenance survives a config save");
+        assert_eq!(incoming["extension"]["autoDriver"], true);
         assert_eq!(incoming["tabs"]["muse"], "muse", "the user's own edits survive");
         // Nothing live at all: every managed section is dropped, whatever the payload carried.
         let mut fresh = json!({ "remoteAccess": {"keys": [{"id": "k9", "label": "x", "key": "zzzz"}]}, "extension": {"tokens": []} });
-        overlay_managed_sections(&mut fresh, vec![], vec![], vec![]);
+        overlay_managed_sections(&mut fresh, vec![], vec![], crate::config::ExtensionCfg::default());
         assert!(fresh.get("remoteAccess").is_none() && fresh.get("extension").is_none());
     }
 

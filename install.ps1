@@ -24,6 +24,8 @@ param(
   [ValidateSet('browse','extension')][string]$Driver = 'browse',
   [switch]$Uninstall,
   [switch]$NoStart,
+  [switch]$NoOpen,       # do not open the console/guide page at the end (also $env:AGENT_BRIDGE_NO_OPEN=1)
+  [switch]$Open,         # open the console/guide page even on an upgrade/re-run (default: first install only)
   [switch]$NoAutostart,   # everything except the Startup-folder entry (tests, second installs)
   [switch]$Force          # stop a running agent-bridge without asking (non-interactive)
 )
@@ -41,6 +43,9 @@ function Has-Files($d) { (Test-Path (Join-Path $d 'agent-bridge.exe')) -and (Tes
 # `irm | iex` from inside the install dir must still download the release (otherwise "already there" keeps
 # the old page/ and public/ — which is how a 0.3.5 exe ended up serving a 0.2.x console page).
 $src = if ((Has-Files $here) -and ($here.TrimEnd('\') -ne $Dir.TrimEnd('\'))) { $here } else { $null }
+# An existing config.yaml means upgrade/re-run: the end-of-install page opening is first-install only
+# (re-opening the console on every upgrade is noise), unless -Open asks for it.
+$hadConfig = Test-Path (Join-Path $Dir 'config.yaml')
 # the config template ships as config.yaml.example (repo layout); older zips named it config.yaml
 function Template-In($d) { foreach ($n in 'config.yaml.example','config.yaml') { $p = Join-Path $d $n; if (Test-Path $p) { return $p } }; return $null }
 
@@ -164,7 +169,7 @@ if ($status -and $status.extension.connected -and $status.extension.browserConne
   Say "the browse extension is NOT connected to a browser yet."
   Say "1) Add it to Edge/Chrome/Helium from the Chrome Web Store (the page is opening now):"
   Say "     $store"
-  Start-Process $store
+  try { Start-Process $store } catch { Say "could not open the store page ($($_.Exception.Message)) - open it by hand: $store" }
   Say "2) Keep that browser open. Waiting up to 180 s for the extension to pair..."
   & $browse install --agent none --no-open --wait-seconds 180 --no-modify-path
   try { $status = (& $browse status --json 2>$null) -join "`n" | ConvertFrom-Json } catch {}
@@ -246,12 +251,26 @@ else {
 
 Write-Host ""
 Write-Host "  Console:  http://127.0.0.1:$port/#token=$token" -ForegroundColor Green
-if (-not $NoStart) {
-  Start-Process "http://127.0.0.1:$port/#token=$token"
-  if ($Driver -eq 'extension' -and (Test-Path (Join-Path $Dir 'extension'))) {
-    Start-Process explorer.exe (Join-Path $Dir 'extension')
-    Say "opened the console and the extension/ folder: load it unpacked, then confirm pairing in the console"
+# Open the guide page (console settings -> dedicated extension for -Driver extension, where the
+# three-step guide + "open extension folder" button live; plain console otherwise). First install
+# only by default; -Open forces, -NoOpen / $env:AGENT_BRIDGE_NO_OPEN=1 suppresses. An open failure
+# (no default browser, locked-down shell) never fails the install - the URL is printed above.
+$wantOpen = -not $NoOpen -and $env:AGENT_BRIDGE_NO_OPEN -ne '1' -and ($Open -or -not $hadConfig)
+if ($wantOpen -and $NoStart) {
+  Say "not opening the console page (-NoStart: the hub is not running yet); open the URL above after starting it"
+} elseif ($wantOpen) {
+  $escToken = [Uri]::EscapeDataString([string]$token)
+  $guide = if ($Driver -eq 'extension') { "http://127.0.0.1:$port/#settings=set-peers&token=$escToken" }
+           else { "http://127.0.0.1:$port/#token=$escToken" }
+  try {
+    Start-Process $guide
+    if ($Driver -eq 'extension') { Say "opened the pairing guide: load extension/ unpacked, then confirm pairing there" }
+    else { Say "opened the console" }
+  } catch {
+    Write-Host "  could not open the console page ($($_.Exception.Message)) - open the URL above by hand" -ForegroundColor Yellow
   }
+} elseif ($hadConfig -and -not $Open -and -not $NoOpen) {
+  Say "upgrade/re-run: not re-opening the console page (pass -Open to open it)"
 }
 Write-Host "  (login to hark.com / muse.ai in the browser that has the extension; the hub uses those tabs)" -ForegroundColor Gray
 Write-Host ""
