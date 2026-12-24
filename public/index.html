@@ -78,32 +78,17 @@
   .col .body { flex:1; min-height:0; overflow:auto; }
   /* Agent status bar: one quiet line under the title bar (muse-style: dot + text, meta right-aligned). */
   .agentbar { font-size:12.5px; color:var(--mut); box-sizing:border-box; }
-  .agentbar .adot, .sitegroup .title .adot, .chattabs .adot { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:var(--mut); }
-  .agentbar .adot.idle, .sitegroup .title .adot.idle, .chattabs .adot.idle { background:var(--ok); }
-  .agentbar .adot.busy, .sitegroup .title .adot.busy, .chattabs .adot.busy { background:var(--acc); animation:ab-pulse 1.2s ease-in-out infinite; }
-  .agentbar .adot.await, .sitegroup .title .adot.await, .chattabs .adot.await { background:var(--warn); border-radius:2px; transform:rotate(45deg) scale(.9); }
-  .agentbar .adot.blocked, .agentbar .adot.auth, .sitegroup .title .adot.blocked, .sitegroup .title .adot.auth, .chattabs .adot.blocked, .chattabs .adot.auth { background:var(--err); }
-  .agentbar .adot.offline, .sitegroup .title .adot.offline, .chattabs .adot.offline { background:transparent; border:1.5px solid var(--mut); width:6px; height:6px; }
-  @media (prefers-reduced-motion: reduce) { .agentbar .adot.busy, .sitegroup .title .adot.busy, .chattabs .adot.busy { animation:none; } }
+  .agentbar .adot, .sitegroup .title .adot { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:var(--mut); }
+  .agentbar .adot.idle, .sitegroup .title .adot.idle.idle { background:var(--ok); }
+  .agentbar .adot.busy, .sitegroup .title .adot.busy.busy { background:var(--acc); animation:ab-pulse 1.2s ease-in-out infinite; }
+  .agentbar .adot.await, .sitegroup .title .adot.await.await { background:var(--warn); border-radius:2px; transform:rotate(45deg) scale(.9); }
+  .agentbar .adot.blocked, .agentbar .adot.auth, .sitegroup .title .adot.blocked, .sitegroup .title .adot.auth.blocked.auth { background:var(--err); }
+  .agentbar .adot.offline, .sitegroup .title .adot.offline.offline { background:transparent; border:1.5px solid var(--mut); width:6px; height:6px; }
+  @media (prefers-reduced-motion: reduce) { .agentbar .adot.busy, .sitegroup .title .adot.busy.busy { animation:none; } }
   .agentbar .astate { color:var(--fg); font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .agentbar .adur { font-variant-numeric:tabular-nums; white-space:nowrap; }
 
   /* Pinned chat tabs (view tabs): cross-node/site, active tab drives the page, others are cached views. */
-  .chattabs { flex:none; display:flex; gap:4px; padding:6px 10px 0; overflow-x:auto; scrollbar-width:thin; }
-  .chattabs[hidden] { display:none; }
-  .ctab { flex:0 1 auto; min-width:0; max-width:220px; display:flex; align-items:center; gap:6px; padding:5px 6px 5px 10px; border:1px solid var(--line); border-bottom:0; border-radius:9px 9px 0 0; background:var(--panel2); color:var(--mut); cursor:pointer; font-size:12.5px; }
-  .ctab:hover { color:var(--fg); }
-  .ctab.active { background:var(--panel); color:var(--fg); box-shadow:inset 0 2px 0 var(--acc); }
-  .ctab .cn { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }
-  .ctab .cs { flex:none; font-size:10.5px; color:var(--mut); white-space:nowrap; }
-  .ctab .unread { flex:none; width:7px; height:7px; border-radius:50%; background:var(--acc); }
-  .ctab .cx { flex:0 0 18px; width:18px; height:18px; border:0; border-radius:5px; background:transparent; color:var(--mut); cursor:pointer; display:inline-flex; align-items:center; justify-content:center; font-size:13px; line-height:1; padding:0; }
-  .ctab .cx:hover { background:var(--hover); color:var(--fg); }
-  .taskitem .pin { flex:0 0 22px; width:22px; height:22px; border:0; border-radius:6px; background:transparent; color:var(--mut); cursor:pointer; display:inline-flex; align-items:center; justify-content:center; opacity:0; pointer-events:none; transition:opacity .12s; padding:0; }
-  .taskitem:hover .pin, .taskitem:focus-within .pin, .taskitem .pin.pinned { opacity:1; pointer-events:auto; }
-  .taskitem .pin:hover { background:var(--panel); color:var(--fg); }
-  .taskitem .pin.pinned { color:var(--acc); }
-  .taskitem .pin svg { width:13px; height:13px; }
   .sitegroup .title .astate { font-size:11px; font-weight:400; color:var(--mut); white-space:nowrap; }
   .composer { display:flex; align-items:flex-end; gap:4px; padding:8px 10px; border-radius:24px; background:var(--panel); border:1px solid var(--line); box-shadow:0 2px 9px #101d3c0a; transition:border-color .15s; }
   .composer:focus-within { border-color:var(--acc); }
@@ -358,7 +343,7 @@
   @media (pointer: coarse) {
     .composer textarea { font-size:16px; }
     .composer .cbtn { width:36px; height:36px; }
-    .taskitem .more, .taskitem .pin { opacity:1; pointer-events:auto; width:32px; flex-basis:32px; height:32px; }
+    .taskitem .more { opacity:1; pointer-events:auto; width:32px; flex-basis:32px; height:32px; }
   }
   @media (max-width:410px) { nav { margin-left:0; } header .tools { margin-left:auto; } }
   :root { color-scheme:light dark; }
@@ -430,11 +415,8 @@
   .lightbox img { max-width:100%; max-height:100%; border-radius:8px; box-shadow:0 8px 40px rgba(0,0,0,.5); }
   .lightbox .lbx { position:absolute; top:14px; right:14px; width:36px; height:36px; border:0; border-radius:50%; background:rgba(255,255,255,.14); color:#fff; font-size:18px; cursor:pointer; }
   .dlg textarea { width:100%; box-sizing:border-box; font:inherit; font-size:13.5px; padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); margin-bottom:14px; min-height:76px; max-height:200px; resize:vertical; }
-  .chattabs { scroll-snap-type:x proximity; -webkit-overflow-scrolling:touch; }
-  .ctab { flex:0 0 auto; scroll-snap-align:start; }
   @media (max-width:820px) {
     #sideResizer { display:none; }
-    .ctab { max-width:72vw; }
     .agentbar { padding:5px 10px; }
       .bubble { max-width:92%; }
     #toBottom { right:12px; bottom:88px; }
@@ -477,18 +459,6 @@
   .col.list { background:var(--bg); border-right:0; }
   .listfoot { border-top:0; padding:4px 16px 8px; min-height:22px; box-sizing:border-box; }
   .sitegroup + .sitegroup { border-top:0; margin-top:10px; }
-  .chattabs { padding-top:2px; }
-  .ctab { border:0; background:transparent; border-radius:8px; padding:5px 6px 5px 10px; }
-  .ctab.active { background:var(--sel); box-shadow:none; }
-  .ctab.active .cn { font-weight:600; }
-  .ctab .provider { width:15px; height:15px; border-radius:4px; font-size:9.5px; }
-  .ctab .provider.muse { color:#7c5cd6; background:color-mix(in srgb,#7c5cd6 14%,var(--panel)); }
-  .ctab .provider.hark { color:#0e8a7b; background:color-mix(in srgb,#0e8a7b 14%,var(--panel)); }
-  .ctab .adot.unread { background:var(--acc); border:0; width:8px; height:8px; box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 30%,transparent); }
-  .ctab .pinmark { flex:0 0 auto; width:11px; height:11px; color:var(--mut); }
-  .ctab .cx { opacity:0; }
-  .ctab:hover .cx, .ctab.active .cx, .ctab:focus-within .cx { opacity:1; }
-  @media (max-width:820px) { .ctab .cx { opacity:1; } .ctab .cs { display:none; } }
   /* overview: centred column aligned with the chat column, quiet section label, tab-style rows */
   .overview { align-items:center; justify-content:flex-start; padding:16vh 24px 24px; }
   .launch { margin:0; width:min(var(--bw),100%); padding-bottom:0; }
@@ -597,14 +567,9 @@
   .taskitem:hover { background:var(--hover); }
   .taskitem.sel { background:var(--sel); box-shadow:none; }
   .taskitem.sel .n { font-weight:550; }
-  .taskitem .more, .taskitem .pin { border-radius:var(--r-sm); }
+  .taskitem .more { border-radius:var(--r-sm); }
   .provider { border-radius:6px; font-weight:600; }
   /* chat tabs */
-  .chattabs { padding:8px 12px 2px; gap:2px; }
-  .ctab { border-radius:10px; padding:6px 8px 6px 12px; font-size:13px; }
-  .ctab:hover { background:var(--hover); }
-  .ctab.active { background:var(--sel); }
-  .ctab.active .cn { font-weight:550; }
   /* overview */
   .shortcut { border-radius:var(--r-md); padding:12px; }
   .shortcut b { font-size:15px; font-weight:550; }
@@ -687,13 +652,13 @@
     /* Session list */
     .listsearch input { height:44px; }
     .taskitem { min-height:44px; }
-    .taskitem .more, .taskitem .pin { width:36px; height:36px; flex-basis:36px; opacity:1; pointer-events:auto; }
+    .taskitem .more { width:36px; height:36px; flex-basis:36px; opacity:1; pointer-events:auto; }
     .sitegroup .title { min-height:40px; }
     .sitegroup .title .name { min-width:0; }
     .sitegroup .title .astate { font-size:12px; }
     .sitegroup .title .more { width:36px; height:36px; flex:0 0 36px; opacity:1; pointer-events:auto; }
     .tag, .badge.off { font-size:12px; line-height:20px; }
-    .provider, .ctab .provider { font-size:12px; }
+    .provider { font-size:12px; }
     .cfg-group { font-size:12px; }
     #tasksAt, .sitegroup .curhint { font-size:12px; }
     .taskmenu { max-width:calc(100vw - 16px); }
@@ -703,8 +668,6 @@
     .shortcut small { min-width:0; overflow:hidden; text-overflow:ellipsis; }
     .shortcut .provider { font-size:12px; }
     /* Chat tabs + mobile title row */
-    .ctab { min-height:38px; }
-    .ctab .cx { width:36px; height:36px; flex-basis:36px; }
     .mhead { padding-left:calc(10px + env(safe-area-inset-left, 0px)); padding-right:calc(10px + env(safe-area-inset-right, 0px)); }
     #backToList { width:40px; height:40px; place-items:center; }
     #taskTitle { flex:1 1 auto; min-width:0; }
@@ -777,7 +740,7 @@
   }
   @media (pointer:coarse) {
     .composer .cbtn { width:40px; height:40px; }
-    .taskitem .more, .taskitem .pin { width:36px; height:36px; flex-basis:36px; }
+    .taskitem .more { width:36px; height:36px; flex-basis:36px; }
     /* Wide-but-touch (landscape phones/tablets): header stays tappable. */
     header button.icon, #statusBtn { min-width:38px; min-height:38px; }
     #logoBtn { width:38px; height:38px; display:grid; place-items:center; }
@@ -808,22 +771,13 @@
   .taskitem.sel { background:var(--tab-sel); box-shadow:inset 0 0 0 1px var(--tab-sel-line); }
   .taskitem.sel .n { font-weight:600; }
   /* chat tab bar: its own layer above the conversation */
-  .chattabs { background:var(--bar); border-bottom:1px solid var(--bar-line); padding:6px 10px; gap:6px; }
-  .ctab { background:var(--tab); border:1px solid var(--tab-line); color:var(--mut); }
-  .ctab:hover { background:var(--tab-hover); color:var(--fg); }
-  .ctab.active { background:var(--tab-sel); border-color:var(--tab-sel-line); color:var(--fg); box-shadow:0 1px 2px rgba(31,35,40,.08); }
-  .ctab.active .cn { font-weight:600; }
-  .ctab .cx { opacity:.55; }
-  .ctab:hover .cx, .ctab.active .cx, .ctab:focus-within .cx { opacity:1; }
   @media (max-width:820px) {
     /* dividers stay but slimmer; touch sizes from the audit layer above are untouched */
     header .tools { padding-left:6px; }
-    .ctab .cx { opacity:1; }
     .col.list { border-right:0; }
     /* restore the mobile back+title row: the redesign layer's unconditional
        .mhead{display:none} (line ~480) overrides the mobile flex rule, leaving
        phones with no way back to the list. Merge it into the tab-bar zone. */
-    .chattabs { border-bottom:0; padding-bottom:0; }
     .mhead { display:flex; align-items:center; gap:6px; flex:none; background:var(--bar); border-bottom:1px solid var(--bar-line); padding:2px calc(10px + env(safe-area-inset-right, 0px)) 6px calc(10px + env(safe-area-inset-left, 0px)); }
     .tx.home .mhead { display:none; }
   }
@@ -863,7 +817,6 @@
         <div class="listfoot"><span class="hint" id="tasksAt"></span></div>
       </div>
       <div class="col tx home">
-        <div class="chattabs" id="chatTabs" role="tablist" aria-label="打开的会话" hidden></div>
         <div class="mhead">
           <button class="icon" id="backToList" title="返回会话列表"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5l-7 7 7 7"/></svg></button>
           <b id="taskTitle">会话概览</b>
@@ -1111,7 +1064,7 @@
   // Chat identity is the thread/project id; name is display only and can
   // change. Keys/comparisons use id when known, name only as fallback.
   const idOfTask = (t) => urlIdOf(t?.url) || urlIdOf(t?.id) || urlIdOf(t?.name) || (t?.id && t.id !== t.name && t.id !== 'main' && !String(t.id).includes('://') ? t.id : '') || '';
-  // The task the remote page currently shows (sidebar mark only; never drives tab selection).
+  // The task the remote page currently shows (sidebar mark only; never drives selection).
   const isPageCurrent = (site, task) => { const c = status?.current?.[site]; if (!c) return false;
     const cid = idOfTask(c), tid = idOfTask(task);
     if (cid && tid) return cid === tid;
@@ -1212,7 +1165,7 @@
     }
     const site = selected.site;
     const a = agentStateOf(site, tx.showing ? tx.activity : null);
-    bar.hidden = a.kind === 'idle'; // quiet when idle: the tab dot already says it
+    bar.hidden = a.kind === 'idle'; // quiet when idle: the sidebar state already says it
     const key = site + '|' + a.kind + '|' + a.label;
     if (agentSince.key !== key) agentSince = { key, at: Date.now() };
     dot.className = 'adot ' + a.kind;
@@ -1239,111 +1192,11 @@
     } catch (e) { toast('停止失败：' + e.message, 'error'); b.disabled = false; b.innerHTML = STOP_ICON; b.title = '停止当前回复'; }
   };
 
-  // ---- chat tabs (view tabs, browser-style) ----
-  // Opening a chat puts it in the tab bar automatically (no pin-first step — that was undiscoverable).
-  // One live page per site, so tabs are views: the active tab is `selected` and drives the page via
-  // selectTask; inactive tabs show cached transcript + status and never navigate the page.
-  // Pin (📌 in the list / on the tab) only protects a tab from LRU eviction past TAB_MAX.
-  // Legacy storage (agent_bridge_tabs from the pin-only era) migrates: old entries count as pinned.
-  const TAB_MAX = 8;
-  const tabKeyOf = (t) => t.site + '\n' + (idOfTask(t) || t.name);
-  let pinnedTabs = (() => { try { const v = JSON.parse(localStorage.getItem('agent_bridge_tabs') || '[]'); return Array.isArray(v) ? v.filter((t) => t && t.site && t.name && t.site.split('@').length <= 2).slice(0, TAB_MAX).map((t) => ({ site: t.site, name: t.name, id: t.id || '', url: t.url || '', pinned: t.pinned !== false, usedAt: t.usedAt || 0 })) : []; } catch { return []; } })();
-  const tabUnread = new Set(); // tabKeys with a reply finished while the tab was inactive
-  const saveTabs = () => localStorage.setItem('agent_bridge_tabs', JSON.stringify(pinnedTabs));
-  const isPinned = (t) => pinnedTabs.some((x) => tabKeyOf(x) === tabKeyOf(t) && x.pinned);
-  // Make room for one more tab: evict the least-recently-used unpinned tab (never the selected one).
-  // Returns false when every tab is pinned/selected — the chat still opens, just without a tab.
-  function evictTab() {
-    const cand = pinnedTabs.filter((x) => !x.pinned && !(selected && tabKeyOf(x) === tabKeyOf(selected)))
-      .sort((a, b) => (a.usedAt || 0) - (b.usedAt || 0))[0];
-    if (!cand) return false;
-    pinnedTabs = pinnedTabs.filter((x) => x !== cand); tabUnread.delete(tabKeyOf(cand));
-    return true;
-  }
-  function ensureTab(t) {
-    // A legacy tab persisted before ids (keyed by name) and the same chat
-    // now carrying its id are ONE tab: merge instead of spawning a second
-    // (URL-named) tab that later steals the selection.
-    const ex = pinnedTabs.find((x) => x.site === t.site && (sameTask(x, t) || (!nameUnknown(t.name) && x.name === t.name && (!idOfTask(x) || !idOfTask(t)))));
-    if (ex) {
-      ex.usedAt = Date.now(); if (t.url) ex.url = t.url; if (idOfTask(t)) ex.id = idOfTask(t);
-      if (!nameUnknown(t.name)) ex.name = t.name;
-      pinnedTabs = pinnedTabs.filter((x) => x === ex || !(x.site === t.site && (sameTask(x, ex) || (!nameUnknown(ex.name) && x.name === ex.name && (!idOfTask(x) || idOfTask(x) === idOfTask(ex))))));
-      saveTabs(); return ex;
-    }
-    if (pinnedTabs.length >= TAB_MAX && !evictTab()) { toast('tab 已满（' + TAB_MAX + ' 个且都已钉住），先关掉或取消钉住一个', 'error'); return null; }
-    const tab = { site: t.site, name: t.name, id: idOfTask(t), url: t.url || '', pinned: false, usedAt: Date.now() };
-    pinnedTabs.push(tab); saveTabs(); return tab;
-  }
-  function togglePin(t) {
-    const ex = pinnedTabs.find((x) => tabKeyOf(x) === tabKeyOf(t));
-    if (ex) ex.pinned = !ex.pinned;
-    else { const tab = ensureTab(t); if (!tab) return; tab.pinned = true; }
-    saveTabs(); renderChatTabs(); renderTasks();
-  }
-  function closeTab(t) {
-    const i = pinnedTabs.findIndex((x) => tabKeyOf(x) === tabKeyOf(t));
-    if (i < 0) return;
-    const wasSelected = !!selected && tabKeyOf(selected) === tabKeyOf(t);
-    pinnedTabs.splice(i, 1);
-    tabUnread.delete(tabKeyOf(t)); saveTabs();
-    if (wasSelected) {
-      const next = pinnedTabs[i] || pinnedTabs[i - 1];
-      if (next) { openPinned(next); return; }
-      showOverview(); return;
-    }
-    renderChatTabs(); renderTasks();
-  }
-  function renderChatTabs() {
-    const bar = $('#chatTabs'); if (!bar) return;
-    const key = JSON.stringify([pinnedTabs, selected && tabKeyOf(selected), [...tabUnread],
-      pinnedTabs.map((t) => isPageCurrent(t.site, t) ? agentStateOf(t.site).kind : 'offline')]);
-    if (bar.__key === key) return; bar.__key = key;
-    bar.hidden = !pinnedTabs.length;
-    if (!pinnedTabs.length) { bar.replaceChildren(); return; }
-    bar.replaceChildren(...pinnedTabs.map((t) => {
-      const active = sameTask(selected, t);
-      // Activity belongs to the task the page currently shows; only that tab gets the live state dot.
-      const live = isPageCurrent(t.site, t);
-      const ag = live ? agentStateOf(t.site) : { kind: 'offline', label: '页面当前显示该站点的其他会话' };
-      const el = document.createElement('div');
-      el.className = 'ctab' + (active ? ' active' : '') + (t.pinned ? ' pinned' : ''); el.role = 'tab'; el.setAttribute('aria-selected', String(active));
-      el.title = t.name + ' · ' + siteName(t.site) + ' (' + t.site + ') · ' + ag.label + (tabUnread.has(tabKeyOf(t)) ? ' · 有新回复' : '');
-      // One visual channel per dimension: selection = fill + weight, run state = dot shape/animation,
-      // site = M/H badge, browser text only when it disambiguates (another tab shares the
-      // family with a different browser/profile). Name gets the remaining width.
-      const sp = splitSite(t.site);
-      const ambig = pinnedTabs.some((x) => x !== t && familyOf(x.site) === sp.family && splitSite(x.site).browser !== sp.browser);
-      const ctx = ambig && sp.browser ? (siteName(t.site).split(' · ')[1] || browserName(sp.browser)) : '';
-      const unread = tabUnread.has(tabKeyOf(t)) && !active;
-      const pinSvg = '<svg class="pinmark" viewBox="0 0 24 24" fill="currentColor" aria-label="已钉住"><path d="M14 3l7 7-3 1-4 4v5l-2 2v-7H6l-3-3 7-7V3h4z" transform="rotate(45 12 12)"/></svg>';
-      const dot = t.pinned && (ag.kind === 'idle' || ag.kind === 'offline') && !unread ? pinSvg
-        : '<span class="adot ' + ag.kind + (unread ? ' unread' : '') + '"></span>';
-      el.innerHTML = dot + '<span class="provider ' + esc(sp.family) + '" aria-hidden="true">' + esc((sp.family[0] || '?').toUpperCase()) + '</span>' +
-        '<span class="cn">' + esc(t.name) + '</span>' + (ctx ? '<span class="cs">' + esc(ctx) + '</span>' : '');
-      const cx = document.createElement('button'); cx.className = 'cx'; cx.textContent = '×'; cx.title = '关闭 tab'; cx.setAttribute('aria-label', '关闭 tab ' + t.name);
-      cx.onclick = (ev) => { ev.stopPropagation(); closeTab(t); };
-      el.appendChild(cx);
-      el.onclick = () => { if (!active) openPinned(t); };
-      return el;
-    }));
-  }
-  // Unread badges from the 2 s status poll only (no per-tab transcript polling): when a site's page
-  // goes busy -> not busy, the pinned tab for the task it was showing gets a badge if inactive.
-  let prevSiteBusy = {};
-  function noteTabActivity(s) {
-    for (const site of Object.keys(s.activity || {})) {
-      const busy = !!s.activity[site]?.busy;
-      const was = prevSiteBusy[site];
-      if (was?.busy && !busy && was.name) {
-        const t = pinnedTabs.find((x) => x.site === site && x.name === was.name);
-        if (t && !(selected && selected.site === site && selected.name === was.name)) tabUnread.add(tabKeyOf(t));
-      }
-      prevSiteBusy[site] = { busy, name: currentName(site) || was?.name || '' };
-    }
-  }
+  // No top chat tab bar (April, 2026-12-24): the sidebar is the only
+  // conversation entry; selection + page-current marks live there.
+  // Clear persisted tab state so no stale URL-named tab can resurface.
+  try { localStorage.removeItem('agent_bridge_tabs'); } catch {}
   let overviewHint = '正在读取会话…';
-  renderChatTabs();
   let listVersion = 0;
   let tasksFails = 0, tasksTimer = 0;
   const NO_SITES_HINT = '暂无节点：在浏览器加载专用扩展后，它会发起配对，在此确认即可';
@@ -1375,21 +1228,12 @@
         for (const [site, g] of Object.entries(taskLists)) {
           for (const task of g.tasks || []) {
             const tid = idOfTask(task);
-            for (const tab of pinnedTabs) {
-              if (tab.site !== site) continue;
-              const same = (tid && idOfTask(tab) === tid) || (!nameUnknown(task.name) && tab.name === task.name);
-              if (!same) continue;
-              if (tid && !idOfTask(tab)) tab.id = tid;
-              if (task.url && !tab.url) tab.url = task.url;
-              if (!nameUnknown(task.name) && tab.name !== task.name) tab.name = task.name;
-              saveTabs();
-            }
             if (selected && selected.site === site && ((tid && idOfTask(selected) === tid) || (!nameUnknown(task.name) && selected.name === task.name))) {
               selected = { ...selected, id: idOfTask(selected) || tid, url: selected.url || task.url, name: nameUnknown(task.name) ? selected.name : task.name };
             }
           }
         }
-        renderTasks(); renderChatTabs();
+        renderTasks();
         // A saved deep link can point at a thread no longer listed, with no composer.
         // Restore only after this site's results arrive. A user's click always takes precedence.
         if (restoreTask && groups.length && !waiting && !taskLists[restoreTask.site]) { restoreTask = null; localStorage.removeItem(LS.chat); }
@@ -1495,12 +1339,6 @@
         d.onclick = () => selectTask({ site, name: task.name, id: task.id || '', url: task.url });
         d.tabIndex = 0;
         d.onkeydown = (e) => { if (e.target === d && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); d.click(); } };
-        { const pin = document.createElement('button'); const pinned = isPinned({ site, name: task.name });
-          pin.className = 'pin' + (pinned ? ' pinned' : ''); pin.title = pinned ? '取消钉住（tab 满时可被自动关闭）' : '钉住 tab（tab 满时不被自动关闭）';
-          pin.setAttribute('aria-label', pin.title); pin.setAttribute('aria-pressed', String(pinned));
-          pin.innerHTML = '<svg viewBox="0 0 24 24" fill="' + (pinned ? 'currentColor' : 'none') + '" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5M9 3h6l1 7 3 3H5l3-3z"/></svg>';
-          pin.onclick = (ev) => { ev.stopPropagation(); togglePin({ site, name: task.name, url: task.url }); };
-          d.appendChild(pin); }
         if (task.kind !== 'main') {
           const more = document.createElement('button'); more.className = 'more'; more.title = canAny ? '管理这个会话' : '这个站点不支持改名/归档/删除'; more.textContent = '⋯';
           more.onclick = (ev) => { ev.stopPropagation(); openTaskMenu(ev.currentTarget, { site, name: task.name, url: task.url }, caps); };
@@ -1569,9 +1407,8 @@
     try {
       await api('POST', '/api/session/' + action, { ...t, ...(extra || {}) });
       toast({ rename: '✅ 已改名', archive: '✅ 已归档', unarchive: '✅ 已恢复', delete: '✅ 已删除' }[action] || '✅ 完成');
-      if (action === 'rename' && extra?.newName) { const pt = pinnedTabs.find((x) => tabKeyOf(x) === tabKeyOf(t)); if (pt) { tabUnread.delete(tabKeyOf(pt)); pt.name = extra.newName; saveTabs(); } }
-      if (action === 'archive' || action === 'delete') { pinnedTabs = pinnedTabs.filter((x) => tabKeyOf(x) !== tabKeyOf(t)); tabUnread.delete(tabKeyOf(t)); saveTabs(); }
-      renderChatTabs();
+      if (action === 'rename' && extra?.newName && selected && sameTask(selected, t)) selected = { ...selected, name: extra.newName };
+      if ((action === 'archive' || action === 'delete') && selected && sameTask(selected, t)) showOverview();
       if (selected && selected.site === t.site && selected.name === t.name && action !== 'rename') showOverview();
       await loadTasks(true);
     } catch (e) { toast('失败：' + e.message, 'error'); }
@@ -1942,7 +1779,6 @@
     $('.col.tx').classList.add('home');
     $('#taskTitle').textContent = '会话概览'; $('#taskTitle').title = '';
     renderAgentBar();
-    renderChatTabs();
     renderTasks();
   }
   $('#logoBtn').onclick = showOverview;
@@ -1958,13 +1794,13 @@
       const known = (taskLists[t.site]?.tasks || []).find((x) => (idOfTask(t) && idOfTask(x) === idOfTask(t)) || x.name === t.name);
       t = { ...t, name: (known && !nameUnknown(known.name)) ? known.name : t.name, id: idOfTask(t) || idOfTask(known || {}), url: known?.url || undefined };
     }
-    // Re-clicking the tab already showing: just refresh, no reopen round trip.
+    // Re-clicking the chat already showing: just refresh, no reopen round trip.
     if (!healed && sameTask(selected, t) && tx.showing && !tx.opening) { readTx(); return; }
     const mySeq = ++selectSeq;
     restoreTask = null;
     if (selected && !sameTask(selected, t)) markSeen();
     $('.col.tx').classList.remove('home');
-    selected = t; localStorage.setItem(LS.chat, JSON.stringify(t)); document.body.classList.add('show-tx'); tabUnread.delete(tabKeyOf(t)); ensureTab(t); renderAgentBar(); renderChatTabs(); renderTasks();
+    selected = t; localStorage.setItem(LS.chat, JSON.stringify(t)); document.body.classList.add('show-tx'); renderAgentBar(); renderTasks();
     // Cached transcript renders immediately; the open round trip only refreshes it.
     const c = cacheGet(t); tx = { messages: c?.messages || [], hasMoreOlder: c?.hasMoreOlder ?? true, showing: true, url: c?.url || t.url || '', loading: false, stick: true, opening: true, unreadAfter: seenMap[chatKeyOf(t)] || '', below: 0 };
     renderTx();
@@ -1982,8 +1818,6 @@
         { const rid = urlIdOf(r.url) || idOfTask(r.task || {});
           if (rid || r.url) {
             if (selected === me) { if (!idOfTask(me) && rid) me.id = rid; if (r.url) me.url = r.url; if (nameUnknown(me.name) && r.task && !nameUnknown(r.task.name)) me.name = r.task.name; localStorage.setItem(LS.chat, JSON.stringify(me)); }
-            const pt = pinnedTabs.find((x) => x.site === t.site && (sameTask(x, t) || (rid && idOfTask(x) === rid) || x.name === t.name));
-            if (pt) { if (r.url) pt.url = r.url; if (rid) pt.id = rid; if (nameUnknown(pt.name) && !nameUnknown(t.name)) pt.name = t.name; saveTabs(); }
           } }
       } else if (r && !r.superseded) {
         myTx.showing = !!r.showing; myTx.url = r.url || myTx.url; myTx.activity = r.activity || null;
@@ -2013,9 +1847,7 @@
     const found = byId || byName;
     if (found) {
       const name = nameUnknown(found.name) ? t.name : found.name;
-      const pt = pinnedTabs.find((x) => x.site === t.site && (sameTask(x, t) || x.name === t.name));
-      if (pt) { pt.name = name; if (idOfTask(found)) pt.id = idOfTask(found); if (found.url) pt.url = found.url; saveTabs(); }
-      if (name !== t.name) toast('会话已改名为「' + name + '」，tab 已同步');
+      if (name !== t.name) toast('会话已改名为「' + name + '」');
       await selectTask({ site: t.site, name, id: idOfTask(found) || tid, url: found.url || t.url }, true);
       return;
     }
@@ -2024,11 +1856,9 @@
     // (older extension, collapsed sidebar) proves nothing — keep the tab
     // and the selection exactly where the user put them.
     if (!taskLists[t.site]?.error && tasks.length) {
-      pinnedTabs = pinnedTabs.filter((x) => !(x.site === t.site && (sameTask(x, t) || x.name === t.name))); tabUnread.delete(tabKeyOf(t)); saveTabs();
-      toast('会话「' + t.name + '」已不存在，tab 已移除', 'error');
-      const next = pinnedTabs[pinnedTabs.length - 1];
-      if (next) openPinned(next); else showOverview();
-      renderChatTabs(); renderTasks();
+      toast('会话「' + t.name + '」已不存在', 'error');
+      showOverview();
+      renderTasks();
       return;
     }
     toast('打开「' + t.name + '」失败，请重试', 'error');
@@ -2287,22 +2117,19 @@
   $('#sendBtn').onclick = send;
   outText.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); if (!sendBtn.hidden) send(); } });
 
-  // ---- command palette (Ctrl/⌘+K) + tab shortcuts + Esc layering ----
-  function openPinned(t) {
-    void selectTask({ site: t.site, name: t.name, id: t.id || '', url: t.url });
-  }
+  // ---- command palette (Ctrl/⌘+K) + Esc layering ----
   let paletteEl = null;
   function closePalette() { paletteEl?.remove(); paletteEl = null; }
   function openPalette() {
     closePalette();
     const back = document.createElement('div'); back.className = 'dlg-back palette-back';
     const d = document.createElement('div'); d.className = 'dlg palette'; d.setAttribute('role', 'dialog'); d.setAttribute('aria-label', '搜索会话');
-    d.innerHTML = '<input type="search" placeholder="搜索会话或站点…" aria-label="搜索会话"><div class="plist"></div><div class="phint">↑↓ 选择 · Enter 打开 · Esc 关闭 · Ctrl/⌘+K 搜索 · Alt+1..8 切 tab</div>';
+    d.innerHTML = '<input type="search" placeholder="搜索会话或站点…" aria-label="搜索会话"><div class="plist"></div><div class="phint">↑↓ 选择 · Enter 打开 · Esc 关闭 · Ctrl/⌘+K 搜索</div>';
     back.appendChild(d); document.body.appendChild(back); paletteEl = back;
     back.onclick = (e) => { if (e.target === back) closePalette(); };
     const input = d.querySelector('input'), list = d.querySelector('.plist');
     let items = [], sel = 0;
-    const all = () => allSiteKeys().flatMap((site) => (taskLists[site]?.tasks || []).map((task) => ({ site, name: task.name, url: task.url })));
+    const all = () => allSiteKeys().flatMap((site) => (taskLists[site]?.tasks || []).map((task) => ({ site, name: task.name, id: task.id || '', url: task.url })));
     const paint = () => {
       const q = input.value.trim().toLocaleLowerCase();
       items = all().filter((t) => !q || (t.name + ' ' + siteName(t.site)).toLocaleLowerCase().includes(q)).slice(0, 50);
@@ -2312,7 +2139,7 @@
         b.title = t.name + ' · ' + siteName(t.site) + ' (' + t.site + ')';
         b.innerHTML = provider(t.site) + '<span class="pn">' + esc(t.name) + '</span><span class="ps">' + esc(siteName(t.site)) + '</span>';
         b.onmouseenter = () => { if (sel !== i) { sel = i; paint(); } };
-        b.onclick = () => { closePalette(); openPinned(t); };
+        b.onclick = () => { closePalette(); void selectTask({ site: t.site, name: t.name, id: t.id || '', url: t.url }); };
         return b;
       }) : [Object.assign(document.createElement('div'), { className: 'pempty', textContent: '没有匹配的会话' })]));
       list.querySelector('.pitem.sel')?.scrollIntoView({ block: 'nearest' });
@@ -2320,7 +2147,7 @@
     input.addEventListener('input', () => { sel = 0; paint(); });
     input.addEventListener('keydown', (ev) => {
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); sel = Math.min(Math.max(0, sel + (ev.key === 'ArrowDown' ? 1 : -1)), Math.max(0, items.length - 1)); paint(); }
-      else if (ev.key === 'Enter' && items[sel]) { ev.preventDefault(); const t = items[sel]; closePalette(); openPinned(t); }
+      else if (ev.key === 'Enter' && items[sel]) { ev.preventDefault(); const t = items[sel]; closePalette(); void selectTask({ site: t.site, name: t.name, id: t.id || '', url: t.url }); }
     });
     paint(); input.focus();
   }
@@ -2328,13 +2155,6 @@
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === ',') { ev.preventDefault(); settingsOpen ? closeSettings() : openSettings(); return; }
     if (settingsOpen) return; // modal owns the keyboard (Esc/Tab handled on the backdrop)
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'k') { ev.preventDefault(); paletteEl ? closePalette() : openPalette(); return; }
-    // Alt+1..8 only: Ctrl+1..8 is the browser's own tab switching (Vivaldi/Edge deliver the keydown AND switch
-    // tabs, so the page must not also act on it); Alt+digit is free in every Chromium browser.
-    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && /^Digit[1-8]$/.test(ev.code)) {
-      const t = pinnedTabs[Number(ev.code.slice(5)) - 1];
-      if (t) { ev.preventDefault(); openPinned(t); }
-      return;
-    }
     if (ev.key === 'Escape') {
       if (document.getElementById('lightbox')) { closeLightbox(); return; }
       if (paletteEl) { closePalette(); return; }
@@ -2545,7 +2365,7 @@
       const s = await api('GET', '/api/status');
       if (seq !== statusSeq) return;
       status = s; statusStale = false; statusFails = 0;
-      noteTabActivity(s); renderChatTabs();
+      
       renderAgentBar();
       // One-line truth: site binding decides, not mere connection; partial is partial; a pending
       // pair is a suffix, never a mask over a healthy (or broken) connection state.
@@ -2612,10 +2432,10 @@
         const rt = $('#runtime');
         if (!rt.textContent.endsWith('（状态过期）')) rt.textContent += '（状态过期）';
         $('#statusBtn').title = '状态读取失败（显示旧数据）：' + e.message;
-        renderAgentBar(); renderChatTabs(); renderTasks();
+        renderAgentBar(); renderTasks();
       } else {
         $('#runtime').textContent = '状态读取失败'; $('#statusBtn').title = '状态读取失败：' + e.message;
-        renderAgentBar(); renderChatTabs();
+        renderAgentBar();
       }
     } finally {
       if (seq === statusSeq) { statusInFlight = null; scheduleStatus(); }
@@ -2763,7 +2583,7 @@
           const now = Date.now();
           if (now - (connect['listAt:' + e.site] || 0) > 10000) { connect['listAt:' + e.site] = now; loadTasks(true); }
         }
-        renderTasks(); renderChatTabs();
+        renderTasks();
       });
       if (selected && e.site === selected.site) {
         gated('pageTimer', 250, () => { if (selected && e.site === selected.site) readTx(); });
