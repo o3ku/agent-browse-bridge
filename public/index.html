@@ -2209,8 +2209,8 @@
     const files = pending; pending = []; renderPending(); files.forEach(dropThumb); outText.value = ''; outText.style.height = 'auto'; tx.stick = true; tx.below = 0;
     sending = true; paintSending();
     try {
-      if (!files.length) await api('POST', '/api/session/send', { ...selected, text: t });
-      else { const fd = new FormData(); fd.append('ref', JSON.stringify(selected)); fd.append('text', t); for (const f of files) fd.append('file', f, f.name); toast('正在上传 ' + files.length + ' 个文件…'); await apiForm('/api/session/send', fd); }
+      if (!files.length) await api('POST', '/api/session/send', { ...target, text: t });
+      else { const fd = new FormData(); fd.append('ref', JSON.stringify(target)); fd.append('text', t); for (const f of files) fd.append('file', f, f.name); toast('正在上传 ' + files.length + ' 个文件…'); await apiForm('/api/session/send', fd); }
       // Show our message right away; the page's copy replaces it on the next read. Poll until the reply lands.
       awaiting.set(chatKeyOf(target), { text: t || files.map((f) => f.name).join(' '), at: Date.now(), steps: [], baseId: base?.id || null, baseCount: tx.messages.length, idleSince: null });
       if (selected !== target) return;
@@ -2731,7 +2731,7 @@
         + '<b class="mono">' + esc(b.id) + '</b>'
         + '<span class="hint">' + (b.connected ? '已连接 · 扩展 ' + esc(b.extVersion || '?') : '已配对 · 未连接') + ' · 站点 ' + esc((b.sites || []).join(', ') || '-') + '</span>'
         + '<button class="ghost sm" data-renamenode="' + esc(b.id) + '"' + (siteBusy ? ' disabled' : '') + '>改节点名</button>'
-        + (tok ? '<button class="ghost sm" data-revokeext="' + esc(tok.id) + '">吊销</button>' : '')
+        + (tok ? '<button class="ghost sm" data-revokeext="' + esc(tok.id) + '"' + (siteBusy ? ' disabled' : '') + '>吊销</button>' : '')
         + '</div>';
     }).join('');
     setHtml(box, nodeRows || '<p class="hint">暂无已配对节点：在扩展选项页填 hub 地址点「配对/连接」，在此确认。</p>');
@@ -2833,7 +2833,15 @@
         set(next, path, el.checked); continue;
       }
       let v;
-      if (type === 'number') v = Number(el.value);
+      if (type === 'number') {
+        // Empty/invalid must not silently write 0 (web.port: 0 bricks the
+        // console address); abort the save with a named field instead.
+        const raw = String(el.value).trim();
+        v = Number(raw);
+        if (!raw || !Number.isFinite(v) || v < 0 || (path === 'web.port' && (!Number.isInteger(v) || v < 1 || v > 65535))) {
+          throw new Error('「' + path + '」需要有效数字' + (path === 'web.port' ? '（端口 1–65535）' : ''));
+        }
+      }
       else if (path.endsWith('.allow')) v = el.value.split(/[,，]\s*/).filter(Boolean);
       else v = el.value.trim();
       set(next, path, v);

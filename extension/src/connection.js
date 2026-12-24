@@ -454,7 +454,7 @@ export class HubConnection {
         // Token revoked while connected: drop it and fall back to pairing.
         // ensureConnected stays out while the clear is in flight, or it
         // would hello the revoked token again.
-        this.emitLog('warn', 'pair', '令牌已被 hub 吊销，清除后重新配对');
+        this.emitLog('warn', 'pair', '令牌已被 hub 吊销，清除后等待手动重新配对');
         const clearing = this.clearPairing().catch(() => {}).finally(() => {
           if (this.clearingPairing === clearing) this.clearingPairing = null;
           if (this.stopped || gen !== this.generation) return;
@@ -743,7 +743,14 @@ export class HubConnection {
     const code = frame.error?.code || 'internal';
     const message = truncateMessage(frame.error?.message || code);
     this.emitLog('warn', 'pair', `pair_request 被拒绝：${code} ${message}`);
-    const delay = code === 'proto_mismatch' ? SLOW_RETRY_MS : PAIR_RETRY_MS;
+    if (code === 'proto_mismatch') {
+      // Retrying cannot fix a protocol mismatch: stop until the user
+      // updates the extension and clicks 配对/连接 again.
+      this.clearPairing().catch(() => {});
+      this.failConnection(gen, socket, message + '；更新扩展后在选项页重新点「配对/连接」', SLOW_RETRY_MS);
+      return;
+    }
+    const delay = PAIR_RETRY_MS;
     const detail = code === 'pair_rate_limited' ? '配对请求过于频繁，稍后自动重试' : message;
     this.failConnection(gen, socket, detail, delay);
   }
@@ -795,12 +802,14 @@ export class HubConnection {
     } else {
       const reason = params.reason || 'rejected';
       this.emitLog('warn', 'pair', `配对未通过：${reason}`);
-      const delay = reason === 'rejected' ? PAIR_REJECTED_RETRY_MS : PAIR_RETRY_MS;
+      // Manual pairing: a rejection/expiry ends this request. Clearing the
+      // pairing drops pairRequested, so no new card appears until the user
+      // clicks 配对/连接 again.
+      this.clearPairing().catch(() => {});
       const detail = reason === 'rejected'
-        ? 'hub 控制台拒绝了配对，稍后自动重试（或在选项页点「重新配对」）'
-        : '配对请求已过期，稍后自动重试';
-      // Schedule the backoff ourselves; the hub's close may never arrive.
-      this.failConnection(gen, socket, detail, delay);
+        ? 'hub 控制台拒绝了配对；在选项页点「配对/连接」可重新请求'
+        : '配对请求已过期；在选项页点「配对/连接」可重新请求';
+      this.failConnection(gen, socket, detail, PAIR_RETRY_MS);
     }
   }
 

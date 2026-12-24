@@ -1193,8 +1193,8 @@ await test('manual pairing: no auto-connect; click requests, approve hellos; rej
   assert.equal(hub.pendingPairs.length, 0);
   ext.connection.stop();
 
-  // Explicit rejection: no immediate re-request (console spam guard), retry
-  // only after the long pair backoff.
+  // Explicit rejection ends the manual request: no re-request at all until
+  // the user clicks 配对/连接 again.
   const timers2 = new FakeTimers();
   const hub2 = new MockHub({ tokens: {} });
   const config2 = { hubUrl: 'ws://x/api/ext', token: null, browserId: null, browserKind: 'vivaldi', pairRequested: true };
@@ -1204,12 +1204,11 @@ await test('manual pairing: no auto-connect; click requests, approve hellos; rej
   hub2.rejectPair();
   await flush();
   assert.equal(ext2.connection.state, 'waiting');
-  await timers2.advance(60_000);
-  assert.equal(hub2.connectCount, 1, 'rejected pairing does not re-request within a minute');
-  await timers2.advance(4 * 60_000);
+  await timers2.advance(10 * 60_000);
   await flush();
-  assert.equal(hub2.connectCount, 2);
-  assert.equal(ext2.connection.state, 'pairing');
+  assert.equal(hub2.connectCount, 1, 'rejected pairing never auto re-requests');
+  assert.equal(ext2.connection.state, 'unpaired');
+  assert.equal(config2.pairRequested, false);
   ext2.connection.stop();
 
   // Paused (options 断开配对): never connects until re-pair clears it.
@@ -2475,8 +2474,8 @@ await test('default timers are this-safe (Vivaldi SW Illegal invocation)', async
 // ---- audit regressions ----
 
 await test('audit: persisted retry wait survives SW recycle, alarm cannot punch through', async () => {
-  // Pair rejection (5 min): alarm ensureConnected and a cold-started SW
-  // (new HubConnection, same persisted store) both respect the wait.
+  // Pair rejection ends the manual request; the persisted wait still keeps
+  // alarms/cold starts from reconnecting, and no retry follows it.
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: {} });
   const config = { hubUrl: 'ws://x/api/ext', token: null, browserId: null, browserKind: 'edge', pairRequested: true };
@@ -2492,10 +2491,10 @@ await test('audit: persisted retry wait survives SW recycle, alarm cannot punch 
   await flush();
   assert.equal(first.connection.state, 'waiting');
   assert.equal(retryStore.state.state, 'waiting');
-  assert.equal(retryStore.state.retryNotBefore, 1_000_000 + 5 * 60_000,
+  assert.equal(retryStore.state.retryNotBefore, 1_000_000 + 60_000,
     'retryNotBefore persisted');
   await first.connection.ensureConnected(); // alarm wakeup
-  await timers.advance(60_000);
+  await timers.advance(30_000);
   await first.connection.ensureConnected(); // next alarm
   assert.equal(hub.connectCount, 1, 'alarm does not punch through the wait');
   first.connection.stop(); // simulate SW recycle: timers die, store lives
@@ -2505,13 +2504,10 @@ await test('audit: persisted retry wait survives SW recycle, alarm cannot punch 
   await second.connection.ensureConnected();
   assert.equal(second.connection.state, 'waiting', 'cold start restores the wait');
   assert.equal(hub.connectCount, 1);
-  await timers.advance(60_000);
-  await second.connection.ensureConnected();
-  assert.equal(hub.connectCount, 1, 'still waiting after recycle + alarm');
-  await timers.advance(3 * 60_000); // deadline reached
+  await timers.advance(31_000); // deadline reached
   await flush();
-  assert.equal(hub.connectCount, 2, 'retries once the persisted deadline passes');
-  assert.equal(second.connection.state, 'pairing');
+  assert.equal(hub.connectCount, 1, 'rejected manual pairing never retries on its own');
+  assert.equal(second.connection.state, 'unpaired');
   second.connection.stop();
 
   // Superseded (4001): same persistence, state included.

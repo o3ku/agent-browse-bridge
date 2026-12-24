@@ -36,6 +36,9 @@ jobs:
       - name: Extension mock-hub tests
         run: node extension/test/mock-hub.mjs
 
+      - name: Console basic-flow contract tests
+        run: node test/console_contract.mjs
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc

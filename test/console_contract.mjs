@@ -1,0 +1,63 @@
+#!/usr/bin/env node
+// Console/extension basic-flow contract regressions (April 2026-12-24:
+// "基础功能 bug 太多"). Static checks for the exact failure shapes that
+// shipped: dead revoke button, auto-pairing, stale version literal,
+// delete-site, top tab bar, settings writing port 0. Behavioural flows
+// live in extension/test/mock-hub.mjs and the Rust tests; this file pins
+// the wiring those cannot see.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (p) => readFileSync(join(root, p), 'utf8');
+const html = read('public/index.html');
+const conn = read('extension/src/connection.js');
+const bg = read('extension/src/background.js');
+const opts = read('extension/options.js');
+const proto = read('extension/src/protocol.js');
+const manifest = JSON.parse(read('extension/manifest.json'));
+const web = read('rs/hub/src/web.rs');
+
+let n = 0;
+const ok = (cond, msg) => { assert.ok(cond, msg); n += 1; console.log(`ok ${n} - ${msg}`); };
+
+// Version reporting: manifest is the single source, fallback cannot drift.
+ok(proto.includes('getManifest'), 'extVersion reads manifest at runtime');
+ok(proto.includes(`|| '${manifest.version}'`), 'protocol fallback equals manifest version');
+
+// Manual pairing: unpaired never connects without the options click.
+ok(conn.includes('pairRequested'), 'connection gates pairing on pairRequested');
+ok(conn.includes('未配对：在扩展选项页填写 hub 地址并点「配对/连接」'), 'unpaired state tells the user to click pair');
+ok(opts.includes('pairRequested: true'), 'options pair button sets pairRequested');
+ok(bg.includes("'pairRequested'"), 'background persists/clears pairRequested');
+ok(conn.includes('拒绝了配对；在选项页点「配对/连接」可重新请求'), 'rejected pairing stops until manual click');
+
+// Revoke: delegated click (survives setHtml skip), custom dialog, ok checked.
+ok(html.includes("box.addEventListener('click'"), 'site list uses delegated clicks');
+ok(html.includes("confirmDialog({ title: '吊销配对'"), 'revoke uses custom confirm dialog');
+ok(html.includes("r.ok !== true"), 'revoke checks hub ok field');
+ok(html.includes('/api/ext/tokens/revoke'), 'revoke API wired');
+ok(html.includes('/api/ext/nodes/rename'), 'rename API wired');
+
+// Sites area: paired nodes only, no delete-site anywhere.
+ok(!html.includes('data-delsite') && !html.includes('删除站点'), 'no delete-site UI');
+ok(!web.includes('/api/sites/remove'), 'no delete-site API route');
+ok(html.includes('暂无已配对节点'), 'sites area empty state is nodes-only');
+
+// No top chat tab bar; sidebar selection + page-current mark.
+ok(!html.includes('agent_bridge_tabs') || html.includes("removeItem('agent_bridge_tabs')"), 'tab bar state only cleared, never rendered');
+ok(html.includes('curmark') && html.includes('isPageCurrent'), 'sidebar page-current mark wired');
+ok(html.includes('sameFocus(selected, t)'), 'sidebar selection highlight wired');
+
+// Send/read: target locked at send start, read identity guarded.
+ok(html.includes("{ ...target, text: t }"), 'send posts to the locked target');
+ok(html.includes('selected !== me || tx !== myTx'), 'read/open late results cannot land in another chat');
+
+// Settings: number fields validated, port range checked, restart wired.
+ok(html.includes("path === 'web.port'"), 'settings validates web.port');
+ok(html.includes('需要有效数字'), 'settings rejects empty/invalid numbers instead of writing 0');
+ok(html.includes('/api/restart') && html.includes('/api/config'), 'settings save/restart APIs wired');
+
+console.log(`console-contract: ${n} checks passed`);
