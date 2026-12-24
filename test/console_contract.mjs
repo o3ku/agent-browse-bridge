@@ -62,6 +62,8 @@ ok(html.includes("'/api/session/open', { ...t, full: !myTx.messages.length }, 25
 ok(html.includes("muse: 'https://muse.ai/favicon.ico'") && html.includes("hark: 'https://hark.com/favicon.ico'"), 'actual site favicons, letter fallback only');
 ok(html.includes('provider(site, offline)') && html.includes('grayscale(1)'), 'offline favicon grayscale');
 ok(html.includes('const shownTasks = offline ? []'), 'offline site shows name only, no sessions');
+ok(html.includes('.taskitem .st.busy { background:var(--ok)') && html.includes('border-radius:50%; background:var(--mut)'), 'session colors: busy green, idle gray solid');
+ok(html.includes("ag.kind === 'idle' ? ''"), 'site header state text only when not idle');
 ok(html.includes('prevSelected') && html.includes('selected = prevSelected; tx = prevTx'), 'open failure restores previous selection/content');
 
 // Send/read: target locked at send start, read identity guarded.

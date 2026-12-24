@@ -79,10 +79,10 @@
   /* Agent status bar: one quiet line under the title bar (muse-style: dot + text, meta right-aligned). */
   .agentbar { font-size:12.5px; color:var(--mut); box-sizing:border-box; }
   .agentbar .adot, .sitegroup .title .adot { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:var(--mut); }
-  .agentbar .adot.idle, .sitegroup .title .adot.idle.idle { background:var(--ok); }
-  .agentbar .adot.busy, .sitegroup .title .adot.busy.busy { background:var(--acc); animation:ab-pulse 1.2s ease-in-out infinite; }
-  .agentbar .adot.await, .sitegroup .title .adot.await.await { background:var(--warn); border-radius:2px; transform:rotate(45deg) scale(.9); }
-  .agentbar .adot.blocked, .agentbar .adot.auth, .sitegroup .title .adot.blocked, .sitegroup .title .adot.auth.blocked.auth { background:var(--err); }
+  .agentbar .adot.idle, .sitegroup .title .adot.idle.idle { background:var(--mut); }
+  .agentbar .adot.busy, .sitegroup .title .adot.busy.busy { background:var(--ok); animation:ab-pulse 1.2s ease-in-out infinite; }
+  .agentbar .adot.await, .sitegroup .title .adot.await.await { background:#f37a1f; border-radius:2px; transform:rotate(45deg) scale(.9); }
+  .agentbar .adot.blocked, .agentbar .adot.auth, .sitegroup .title .adot.blocked, .sitegroup .title .adot.auth.blocked.auth { background:#f37a1f; }
   .agentbar .adot.offline, .sitegroup .title .adot.offline.offline { background:transparent; border:1.5px solid var(--mut); width:6px; height:6px; }
   @media (prefers-reduced-motion: reduce) { .agentbar .adot.busy, .sitegroup .title .adot.busy.busy { animation:none; } }
   .agentbar .astate { color:var(--fg); font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -90,6 +90,8 @@
 
   /* Pinned chat tabs (view tabs): cross-node/site, active tab drives the page, others are cached views. */
   .sitegroup .title .astate { font-size:11px; font-weight:400; color:var(--mut); white-space:nowrap; }
+  .sitegroup .title .astate.await, .sitegroup .title .astate.blocked, .sitegroup .title .astate.auth { color:#f37a1f; font-weight:600; }
+  .sitegroup .title .astate.busy { color:var(--ok); }
   .composer { display:flex; align-items:flex-end; gap:4px; padding:8px 10px; border-radius:24px; background:var(--panel); border:1px solid var(--line); box-shadow:0 2px 9px #101d3c0a; transition:border-color .15s; }
   .composer:focus-within { border-color:var(--acc); }
   .composer .cbtn[hidden] { display:none; }
@@ -149,7 +151,7 @@
   #siteList .linkrow { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px; }
   #siteList .linkrow button { margin-left:auto; }
   #siteList .adot { flex:none; width:8px; height:8px; border-radius:50%; background:var(--mut); }
-  #siteList .adot.idle { background:var(--ok); } #siteList .adot.busy { background:var(--acc); } #siteList .adot.await { background:var(--warn); border-radius:2px; transform:rotate(45deg) scale(.9); }
+  #siteList .adot.idle { background:var(--mut); } #siteList .adot.busy { background:var(--ok); } #siteList .adot.await { background:#f37a1f; border-radius:2px; transform:rotate(45deg) scale(.9); }
   #siteList .adot.blocked, #siteList .adot.auth { background:var(--err); } #siteList .adot.offline { background:transparent; border:1.5px solid var(--mut); width:6px; height:6px; }
   .pairmsg button { margin-left:auto; }
   .sitegroup + .sitegroup { margin-top:6px; border-top:1px solid var(--line); }
@@ -184,18 +186,19 @@
   .dlg .row button.primary { background:var(--acc); color:var(--accfg); border-color:transparent; }
   .dlg .row button.danger { background:var(--err); color:#fff; border-color:transparent; }
   .taskitem.sel { background:var(--sel); border-color:transparent; box-shadow:inset 2px 0 0 var(--acc); }
-  /* Session state dot (April 2026-12-25): solid dot only — idle green,
-     busy accent pulsing, awaiting amber diamond; new reply = badge.
+  /* Session state dot (April 2026-12-25): solid dot only — idle gray,
+     busy green pulsing, awaiting orange diamond; new reply = orange badge.
+     Orange = needs attention.
      Offline is node/site level (group header), never a session state.
      Remote page-current = orange outer ring around the dot (no triangle). */
-  .taskitem .st { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:var(--ok); margin:0 3px; position:relative; top:0.5px; }
-  .taskitem .st.busy { background:var(--acc); animation:ab-pulse 1.2s ease-in-out infinite; }
-  .taskitem .st.await { border-radius:2px; transform:rotate(45deg) scale(.92); background:var(--warn, #d97706); }
+  .taskitem .st { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:var(--mut); margin:0 3px; position:relative; top:0.5px; }
+  .taskitem .st.busy { background:var(--ok); animation:ab-pulse 1.2s ease-in-out infinite; }
+  .taskitem .st.await { border-radius:2px; transform:rotate(45deg) scale(.92); background:#f37a1f; }
   .taskitem.cur .st { box-shadow:0 0 0 2px var(--panel), 0 0 0 3.5px #f37a1f; }
   .taskitem.sel.cur .st { box-shadow:0 0 0 2px var(--sel), 0 0 0 3.5px #f37a1f; }
   @keyframes ab-pulse { 0%, 100% { opacity:1; } 50% { opacity:.35; } }
   @media (prefers-reduced-motion: reduce) { .taskitem .st.busy { animation:none; } }
-  .taskitem .unreadbadge { flex:none; min-width:16px; height:16px; padding:0 4px; border-radius:8px; background:var(--acc); color:#fff; font-size:10px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; }
+  .taskitem .unreadbadge { flex:none; min-width:16px; height:16px; padding:0 4px; border-radius:8px; background:#f37a1f; color:#fff; font-size:10px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; }
   .sitegroup .curhint { padding:3px 8px; font-size:11.5px; color:var(--mut); }
   .sitegroup.blocked .title, .sitegroup.blocked .taskitem .n { color:var(--mut); }
   .sitegroup.blocked .taskitem.sel .n { color:var(--fg); }
@@ -472,9 +475,9 @@
   .shortcut { border:0; background:transparent; border-radius:10px; padding:11px 12px; display:flex; align-items:center; gap:9px; width:100%; }
   .shortcut:hover { background:var(--hover); border-color:transparent; }
   .shortcut .adot { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:var(--mut); }
-  .shortcut .adot.idle { background:var(--ok); }
-  .shortcut .adot.busy { background:var(--acc); animation:ab-pulse 1.2s ease-in-out infinite; }
-  .shortcut .adot.await { background:var(--warn); border-radius:2px; transform:rotate(45deg) scale(.9); }
+  .shortcut .adot.idle { background:var(--mut); }
+  .shortcut .adot.busy { background:var(--ok); animation:ab-pulse 1.2s ease-in-out infinite; }
+  .shortcut .adot.await { background:#f37a1f; border-radius:2px; transform:rotate(45deg) scale(.9); }
   .shortcut .adot.blocked, .shortcut .adot.auth { background:var(--err); }
   .shortcut .adot.offline { background:transparent; border:1.5px solid var(--mut); width:6px; height:6px; }
   .shortcut .provider { width:18px; height:18px; border-radius:5px; font-size:10px; }
@@ -1391,7 +1394,7 @@
       // Offline site (April 2026-12-25): site name only, grayscale
       // favicon, no sessions, no count/create.
       g.innerHTML = '<div class="title" title="' + esc(siteName(site) + ' (' + site + ')') + '">' + provider(site, offline) + '<span class="name">' + esc(siteName(site)) + '</span>' +
-        '<span class="adot ' + ag.kind + '"></span><span class="astate" title="' + esc(ag.label) + '">' + esc(ag.short) + '</span>' +
+        (ag.kind === 'idle' ? '' : '<span class="astate ' + ag.kind + '" title="' + esc(ag.label) + '">' + esc(ag.short) + '</span>') +
         (offline ? '' : '<span class="cnt">' + (t.loading ? '更新中…' : shownTasks.length) + '</span>') + '</div>';
       if (!offline && ((status?.caps || {})[site] || {}).create) {
         const nb = document.createElement('button'); nb.className = 'more'; nb.textContent = '＋'; nb.title = '新建会话';
