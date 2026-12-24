@@ -23,8 +23,8 @@
 //! is served only on the console-token route `GET /api/ext`; [`ExtRegistry::status_json`] is what
 //! `/api/status` exposes and therefore carries neither.
 use crate::browse::BrowseError;
-use crate::config::{expand_browser_id, machine_name, Config, ExtensionCfg, ExtTokenCfg, BROWSER_PRODUCTS};
-use crate::util::{ct_eq, rand_hex};
+use crate::config::{expand_browser_id, machine_name, valid_browser_id, valid_family, Config, ExtensionCfg, ExtTokenCfg, BROWSER_PRODUCTS};
+use crate::util::{ct_eq, rand_hex, tab_id_of, url_host, LogLimiter};
 use crate::hub::Bus;
 use crate::types;
 use anyhow::{anyhow, Result};
@@ -79,7 +79,11 @@ pub const SOCKET_CAP_BYTES: usize = 64 * 1024 * 1024;
 /// Extension-side execution caps (protocol §4). The hub's own deadline is the caller's, clamped to these.
 pub fn ext_cap_ms(method: &str) -> u64 {
     match method {
-        "eval" | "upload" | "upload_commit" => 120_000,
+        // Eval is read-mostly page JS (activity/list/probe/transcript): 30 s is
+        // already generous, and a 120 s cap let one hung page stall polling
+        // for two minutes. Uploads keep the long budget.
+        "eval" => 30_000,
+        "upload" | "upload_commit" => 120_000,
         "upload_begin" | "upload_chunk" => 30_000,
         "snapshot" | "click" | "fill" => 60_000,
         "press" | "navigate" | "reload" => 30_000,
@@ -110,7 +114,7 @@ fn family_home(family: &str) -> Option<&'static str> {
     match family { "muse" => Some("https://muse.ai/"), "hark" => Some("https://hark.com/chat"), _ => None }
 }
 fn host_in_url(url: &str, host: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://")) && url.split('/').nth(2) == Some(host)
+    url_host(url).as_deref() == Some(host)
 }
 fn now_ms() -> i64 { chrono::Local::now().timestamp_millis() }
 /// Free text from the extension that ends up in a log line: bounded and single-line.
@@ -125,10 +129,14 @@ pub struct ExtError {
     pub code: String,
     pub message: String,
     pub sent: bool,
+    /// Deadline expired BEFORE the request was written (tab-chain queueing):
+    /// the page was never contacted, so this is not a hung tab and must not
+    /// trigger reopen/recover paths.
+    pub queued: bool,
 }
 impl ExtError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_string(), message: message.into().chars().take(500).collect(), sent: false }
+        Self { code: code.to_string(), message: message.into().chars().take(500).collect(), sent: false, queued: false }
     }
     /// Hub-generated: no connection for that browser, the request was never written.
     pub fn not_connected(browser: &str) -> Self {
@@ -144,7 +152,7 @@ impl ExtError {
     /// column). `not_connected` is relay_down (the adapters wait for the driver to come back).
     pub fn to_browse(&self, tool: &str) -> BrowseError {
         let m = self.message.to_ascii_lowercase();
-        let tab_hung = self.code == "timeout"
+        let tab_hung = (self.code == "timeout" && !self.queued)
             || (self.code == "internal" && (m.contains("target closed") || m.contains("renderer") || m.contains("is busy")));
         BrowseError { tool: tool.to_string(), message: format!("{}: {}", self.code, self.message), relay_down: self.code == "not_connected", tab_hung }
     }
@@ -215,6 +223,10 @@ pub struct Conn {
     pub attached: Arc<Mutex<Vec<String>>>,
     tabs_seen: Arc<Mutex<bool>>,
     last_rx: Arc<Mutex<Instant>>,
+    /// Families with an `open` in flight (family -> started): a home claim
+    /// with no claim_tab yet is "opening", not "needs reopening", until this
+    /// goes stale.
+    opening: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl Conn {
@@ -235,8 +247,11 @@ impl Conn {
         // Budget spent before the write (tab-chain queueing, waiting for the first `tabs`): the request is
         // NOT sent — a non-idempotent method must not run after the caller gave up on it.
         if Instant::now() >= deadline {
-            return Err(ExtError::new("timeout", format!("timed out after {} ms waiting for page", ext_cap_ms(method))));
+            let mut e = ExtError::new("timeout", format!("queued: deadline expired before {method} was sent (tab busy/queueing); page not contacted"));
+            e.queued = true;
+            return Err(e);
         }
+        let budget_ms = deadline.duration_since(Instant::now()).as_millis();
         let id = format!("h-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id.clone(), tx);
@@ -256,7 +271,7 @@ impl Conn {
             Ok(Err(_)) => Err(ExtError::disconnected(&self.browser_id)),
             Err(_) => {
                 self.pending.lock().remove(&id);
-                Err(ExtError::new("timeout", format!("timed out after {} ms waiting for page", ext_cap_ms(method))))
+                Err(ExtError::new("timeout", format!("timed out after {budget_ms} ms waiting for page ({method})")))
             }
         }
     }
@@ -275,11 +290,10 @@ impl Conn {
     }
     /// Fire-and-forget variant for claim allocation; `on_done` hears about the outcome so the optimistic
     /// bookkeeping can be rolled back when the extension refused.
-    fn spawn_call(&self, method: &'static str, params: Value, log: Arc<dyn Fn(String) + Send + Sync>, on_done: impl FnOnce(std::result::Result<Value, ExtError>) + Send + 'static) {
+    fn spawn_call(&self, method: &'static str, params: Value, on_done: impl FnOnce(std::result::Result<Value, ExtError>) + Send + 'static) {
         let this = self.clone();
         tokio::spawn(async move {
             let r = this.call(method, params, Instant::now() + Duration::from_millis(ext_cap_ms(method))).await;
-            if let Err(e) = &r { if e.code != "not_connected" { log(format!("ext: {method} on {}: {e}", this.browser_id)); } }
             on_done(r);
         });
     }
@@ -299,6 +313,8 @@ impl Conn {
 struct Provision {
     changed: bool,
     added_tabs: Vec<String>,
+    /// Bare template sites auto-removed as ghosts (see persist Paired).
+    removed_tabs: Vec<String>,
     driver_added: bool,
     /// Explicit non-extension driver in config (`browse`, `cdp`, …): pairing provisioned nothing.
     explicit_driver: Option<String>,
@@ -344,6 +360,17 @@ pub struct ExtRegistry {
     pending_pairs: Mutex<Vec<PendingPair>>,
     pair_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     pub pair_ttl: Mutex<Duration>,
+    /// `extension.localBrowsers`: explicit same-filesystem marking for the
+    /// path upload fast path (never inferred from a loopback peer).
+    local_browsers: Mutex<Vec<String>>,
+    /// Claim/open failure backoff per (browser, family): (attempts, next try).
+    claim_retry: Mutex<HashMap<String, (u32, Instant)>>,
+    log_limiter: LogLimiter,
+    /// Fired (browser) after a connection registers: deferred prune补跑.
+    pub on_register: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
+    /// init() ran once: later inits (config PUT) must not overwrite live
+    /// tokens/provenance with the file's possibly-stale copy.
+    initialized: Mutex<bool>,
     /// How long pair_session waits for the extension's `pair_ack` after `pair_result` (§2.1). Tests shrink it.
     pub pair_ack_timeout: Mutex<Duration>,
 }
@@ -358,8 +385,19 @@ impl ExtRegistry {
             conns: Mutex::new(HashMap::new()), sites: Mutex::new(Vec::new()), last_urls: Mutex::new(HashMap::new()),
             status_cache: Arc::default(), generation: AtomicU64::new(1), ping_interval: Mutex::new(Duration::from_millis(PING_INTERVAL_MS)),
             pending_pairs: Mutex::new(Vec::new()), pair_attempts: Mutex::new(HashMap::new()), pair_ttl: Mutex::new(PAIR_TTL), pair_ack_timeout: Mutex::new(Duration::from_secs(8)),
+            local_browsers: Mutex::new(Vec::new()), claim_retry: Mutex::new(HashMap::new()), log_limiter: LogLimiter::default(),
+            on_register: Mutex::new(None), initialized: Mutex::new(false),
         })
     }
+
+    /// Rate-limited log line (1/min per key) for extension-driven spam paths.
+    fn log_limited(&self, key: &str, msg: String) {
+        if self.log_limiter.allow(key, Duration::from_secs(60)) { (self.log)(msg); }
+    }
+    /// The config.yaml write lock, shared with the console's PUT /api/config:
+    /// a config save and an ext persist must never interleave (the save would
+    /// resurrect a revoked token or drop a just-minted one).
+    pub fn config_lock(&self) -> parking_lot::MutexGuard<'_, ()> { self.persist_lock.lock() }
 
     /// Tokens + site bindings from config (startup, and after a console config save). A site whose browser
     /// cannot be resolved (`defaultBrowser` missing and no `@suffix`) is unbound and shows up nowhere here.
@@ -368,18 +406,37 @@ impl ExtRegistry {
     /// is only reported. Two sites of one family in one browser (`muse` and `muse@x` on the same browser) are
     /// one claim: the first binding wins and the other gets a log line.
     pub fn init(&self, cfg: &Config, cfg_path: PathBuf, port: u16, driver: &str) {
-        *self.tokens.lock() = cfg.extension.as_ref().map(|e| e.tokens.clone()).unwrap_or_default().into_iter().filter(|t| !t.key.trim().is_empty()).collect();
-        *self.auto_tabs.lock() = cfg.extension.as_ref().map(|e| e.auto_tabs.clone()).unwrap_or_default();
-        *self.auto_driver.lock() = cfg.extension.as_ref().is_some_and(|e| e.auto_driver);
+        // Only the FIRST init seeds tokens/provenance from the file. A later
+        // init (console config PUT) re-reads a file that may predate a mint /
+        // revoke that happened while the save was in flight; overwriting the
+        // live list would resurrect revoked tokens or drop live ones. The
+        // registry owns this section (overlay_managed_sections in web.rs).
+        let first = !std::mem::replace(&mut *self.initialized.lock(), true);
+        if first {
+            *self.tokens.lock() = cfg.extension.as_ref().map(|e| e.tokens.clone()).unwrap_or_default().into_iter().filter(|t| !t.key.trim().is_empty()).collect();
+            *self.auto_tabs.lock() = cfg.extension.as_ref().map(|e| e.auto_tabs.clone()).unwrap_or_default();
+            *self.auto_driver.lock() = cfg.extension.as_ref().is_some_and(|e| e.auto_driver);
+        }
+        *self.local_browsers.lock() = cfg.extension.as_ref().map(|e| e.local_browsers.iter().map(|b| expand_browser_id(b)).collect()).unwrap_or_default();
         *self.config_driver.lock() = cfg.driver.clone();
         *self.cfg_path.lock() = Some(cfg_path);
         *self.port.lock() = port;
         *self.driver.lock() = driver.to_string();
         let mut sites: Vec<SiteBinding> = Vec::new();
         for (site, _) in cfg.tabs.iter() {
-            let Some(b) = cfg.browser_id_for(site) else { continue };
             let family = types::family_of(site).to_string();
-            if family_host(&family).is_none() { continue; }
+            if !valid_family(&family) {
+                (self.log)(format!("ext: 站点 {} 的 family {family} 不是 muse/hark，已忽略（检查 config.yaml tabs 键）", sanitize_for_log(site, 64)));
+                continue;
+            }
+            let Some(b) = cfg.browser_id_for(site) else {
+                (self.log)(format!("ext: 站点 {site} 没有可解析的浏览器（无 @后缀 且 defaultBrowser 为空），不走扩展"));
+                continue;
+            };
+            if !valid_browser_id(&b) {
+                (self.log)(format!("ext: 站点 {site} 的浏览器名 {} 不合法（只能 [a-z0-9._-] 且 ≤64），已忽略", sanitize_for_log(&b, 64)));
+                continue;
+            }
             if sites.iter().any(|s| s.browser == b && s.family == family) {
                 (self.log)(format!("ext: 站点 {site} 与同浏览器 {b} 的另一个 {family} 站点重复：(browser, family) 只保留一个 claim，{site} 不走扩展"));
                 continue;
@@ -397,7 +454,7 @@ impl ExtRegistry {
     /// The whole managed `extension:` section (tokens + auto-provision provenance), for the console
     /// config overlay: a config save must not drop the markers or resurrect revoked tokens.
     pub fn extension_cfg(&self) -> ExtensionCfg {
-        ExtensionCfg { tokens: self.tokens(), auto_tabs: self.auto_tabs.lock().clone(), auto_driver: *self.auto_driver.lock() }
+        ExtensionCfg { tokens: self.tokens(), auto_tabs: self.auto_tabs.lock().clone(), auto_driver: *self.auto_driver.lock(), local_browsers: self.local_browsers.lock().clone() }
     }
     /// Live pending pair requests (restart guard: restarting drops them; they re-request after).
     pub fn pending_count(&self) -> usize {
@@ -429,9 +486,49 @@ impl ExtRegistry {
             Ok(p) => p,
             Err(e) => { *self.tokens.lock() = before; return Err(e); }
         };
-        for c in self.conns.lock().values() { if &*c.token_id == id { c.close(CLOSE_UNAUTHORIZED, "token revoked"); } }
+        // Remove immediately, not just queue a close: a revoked browser must
+        // stop receiving calls/events now, even if its socket never drains.
+        let doomed: Vec<Arc<Conn>> = {
+            let mut conns = self.conns.lock();
+            let keys: Vec<String> = conns.iter().filter(|(_, c)| &*c.token_id == id).map(|(k, _)| k.clone()).collect();
+            keys.iter().filter_map(|k| conns.remove(k)).collect()
+        };
+        for c in doomed { c.fail_all(ExtError::disconnected(&c.browser_id)); c.close(CLOSE_UNAUTHORIZED, "token revoked"); }
         *self.status_cache.lock() = None;
         Ok(json!({ "ok": true, "restartNeeded": out.changed, "lastBrowser": last, "browser": tok.browser }))
+    }
+
+    /// Remove one site key from config `tabs` (console delete entry for ghost
+    /// sites the user never added). Contract: POST /api/sites/remove
+    /// `{site}` -> `{ok:true, site, removed:true, restartNeeded:true, sites:[…]}`
+    /// (404 `{ok:false}` when the key is absent). Adapters are built at
+    /// startup, so the site leaves the console only after a restart.
+    pub async fn remove_site(&self, site: &str) -> std::result::Result<Value, (StatusCode, String)> {
+        let site = site.trim();
+        if site.is_empty() || site.len() > 128 {
+            return Err((StatusCode::BAD_REQUEST, "site 必填（config.yaml tabs 的键，如 muse 或 muse@vivaldi-dell）".to_string()));
+        }
+        let _g = self.register_lock.lock().await;
+        let _p = self.persist_lock.lock();
+        let path = self.cfg_path.lock().clone().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "config path unknown".to_string()))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("config.yaml 读取失败：{e}")))?;
+        let mut root: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("config.yaml 解析失败，拒绝改写（{e}）")))?;
+        let map = root.as_mapping_mut().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "config.yaml 顶层不是映射，拒绝改写".to_string()))?;
+        let removed = map.get_mut("tabs").and_then(|t| t.as_mapping_mut()).is_some_and(|tabs| tabs.remove(site).is_some());
+        if !removed { return Ok(json!({ "ok": false, "site": site, "removed": false })); }
+        self.auto_tabs.lock().retain(|t| t != site);
+        let ext_cfg = self.extension_cfg();
+        if ext_cfg.tokens.is_empty() && ext_cfg.auto_tabs.is_empty() && !ext_cfg.auto_driver && ext_cfg.local_browsers.is_empty() { map.remove("extension"); }
+        else { map.insert("extension".into(), serde_yaml::to_value(&ext_cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?); }
+        let sites: Vec<String> = map.get("tabs").and_then(|t| t.as_mapping()).map(|t| t.keys().filter_map(|k| k.as_str().map(String::from)).collect()).unwrap_or_default();
+        let tmp = path.with_extension("yaml.tmp-ext");
+        std::fs::write(&tmp, serde_yaml::to_string(&root).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
+            .and_then(|_| std::fs::rename(&tmp, &path))
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        self.sites.lock().retain(|b| b.site != site);
+        *self.status_cache.lock() = None;
+        (self.log)(format!("ext: 站点 {site} 已从 config.yaml 删除（重启 hub 后从控制台消失）"));
+        Ok(json!({ "ok": true, "site": site, "removed": true, "restartNeeded": true, "sites": sites }))
     }
 
     // ---- auto-pairing (protocol §2.1): pending requests + console decision ----
@@ -604,8 +701,11 @@ impl ExtRegistry {
             let sent = pending.tx.send(PairDecision::Approved { token: tok.key.clone(), browser: name.clone(), ack: ack_tx }).is_ok();
             let ack_budget = *self.pair_ack_timeout.lock() + Duration::from_secs(3);
             delivered = sent && matches!(tokio::time::timeout(ack_budget, ack_rx).await, Ok(Ok(true)));
+            // Ack lost but the extension stored the token and already hello-ed:
+            // that is delivery, on EVERY attempt including the last — rolling
+            // back here would revoke a live browser's token under it.
+            if !delivered && self.conn(&name).is_some_and(|c| &*c.token_id == tok.id) { delivered = true; }
             if delivered || attempt == 2 { break; }
-            if self.conns.lock().contains_key(&name) { delivered = true; break; } // stored it, ack lost, already hello-ed
             (self.log)(format!("ext: 配对令牌第 {} 次下发未确认（{}，来源 {}），等扩展重连重绑后重试", attempt + 1, name, pending.source_ip));
             let (dead_tx, dead_rx) = tokio::sync::mpsc::unbounded_channel::<PairDecision>();
             drop(dead_rx);
@@ -620,7 +720,7 @@ impl ExtRegistry {
             let mut rebound = false;
             for _ in 0..40 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                if self.conns.lock().contains_key(&name) { delivered = true; rebound = true; break; }
+                if self.conn(&name).is_some_and(|c| &*c.token_id == tok.id) { delivered = true; rebound = true; break; }
                 let live = {
                     let mut pairs = self.pending_pairs.lock();
                     match pairs.iter().position(|x| x.id == pending.id && !x.tx.is_closed()) {
@@ -636,12 +736,26 @@ impl ExtRegistry {
                 break;
             }
         }
+        // One last check under the registration lock before rollback: a hello
+        // that raced the final ack wait is delivery, not failure.
         if !delivered {
+            let _g = self.register_lock.lock().await;
+            if self.conn(&name).is_some_and(|c| &*c.token_id == tok.id) {
+                // Delivered via hello despite the lost ack: fall through.
+            } else {
             // The extension never stored the token (socket died, or no pair_ack
             // after persisting): unbind the name again and undo the auto tabs/driver
             // this approval added, so a failed pairing leaves config as it was.
-            let _g = self.register_lock.lock().await;
             self.tokens.lock().retain(|x| x.id != tok.id);
+            // Close any half-registered connection using this token so it
+            // cannot keep driving pages with a rolled-back credential.
+            let doomed: Vec<Arc<Conn>> = {
+                let mut conns = self.conns.lock();
+                let keys: Vec<String> = conns.iter().filter(|(_, c)| &*c.token_id == tok.id).map(|(k, _)| k.clone()).collect();
+                keys.iter().filter_map(|k| conns.remove(k)).collect()
+            };
+            for c in doomed { c.fail_all(ExtError::disconnected(&c.browser_id)); c.close(CLOSE_UNAUTHORIZED, "pairing rolled back"); }
+            self.pending_pairs.lock().retain(|x| x.id != pending.id);
             if let Err(e) = self.persist_op(PersistOp::Rollback(provision.clone())) {
                 // Memory rolled back but config.yaml still holds the token (and any
                 // auto tabs/driver): it will resurrect on restart and keep the name
@@ -651,12 +765,15 @@ impl ExtRegistry {
                 if let Some(bus) = &self.bus { bus.log("warn", msg); }
             }
             return Err((StatusCode::BAD_GATEWAY, "配对令牌未能送达扩展（连接已断开或未确认落盘），请等它重新请求".to_string()));
+            }
         }
+        // Delivered: no pending card may linger for this request.
+        self.pending_pairs.lock().retain(|x| x.id != pending.id && x.request_id != pending.request_id);
         *self.status_cache.lock() = None;
         (self.log)(format!("ext: 配对确认，节点 {name}（来源 {}）", pending.source_ip));
         Ok(json!({ "ok": true, "browser": name, "restartNeeded": provision.changed,
             "provisioned": provision.explicit_driver.is_none(), "explicitDriver": provision.explicit_driver,
-            "addedTabs": provision.added_tabs }))
+            "addedTabs": provision.added_tabs, "removedTabs": provision.removed_tabs }))
     }
 
     /// Console rejects: the extension backs off long before re-requesting (§2.1), so this is not a ban —
@@ -781,13 +898,39 @@ impl ExtRegistry {
                             if !auto.contains(&key) { auto.push(key); }
                         }
                     }
+                    // Ghost default sites: the install template ships bare
+                    // `muse`/`hark` + `defaultBrowser: <product>`, which expands
+                    // to `<product>-<hub machine>` — a site the user never
+                    // added. Once a real node is paired and covers the family
+                    // via `@node`, a bare template site whose browser was
+                    // never paired/connected is dead weight in the console:
+                    // remove it. A bare site the user customized (value !=
+                    // family) or whose browser IS paired stays.
+                    {
+                        let known: std::collections::HashSet<String> = self.tokens.lock().iter().filter_map(|t| t.browser.clone())
+                            .chain(self.conns.lock().keys().cloned()).collect();
+                        let ghosts: Vec<String> = tabs.iter().filter_map(|(k, v)| {
+                            let (k, v) = (k.as_str()?, v.as_str()?);
+                            let family = types::family_of(k);
+                            if types::browser_of(k).is_some() || v != family || !valid_family(family) { return None; }
+                            let bare_browser = default_browser.as_deref().filter(|d| !d.trim().is_empty()).map(expand_browser_id)?;
+                            if known.contains(&bare_browser) { return None; }
+                            let covered = tabs.keys().filter_map(|x| x.as_str()).any(|x| x != k && types::family_of(x) == family && types::browser_of(x).is_some());
+                            covered.then(|| k.to_string())
+                        }).collect();
+                        for g in &ghosts { tabs.remove(g.as_str()); }
+                        if !ghosts.is_empty() {
+                            self.auto_tabs.lock().retain(|t| !ghosts.contains(t));
+                            out.removed_tabs = ghosts;
+                        }
+                    }
                     if final_driver.as_deref().map(str::trim).is_none_or(|d| d.is_empty()) {
                         map.insert("driver".into(), "extension".into());
                         out.driver_added = true;
                         *self.auto_driver.lock() = true;
                         final_driver = Some("extension".into());
                     }
-                    out.changed = !out.added_tabs.is_empty() || out.driver_added;
+                    out.changed = !out.added_tabs.is_empty() || !out.removed_tabs.is_empty() || out.driver_added;
                 }
             }
             PersistOp::Rollback(prov) => {
@@ -824,8 +967,9 @@ impl ExtRegistry {
         let tokens = self.tokens.lock().clone();
         let auto_tabs = self.auto_tabs.lock().clone();
         let auto_driver = *self.auto_driver.lock();
-        if tokens.is_empty() && auto_tabs.is_empty() && !auto_driver { map.remove("extension"); }
-        else { map.insert("extension".into(), serde_yaml::to_value(ExtensionCfg { tokens, auto_tabs, auto_driver })?); }
+        let local_browsers = self.local_browsers.lock().clone();
+        if tokens.is_empty() && auto_tabs.is_empty() && !auto_driver && local_browsers.is_empty() { map.remove("extension"); }
+        else { map.insert("extension".into(), serde_yaml::to_value(ExtensionCfg { tokens, auto_tabs, auto_driver, local_browsers })?); }
         let tmp = path.with_extension("yaml.tmp-ext");
         std::fs::write(&tmp, serde_yaml::to_string(&root)?)?;
         std::fs::rename(&tmp, &path)?;
@@ -846,7 +990,7 @@ impl ExtRegistry {
         // Tab ids are only unique within one browser: a claimed tab wins over a mere listing.
         let conns = self.conns.lock();
         let claimed = conns.iter().find(|(_, c)| c.claim_tab.lock().values().any(|t| *t == tab_id));
-        let listed = conns.iter().find(|(_, c)| c.tabs.lock().iter().any(|t| t.get("tabId").and_then(|x| x.as_i64()) == Some(tab_id)));
+        let listed = conns.iter().find(|(_, c)| c.tabs.lock().iter().any(|t| tab_id_of(t.get("tabId")) == Some(tab_id)));
         claimed.or(listed).map(|(b, _)| b.clone())
     }
     /// The site key (config `tabs` key) for a (browser, family) pair — hub-side routing of events and logs.
@@ -862,24 +1006,36 @@ impl ExtRegistry {
     /// `ensure_relay`: adapters call it when a request found no connection. Without any binding there is
     /// nothing to wait for: that is a config problem, said so.
     pub async fn wait_connected(&self, timeout: Duration) -> Result<()> {
+        // All bound browsers (startup/ensure_relay semantics).
+        let browsers = self.browsers();
+        if browsers.is_empty() {
+            return Err(anyhow!("driver: extension 但 config.yaml 的 tabs 里没有站点能解析出浏览器：给站点加 defaultBrowser 或 站点@浏览器 后缀（扩展选项页的浏览器标签要与之相同）"));
+        }
+        let t0 = Instant::now();
+        for b in &browsers {
+            self.wait_connected_for(b, timeout.saturating_sub(t0.elapsed())).await?;
+        }
+        Ok(())
+    }
+    /// Wait for ONE target browser (a call for muse@a must not stall on an
+    /// unrelated offline muse@b). Connected + first `tabs` event.
+    pub async fn wait_connected_for(&self, browser: &str, timeout: Duration) -> Result<()> {
         let t0 = Instant::now();
         loop {
-            let missing: Vec<String> = self.browsers().into_iter().filter(|b| self.conn(b).is_none()).collect();
-            if missing.is_empty() {
-                if self.browsers().is_empty() {
-                    return Err(anyhow!("driver: extension 但 config.yaml 的 tabs 里没有站点能解析出浏览器：给站点加 defaultBrowser 或 站点@浏览器 后缀（扩展选项页的浏览器标签要与之相同）"));
-                }
-                let pending: Vec<Arc<Conn>> = self.conns.lock().values().cloned().collect();
-                for c in pending {
-                    let _ = c.wait_tabs_seen(Instant::now() + timeout.saturating_sub(t0.elapsed())).await;
-                }
+            if let Some(c) = self.conn(browser) {
+                let _ = c.wait_tabs_seen(Instant::now() + timeout.saturating_sub(t0.elapsed())).await;
                 return Ok(());
             }
             if t0.elapsed() >= timeout {
-                return Err(anyhow!("专用扩展未连接（{}）：在浏览器里加载 extension/（load-unpacked）后它会自动请求配对，在 hub 控制台主界面顶部确认（或「设置 → 专用扩展」），节点名填 {}", missing.join(", "), self.browsers().join(" 或 ")));
+                return Err(anyhow!("专用扩展未连接（{browser}）：在浏览器里加载 extension/（load-unpacked）后它会自动请求配对，在 hub 控制台主界面顶部确认（或「设置 → 专用扩展」），节点名填 {browser}"));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+    pub fn browser_connected(&self, browser: &str) -> bool { self.conn(browser).is_some() }
+    /// Tab id currently claimed for (browser, family), if any.
+    pub fn claimed_tab(&self, browser: &str, family: &str) -> Option<i64> {
+        self.conn(browser).and_then(|c| c.claim_tab.lock().get(family).copied())
     }
     /// True when at least one browser is bound and every bound browser has a live connection.
     pub fn connected(&self) -> bool {
@@ -898,29 +1054,41 @@ impl ExtRegistry {
     }
     /// `close_tab {tabId}` is addressed by tab, not by site: route to whichever browser lists it.
     pub async fn call_on_tab(&self, tab_id: i64, method: &str, params: Value, deadline: Instant) -> std::result::Result<Value, ExtError> {
-        let browser = self.browser_for_tab(tab_id).ok_or_else(|| ExtError::new("tab_gone", format!("no connected browser lists tab {tab_id}")))?;
+        self.call_on_tab_in(None, tab_id, method, params, deadline).await
+    }
+    /// `close_tab` with the browser named by the caller: tab ids are only
+    /// unique per browser, so an explicit browser wins over the listing
+    /// search (which could pick another browser's same-id tab).
+    pub async fn call_on_tab_in(&self, browser: Option<&str>, tab_id: i64, method: &str, params: Value, deadline: Instant) -> std::result::Result<Value, ExtError> {
+        let browser = match browser.filter(|b| !b.is_empty()) {
+            Some(b) => b.to_string(),
+            None => self.browser_for_tab(tab_id).ok_or_else(|| ExtError::new("tab_gone", format!("no connected browser lists tab {tab_id}")))?,
+        };
         let mut params = params;
         if let Some(o) = params.as_object_mut() { o.insert("tabId".into(), json!(tab_id)); }
         self.conn(&browser).ok_or_else(|| ExtError::not_connected(&browser))?.call(method, params, deadline).await
     }
 
-    /// Upload files to a claimed page (§4). A loopback browser shares this machine's filesystem, so the
-    /// local paths go straight to `DOM.setFileInputFiles` (fast path, no content over the wire). A LAN
-    /// browser (single hub, extensions on other machines) cannot read hub temp paths: content is sent
+    /// Upload files to a claimed page (§4). Only a browser explicitly marked
+    /// `extension.localBrowsers` shares this machine's filesystem, so only it
+    /// gets local paths straight to `DOM.setFileInputFiles` (fast path, no
+    /// content over the wire). A loopback peer does NOT prove same machine
+    /// (port forward / virtual NIC), so every other browser — loopback or
+    /// LAN — gets content as base64 chunks:
     /// as base64 chunks — 384 KiB raw per frame, ~512 KiB encoded, under the 1 MiB hub -> extension
     /// cap — and the extension assembles File objects in the page. Any failure mid-sequence aborts
     /// the page-side assembly; the upload as a whole stays non-idempotent (§7).
     pub async fn upload(&self, browser: &str, family: &str, paths: &[String], selector: &str, deadline: Instant) -> std::result::Result<Value, ExtError> {
         use base64::Engine;
         let conn = self.conn(browser).ok_or_else(|| ExtError::not_connected(browser))?;
-        if conn.peer_ip.is_loopback() {
+        if self.local_browsers.lock().iter().any(|b| b == browser) {
             return self.call(browser, family, "upload", json!({ "files": paths, "selector": selector }), deadline).await;
         }
         // Chunked upload methods arrived in proto v2 (§11): a v1 LAN extension
         // would only answer unknown_method. Say what to do instead.
         if conn.proto_version < 2 {
             return Err(ExtError::new("unknown_method",
-                format!("浏览器 {browser} 的扩展协议为 v{}，跨机分块上传需要 v2：请升级那台机器上的扩展（重新加载 extension/ 文件夹）", conn.proto_version)));
+                format!("浏览器 {browser} 的扩展协议为 v{}，分块上传需要 v2：请升级扩展（重新加载 extension/ 文件夹），或在本机浏览器时把 {browser} 加入 config 的 extension.localBrowsers 走路径直传", conn.proto_version)));
         }
         // Limits are judged from metadata before any content is read, and the
         // reads themselves are async: a 64 MiB upload must neither be loaded
@@ -953,61 +1121,122 @@ impl ExtRegistry {
     /// last URL -> marked -> most recently accessed, `claim` it (idempotent on the extension side; we skip when
     /// nothing changed), or `open` the site's home when there is no candidate. Bookkeeping is optimistic and
     /// rolled back if the extension refuses, so the next `tabs` event re-decides.
-    fn allocate_claims(&self, conn: &Conn) {
+    /// Claim allocation from a `tabs` event (§3): for every site bound to this browser, pick the candidate by
+    /// last URL -> marked -> most recently accessed, `claim` it (idempotent on the extension side; we skip when
+    /// nothing changed), or `open` the site's home when there is no candidate. Bookkeeping is optimistic and
+    /// rolled back if the extension refuses; failures retry with backoff (1s..30s) instead of waiting for a
+    /// tabs event that may never come, and the log line is rate-limited.
+    fn allocate_claims(self: &Arc<Self>, conn: &Arc<Conn>) {
+        // Only the extension driver allocates: with `driver: browse` a stray
+        // paired extension connecting must not claim/open tabs behind the relay.
+        if *self.driver.lock() != "extension" { return; }
+        // A superseded/revoked connection's late tabs event allocates nothing.
+        if self.conn(&conn.browser_id).is_none_or(|c| c.generation != conn.generation) { return; }
         let tabs = conn.tabs.lock().clone();
         let last = self.last_urls.lock().get(&*conn.browser_id).cloned().unwrap_or_default();
         let bindings: Vec<SiteBinding> = self.sites.lock().iter().filter(|s| s.browser == *conn.browser_id).cloned().collect();
         for b in bindings {
             let Some(host) = family_host(&b.family) else { continue };
+            let retry_key = format!("{}:{}", conn.browser_id, b.family);
+            if self.claim_retry.lock().get(&retry_key).is_some_and(|(_, next)| Instant::now() < *next) { continue; }
             let cands: Vec<&Value> = tabs.iter().filter(|t| t.get("url").and_then(|u| u.as_str()).is_some_and(|u| host_in_url(u, host))).collect();
             let current = conn.claims.lock().get(&b.family).cloned();
-            match pick_claim(&cands, last.get(&b.family).or(current.as_ref()).map(String::as_str)) {
+            match pick_claim(&cands, last.get(&b.family).or(current.as_ref()).map(String::as_str), &b.family) {
                 Some(t) => {
-                    let tab_id = t.get("tabId").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let Some(tab_id) = tab_id_of(t.get("tabId")).filter(|id| *id > 0) else { continue };
                     let url = t.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let unchanged = conn.claim_tab.lock().get(&b.family) == Some(&tab_id) && current.as_deref() == Some(url.as_str());
                     if unchanged { continue; }
                     conn.claims.lock().insert(b.family.clone(), url.clone());
                     conn.claim_tab.lock().insert(b.family.clone(), tab_id);
                     self.last_urls.lock().entry(conn.browser_id.to_string()).or_default().insert(b.family.clone(), url);
-                    let (c2, fam, cache) = (conn.clone(), b.family.clone(), self.status_cache.clone());
-                    conn.spawn_call("claim", json!({ "site": b.family, "tabId": tab_id }), self.log.clone(), move |r| {
-                        if r.is_err() { rollback_claim(&c2, &fam, Some(tab_id), &cache); }
+                    let (reg, c2, fam) = (self.clone(), conn.clone(), b.family.clone());
+                    conn.spawn_call("claim", json!({ "site": b.family, "tabId": tab_id }), move |r| {
+                        reg.claim_done(&c2, &fam, "claim", Some(tab_id), r);
                     });
                 }
                 None => {
                     let home = family_home(&b.family).unwrap_or("").to_string();
-                    if current.as_deref() == Some(home.as_str()) { continue; }
+                    // Home claimed AND a live tab behind it: done. Home with no
+                    // claim_tab (open answered without tabId, tab closed under
+                    // us) must reopen — but not while an open is in flight.
+                    let live_home_tab = conn.claim_tab.lock().get(&b.family).copied()
+                        .is_some_and(|id| tabs.iter().any(|t| tab_id_of(t.get("tabId")) == Some(id)));
+                    if current.as_deref() == Some(home.as_str()) && live_home_tab { continue; }
+                    if conn.opening.lock().get(&b.family).is_some_and(|at| at.elapsed() < Duration::from_secs(15)) { continue; }
                     conn.claims.lock().insert(b.family.clone(), home.clone());
                     conn.claim_tab.lock().remove(&b.family);
-                    let (c2, fam, cache) = (conn.clone(), b.family.clone(), self.status_cache.clone());
-                    conn.spawn_call("open", json!({ "site": b.family, "url": home, "active": false }), self.log.clone(), move |r| match r {
-                        Ok(v) => {
+                    conn.opening.lock().insert(b.family.clone(), Instant::now());
+                    let (reg, c2, fam) = (self.clone(), conn.clone(), b.family.clone());
+                    conn.spawn_call("open", json!({ "site": b.family, "url": home, "active": false }), move |r| {
+                        c2.opening.lock().remove(&fam);
+                        if let Ok(v) = &r {
                             // Only if this open is still the family's claim (a newer claim/open may have won).
                             let still_open = c2.claims.lock().get(&fam).is_some_and(|u| Some(u.as_str()) == family_home(&fam));
-                            if let (true, Some(id)) = (still_open, v.get("tabId").and_then(|x| x.as_i64())) { c2.claim_tab.lock().insert(fam, id); }
+                            if let (true, Some(id)) = (still_open, tab_id_of(v.get("tabId"))) { c2.claim_tab.lock().insert(fam.clone(), id); }
                         }
-                        Err(_) => rollback_claim(&c2, &fam, None, &cache),
+                        reg.claim_done(&c2, &fam, "open", None, r);
                     });
                 }
             }
         }
     }
-    /// Re-run allocation for a browser from its last `tabs` payload (after `not_claimed` / `tab_gone`).
-    pub fn reallocate(&self, browser: &str) {
-        if let Some(c) = self.conn(browser) { c.claim_tab.lock().clear(); self.allocate_claims(&c); }
+    /// Claim/open outcome: success clears the backoff; failure rolls the
+    /// optimistic bookkeeping back and schedules a retry (the next tabs
+    /// event may be minutes away, and a not_claimed call is waiting on us).
+    fn claim_done(self: &Arc<Self>, conn: &Arc<Conn>, family: &str, method: &'static str, tab_id: Option<i64>, r: std::result::Result<Value, ExtError>) {
+        let key = format!("{}:{family}", conn.browser_id);
+        match r {
+            Ok(_) => { self.claim_retry.lock().remove(&key); }
+            Err(e) => {
+                rollback_claim(conn, family, tab_id, &self.status_cache);
+                if e.code == "not_connected" { return; }
+                let attempts = {
+                    let mut m = self.claim_retry.lock();
+                    let entry = m.entry(key.clone()).or_insert((0, Instant::now()));
+                    entry.0 += 1;
+                    let backoff = Duration::from_secs((1u64 << entry.0.min(5)).min(30));
+                    entry.1 = Instant::now() + backoff;
+                    entry.0
+                };
+                self.log_limited(&format!("claim:{key}"), format!("ext: {method} on {} ({family}) failed (attempt {attempts}, backing off): {e}", conn.browser_id));
+                let (reg, c2) = (self.clone(), conn.clone());
+                let backoff = Duration::from_secs((1u64 << attempts.min(5)).min(30));
+                tokio::spawn(async move {
+                    tokio::time::sleep(backoff).await;
+                    // Only retry on the same live connection generation.
+                    if reg.conn(&c2.browser_id).is_some_and(|c| c.generation == c2.generation) {
+                        reg.allocate_claims(&c2);
+                    }
+                });
+            }
+        }
+    }
+    /// Re-run allocation for a browser (after `not_claimed` / `tab_gone`).
+    /// Waits for the first `tabs` payload first: allocating blind (no
+    /// candidate list yet) would `open` duplicate home tabs.
+    pub async fn reallocate(self: &Arc<Self>, browser: &str, deadline: Instant) {
+        let Some(c) = self.conn(browser) else { return };
+        if !c.wait_tabs_seen(deadline.min(Instant::now() + Duration::from_secs(2))).await { return; }
+        c.claim_tab.lock().clear();
+        // A manual reallocate overrides failure backoff for this browser.
+        self.claim_retry.lock().retain(|k, _| !k.starts_with(&format!("{browser}:")));
+        self.allocate_claims(&c);
     }
 
     // ---- events from the extension ----
 
-    fn on_event(&self, conn: &Conn, event: &str, params: Value) {
+    fn on_event(self: &Arc<Self>, conn: &Arc<Conn>, event: &str, params: Value) {
+        // Events from a superseded/revoked generation are stale: they must not
+        // rewrite the live connection's claims/tabs.
+        if self.conn(&conn.browser_id).is_none_or(|c| c.generation != conn.generation) { return; }
         // Only known families/kinds reach the registries and the bus (§10); names are sanitized before logs.
         match event {
             "pong" => {}
             "tabs" => {
                 *self.status_cache.lock() = None;
                 *conn.tabs.lock() = params.get("tabs").and_then(|t| t.as_array()).cloned().unwrap_or_default();
-                let live: Vec<i64> = conn.tabs.lock().iter().filter_map(|t| t.get("tabId").and_then(|x| x.as_i64())).collect();
+                let live: Vec<i64> = conn.tabs.lock().iter().filter_map(|t| tab_id_of(t.get("tabId"))).collect();
                 conn.claim_tab.lock().retain(|_, id| live.contains(id));
                 self.allocate_claims(conn);
                 *conn.tabs_seen.lock() = true;
@@ -1027,8 +1256,10 @@ impl ExtRegistry {
                 } else if change == "closed" {
                     // The extension also reports `closed` when a claim is switched to another tab: only drop our
                     // bookkeeping when the closed tab is the one we believe claimed (PR #5 dropClaim).
-                    let tab_id = params.get("tabId").and_then(|x| x.as_i64());
-                    if tab_id.is_none() || conn.claim_tab.lock().get(family) == tab_id.as_ref() {
+                    // Missing tabId says nothing about WHICH tab closed: it
+                    // must not clear a claim that may still be live.
+                    let tab_id = tab_id_of(params.get("tabId"));
+                    if tab_id.is_some() && conn.claim_tab.lock().get(family) == tab_id.as_ref() {
                         conn.claims.lock().remove(family);
                         conn.claim_tab.lock().remove(family);
                     }
@@ -1053,8 +1284,10 @@ impl ExtRegistry {
                 let mut a = conn.attached.lock();
                 a.retain(|f| f != family);
                 if on { a.push(family.to_string()); }
+                drop(a);
+                *self.status_cache.lock() = None; // attach state is in status: bust the 2 s cache
             }
-            other => (self.log)(format!("ext: 未知事件 {} 来自 {}", sanitize_for_log(other, 32), conn.browser_id)),
+            other => self.log_limited(&format!("unknown-event:{}", conn.browser_id), format!("ext: 未知事件 {} 来自 {}", sanitize_for_log(other, 32), conn.browser_id)),
         }
     }
 
@@ -1071,21 +1304,28 @@ impl ExtRegistry {
             let my_sites: Vec<String> = sites.iter().filter(|s| &s.browser == b).map(|s| s.site.clone()).collect();
             match self.conn(b) {
                 Some(c) => json!({ "id": b, "connected": true, "extVersion": &*c.ext_version, "protoVersion": c.proto_version,
-                    "sinceSec": c.connected_at.elapsed().as_secs(), "sites": my_sites, "claims": c.claims.lock().clone(), "attached": c.attached.lock().clone(), "tabs": c.tabs.lock().len() }),
+                    "sinceSec": c.connected_at.elapsed().as_secs(), "peer": c.peer_ip.to_string(), "sites": my_sites, "claims": c.claims.lock().clone(), "attached": c.attached.lock().clone(), "tabs": c.tabs.lock().len() }),
                 None => json!({ "id": b, "connected": false, "sites": my_sites }),
             }
         }).collect();
-        let newest: Option<String> = self.conns.lock().values().map(|c| c.ext_version.to_string()).max();
+        let newest: Option<String> = self.conns.lock().values().map(|c| c.ext_version.to_string()).max_by(|a, b| crate::update::cmp_version(a, b));
         // Diagnostics tab table: actual claimed/listed tabs per connected browser (was always empty).
         let tab_list: Vec<Value> = self.conns.lock().values().flat_map(|c| {
             let claims = c.claim_tab.lock().clone();
-            c.tabs.lock().iter().map(|t| json!({
-                "id": t.get("tabId").cloned().unwrap_or(Value::Null),
-                "url": t.get("url").cloned().unwrap_or(Value::Null),
-                "title": t.get("title").cloned().unwrap_or(Value::Null),
-                "browser": &*c.browser_id,
-                "group": claims.iter().find(|(_, id)| t.get("tabId").and_then(|v| v.as_i64()) == Some(**id)).map(|(f, _)| f.clone()).unwrap_or_default(),
-            })).collect::<Vec<_>>()
+            c.tabs.lock().iter().map(|t| {
+                let tid = tab_id_of(t.get("tabId"));
+                let family = claims.iter().find(|(_, id)| tid == Some(**id)).map(|(f, _)| f.clone());
+                json!({
+                    "id": tid.map(Value::from).unwrap_or(Value::Null),
+                    "url": t.get("url").cloned().unwrap_or(Value::Null),
+                    "title": t.get("title").cloned().unwrap_or(Value::Null),
+                    "browser": &*c.browser_id,
+                    "group": family.clone().unwrap_or_default(),
+                    "claimed": family.is_some(),
+                    "family": family,
+                    "site": family.as_deref().and_then(|f| self.site_key_for(&c.browser_id, f)),
+                })
+            }).collect::<Vec<_>>()
         }).collect();
         let mut v = json!({
             "driver": *self.driver.lock(), "extensionDriver": *self.driver.lock() == "extension", "expectedOrigin": format!("chrome-extension://{EXPECTED_EXT_ID}"),
@@ -1123,6 +1363,8 @@ impl ExtRegistry {
     /// Tests: bind sites directly (no config file / host name involved) and point persist at a scratch file.
     #[cfg(test)]
     fn test_setup(&self, sites: Vec<SiteBinding>, cfg_path: PathBuf) {
+        *self.driver.lock() = "extension".to_string();
+        *self.initialized.lock() = true;
         *self.sites.lock() = sites;
         *self.cfg_path.lock() = Some(cfg_path);
     }
@@ -1137,13 +1379,19 @@ impl ExtRegistry {
             else { bus.log("info", format!("ext: 浏览器 {} 已连接（扩展 {}，站点 {}）", conn.browser_id, conn.ext_version, fams.join(","))); }
         }
         *self.status_cache.lock() = None;
+        if let Some(cb) = self.on_register.lock().clone() { cb(conn.browser_id.to_string()); }
     }
     fn unregister(&self, conn: &Conn) {
-        let mut c = self.conns.lock();
-        if c.get(&*conn.browser_id).is_some_and(|x| x.generation == conn.generation) { c.remove(&*conn.browser_id); }
-        drop(c);
-        if let Some(bus) = &self.bus { bus.log("info", format!("ext: 浏览器 {} 已断开", conn.browser_id)); }
-        *self.status_cache.lock() = None;
+        let removed = {
+            let mut c = self.conns.lock();
+            if c.get(&*conn.browser_id).is_some_and(|x| x.generation == conn.generation) { c.remove(&*conn.browser_id); true } else { false }
+        };
+        // A superseded/revoked socket exiting late is not a disconnect of the
+        // live browser: only log when this generation actually held the slot.
+        if removed {
+            if let Some(bus) = &self.bus { bus.log("info", format!("ext: 浏览器 {} 已断开", conn.browser_id)); }
+            *self.status_cache.lock() = None;
+        }
     }
 }
 
@@ -1240,10 +1488,14 @@ fn rollback_claim(conn: &Conn, family: &str, tab_id: Option<i64>, cache: &Arc<Mu
 
 /// Claim priority (§3): exact last URL, then a marked candidate, then the most recently accessed
 /// (`lastAccessed` is a float in Chrome's API; `lastAccessed` ties break on the active tab).
-fn pick_claim<'a>(cands: &[&'a Value], last_url: Option<&str>) -> Option<&'a Value> {
+fn pick_claim<'a>(cands: &[&'a Value], last_url: Option<&str>, family: &str) -> Option<&'a Value> {
     if cands.is_empty() { return None; }
     if let Some(l) = last_url { if let Some(t) = cands.iter().find(|t| t.get("url").and_then(|u| u.as_str()) == Some(l)) { return Some(t); } }
-    if let Some(t) = cands.iter().find(|t| t.get("marked").and_then(|m| m.as_bool()).unwrap_or(false)) { return Some(t); }
+    // Marked counts only for THIS family: candidates are host-filtered, and
+    // a `markedSite` naming the other family (newer extensions) must not
+    // pull this family's claim onto that tab.
+    if let Some(t) = cands.iter().find(|t| t.get("marked").and_then(|m| m.as_bool()).unwrap_or(false)
+        && t.get("markedSite").and_then(|m| m.as_str()).is_none_or(|m| m == family)) { return Some(t); }
     let access = |t: &Value| t.get("lastAccessed").and_then(|x| x.as_f64()).unwrap_or(0.0);
     let active = |t: &Value| t.get("active").and_then(|x| x.as_bool()).unwrap_or(false);
     cands.iter().copied().max_by(|a, b| access(a).partial_cmp(&access(b)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| active(a).cmp(&active(b))))
@@ -1268,13 +1520,23 @@ pub type WsFuture = hyper_tungstenite::HyperWebsocket;
 /// until the console approves (token minted + `pair_result`, extension persists it and answers `pair_ack`,
 /// then close 4006 and it reconnects with hello), rejects, or the request expires (both `pair_rejected`
 /// + close 4007). The pending socket gets the same 3x-ping liveness check as a hello connection.
+/// Bounded socket write: a peer that never drains must not pin the session
+/// task (and its registry slot) forever on send/close.
+async fn send_ws(ws: &mut Ws, text: String) -> bool {
+    matches!(tokio::time::timeout(Duration::from_secs(5), ws.send(Message::text(text))).await, Ok(Ok(())))
+}
+async fn close_ws(ws: &mut Ws, code: u16, reason: &str) {
+    let _ = tokio::time::timeout(Duration::from_secs(5),
+        ws.close(Some(CloseFrame { code: code.into(), reason: reason.to_string().into() }))).await;
+}
+
 pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: SocketAddr) {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let Ok(Ok(mut ws)) = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ws_future).await else { return };
     // ---- first frame: hello (paired) or pair_request (unpaired, §2.1) ----
     let first = match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ws.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => t.to_string(),
-        _ => { let _ = ws.close(None).await; return; }
+        _ => { close_ws(&mut ws, CLOSE_UNAUTHORIZED, "bad first frame").await; return; }
     };
     if first.len() > 64 * 1024 {
         let _ = refuse(&mut ws, "invalid_params", "first frame too large", CLOSE_UNAUTHORIZED).await;
@@ -1321,7 +1583,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
     let welcome = json!({ "id": id, "ok": true, "result": {
         "hubVersion": crate::update::CURRENT, "protoVersion": proto.min(PROTO_VERSION), "pingIntervalMs": registry.ping_interval.lock().as_millis() as u64,
         "sites": my_sites, "claims": claims, "policy": { "debuggerIdleDetachMs": 8000, "heartbeatMs": 60000 } } });
-    if ws.send(Message::text(welcome.to_string())).await.is_err() {
+    if !send_ws(&mut ws, welcome.to_string()).await {
         registry.unregister(&conn);
         if newly_bound { registry.unbind_token_in_memory(&conn.token_id); }
         return;
@@ -1348,20 +1610,20 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
                 let Some(out) = out else { break };
                 match out {
                     Out::Close(code, reason) => {
-                        let _ = ws.close(Some(CloseFrame { code: code.into(), reason: reason.into() })).await;
+                        close_ws(&mut ws, code, &reason).await;
                         break;
                     }
-                    Out::Text(text) => { if ws.send(Message::text(text)).await.is_err() { break; } }
+                    Out::Text(text) => { if !send_ws(&mut ws, text).await { break; } }
                 }
             }
             _ = tokio::time::sleep_until(next_ping.min(silent_deadline)) => {
                 if Instant::now() >= *conn.last_rx.lock() + ping_every * 3 {
                     (registry.log)(format!("ext: 浏览器 {browser} 3×pingInterval 无帧，断开"));
-                    let _ = ws.close(Some(CloseFrame { code: CLOSE_PING_TIMEOUT.into(), reason: "ping timeout".into() })).await;
+                    close_ws(&mut ws, CLOSE_PING_TIMEOUT, "ping timeout").await;
                     break;
                 }
                 if tokio::time::Instant::now() >= next_ping {
-                    if ws.send(Message::text(json!({ "event": "ping", "params": {} }).to_string())).await.is_err() { break; }
+                    if !send_ws(&mut ws, json!({ "event": "ping", "params": {} }).to_string()).await { break; }
                     next_ping = tokio::time::Instant::now() + ping_every;
                 }
             }
@@ -1404,7 +1666,7 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
     let conn = Arc::new(Conn {
         browser_id: browser.to_string().into(), token_id: tok.id.clone().into(), generation: registry.generation.fetch_add(1, Ordering::SeqCst), ext_version: ext_version.to_string().into(), proto_version: proto, connected_at: Instant::now(), peer_ip,
         tx, pending: Arc::default(), next_id: Arc::new(AtomicU64::new(1)),
-        tabs: Arc::default(), claims: Arc::default(), claim_tab: Arc::default(), attached: Arc::default(), tabs_seen: Arc::default(), last_rx: Arc::new(Mutex::new(Instant::now())),
+        tabs: Arc::default(), claims: Arc::default(), claim_tab: Arc::default(), attached: Arc::default(), tabs_seen: Arc::default(), last_rx: Arc::new(Mutex::new(Instant::now())), opening: Arc::default(),
     });
     registry.register(&conn);
     Ok((conn, newly_bound))
@@ -1444,7 +1706,7 @@ async fn pair_session(registry: &Arc<ExtRegistry>, ws: &mut Ws, id: &str, p: &Va
     };
     let ack = json!({ "id": id, "ok": true, "result": {
         "pending": true, "requestId": request_id, "suggestedName": suggested, "expiresInMs": ttl.as_millis() as u64 } });
-    if ws.send(Message::text(ack.to_string())).await.is_err() {
+    if !send_ws(ws, ack.to_string()).await {
         registry.remove_pending_pair(&pair_id);
         return;
     }
@@ -1468,7 +1730,7 @@ async fn pair_session(registry: &Arc<ExtRegistry>, ws: &mut Ws, id: &str, p: &Va
                         // the token back in approve_pair; the extension, if it
                         // did store it, gets unauthorized on hello and re-pairs.
                         let mut delivered = false;
-                        if ws.send(Message::text(frame.to_string())).await.is_ok() {
+                        if send_ws(ws, frame.to_string()).await {
                             let ack_deadline = tokio::time::Instant::now() + *registry.pair_ack_timeout.lock();
                             loop {
                                 match tokio::time::timeout_at(ack_deadline, ws.next()).await {
@@ -1486,15 +1748,15 @@ async fn pair_session(registry: &Arc<ExtRegistry>, ws: &mut Ws, id: &str, p: &Va
                             }
                         }
                         let _ = ack.send(delivered);
-                        let _ = ws.close(Some(CloseFrame { code: CLOSE_PAIRED.into(), reason: "paired".into() })).await;
+                        close_ws(ws, CLOSE_PAIRED, "paired").await;
                     }
                     Some(PairDecision::Superseded) => {
-                        let _ = ws.close(Some(CloseFrame { code: CLOSE_SUPERSEDED.into(), reason: "pair superseded".into() })).await;
+                        close_ws(ws, CLOSE_SUPERSEDED, "pair superseded").await;
                     }
                     Some(PairDecision::Rejected { reason }) => {
                         let frame = json!({ "event": "pair_rejected", "params": { "requestId": request_id, "reason": reason } });
-                        let _ = ws.send(Message::text(frame.to_string())).await;
-                        let _ = ws.close(Some(CloseFrame { code: CLOSE_PAIR_REJECTED.into(), reason: "pair rejected".into() })).await;
+                        let _ = send_ws(ws, frame.to_string()).await;
+                        close_ws(ws, CLOSE_PAIR_REJECTED, "pair rejected").await;
                     }
                     None => {}
                 }
@@ -1510,18 +1772,18 @@ async fn pair_session(registry: &Arc<ExtRegistry>, ws: &mut Ws, id: &str, p: &Va
                 if Instant::now() >= last_rx + ping_every * 3 {
                     registry.grace_pending_pair(&pair_id, &grace_tx);
                     (registry.log)(format!("ext: 配对挂起连接 3×pingInterval 无帧，断开（{kind}，来源 {}）", peer.ip()));
-                    let _ = ws.close(Some(CloseFrame { code: CLOSE_PING_TIMEOUT.into(), reason: "ping timeout".into() })).await;
+                    close_ws(ws, CLOSE_PING_TIMEOUT, "ping timeout").await;
                     break;
                 }
                 if tokio::time::Instant::now() >= expires {
                     registry.remove_pending_pair(&pair_id);
                     let frame = json!({ "event": "pair_rejected", "params": { "requestId": request_id, "reason": "timeout" } });
-                    let _ = ws.send(Message::text(frame.to_string())).await;
-                    let _ = ws.close(Some(CloseFrame { code: CLOSE_PAIR_REJECTED.into(), reason: "pair request expired".into() })).await;
+                    let _ = send_ws(ws, frame.to_string()).await;
+                    close_ws(ws, CLOSE_PAIR_REJECTED, "pair request expired").await;
                     (registry.log)(format!("ext: 配对请求过期未确认（{kind}，来源 {}）", peer.ip()));
                     break;
                 }
-                if ws.send(Message::text(json!({ "event": "ping", "params": {} }).to_string())).await.is_err() { break; }
+                if !send_ws(ws, json!({ "event": "ping", "params": {} }).to_string()).await { break; }
                 next_ping = tokio::time::Instant::now() + ping_every;
             }
         }
@@ -1542,18 +1804,18 @@ async fn refuse(ws: &mut Ws, code: &str, message: &str, close: u16) -> Result<()
     }
 }
 
-fn on_frame(registry: &Arc<ExtRegistry>, conn: &Conn, text: &str) {
+fn on_frame(registry: &Arc<ExtRegistry>, conn: &Arc<Conn>, text: &str) {
     if text.len() > MAX_FROM_EXT_BYTES {
         // §1: drop the oversized frame with a log, keep the connection.
-        (registry.log)(format!("ext: 来自 {} 的帧超过 16 MiB（{} 字节），丢弃", conn.browser_id, text.len()));
+        registry.log_limited(&format!("oversized:{}", conn.browser_id), format!("ext: 来自 {} 的帧超过 16 MiB（{} 字节），丢弃", conn.browser_id, text.len()));
         return;
     }
-    let Ok(frame) = serde_json::from_str::<Value>(text) else { (registry.log)(format!("ext: 来自 {} 的非 JSON 帧已丢弃", conn.browser_id)); return; };
+    let Ok(frame) = serde_json::from_str::<Value>(text) else { registry.log_limited(&format!("non-json:{}", conn.browser_id), format!("ext: 来自 {} 的非 JSON 帧已丢弃", conn.browser_id)); return; };
     if let Some(id) = frame.get("id").and_then(|x| x.as_str()) {
         if frame.get("ok").is_some() && id.starts_with("h-") {
             let r = if frame.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) { Ok(frame.get("result").cloned().unwrap_or(Value::Object(Default::default()))) }
                 else {
-                    let code = frame.pointer("/error/code").and_then(|c| c.as_str()).filter(|c| c.len() <= 32 && c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_')).unwrap_or("internal");
+                    let code = frame.pointer("/error/code").and_then(|c| c.as_str()).filter(|c| c.len() <= 48 && c.chars().next().is_some_and(|ch| ch.is_ascii_lowercase()) && c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')).unwrap_or("internal");
                     Err(ExtError::new(code, frame.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("")))
                 };
             conn.resolve(id, r);
@@ -1570,11 +1832,7 @@ fn on_frame(registry: &Arc<ExtRegistry>, conn: &Conn, text: &str) {
         registry.on_event(conn, ev, frame.get("params").cloned().unwrap_or(Value::Null));
         return;
     }
-    (registry.log)(format!("ext: 来自 {} 的无法识别的帧已忽略", conn.browser_id));
-}
-
-fn valid_browser_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    registry.log_limited(&format!("unknown-frame:{}", conn.browser_id), format!("ext: 来自 {} 的无法识别的帧已忽略", conn.browser_id));
 }
 
 /// The HTTP 101 for `GET /api/ext`: the Origin must be the extension's (a page or a script on this machine must
@@ -1607,10 +1865,13 @@ mod tests {
         let b = t(2, "https://muse.ai/thread/b", true, 5.5);
         let c = t(3, "https://muse.ai/thread/c", false, 99.125);
         let all = vec![&a, &b, &c];
-        assert_eq!(pick_claim(&all, Some("https://muse.ai/thread/a")).unwrap()["tabId"], 1);
-        assert_eq!(pick_claim(&all, Some("https://muse.ai/thread/zzz")).unwrap()["tabId"], 2, "marked wins over recent when no URL match");
-        assert_eq!(pick_claim(&[&a, &c], None).unwrap()["tabId"], 3, "most recent (float lastAccessed, as Chrome sends it) without marks");
-        assert!(pick_claim(&[], Some("x")).is_none());
+        assert_eq!(pick_claim(&all, Some("https://muse.ai/thread/a"), "muse").unwrap()["tabId"], 1);
+        assert_eq!(pick_claim(&all, Some("https://muse.ai/thread/zzz"), "muse").unwrap()["tabId"], 2, "marked wins over recent when no URL match");
+        assert_eq!(pick_claim(&[&a, &c], None, "muse").unwrap()["tabId"], 3, "most recent (float lastAccessed, as Chrome sends it) without marks");
+        assert!(pick_claim(&[], Some("x"), "muse").is_none());
+        // A tab marked for the OTHER family does not win this family's claim.
+        let other = json!({ "tabId": 8, "url": "https://muse.ai/thread/o", "marked": true, "markedSite": "hark", "lastAccessed": 1.0, "active": false });
+        assert_eq!(pick_claim(&[&other, &c], None, "muse").unwrap()["tabId"], 3);
     }
 
     #[test]
@@ -1619,6 +1880,8 @@ mod tests {
         assert!(host_in_url("https://muse.ai/", "muse.ai"));
         assert!(!host_in_url("https://evil.example/muse.ai/", "muse.ai"));
         assert!(!host_in_url("https://muse.ai.evil.example/", "muse.ai"));
+        assert!(!host_in_url("https://muse.ai@evil.example/", "muse.ai"));
+        assert!(host_in_url("https://user@MUSE.AI:443/x", "muse.ai"));
     }
 
     #[test]
@@ -1629,6 +1892,9 @@ mod tests {
         assert!(!ExtError::new("eval_error", "TypeError: renderer thing").to_browse("eval").tab_hung);
         let n = ExtError::not_connected("edge-dell");
         assert!(!n.sent && n.to_browse("eval").relay_down);
+        let mut q = ExtError::new("timeout", "queued: deadline expired before eval was sent");
+        q.queued = true;
+        assert!(!q.to_browse("eval").tab_hung, "queued timeout is not a hung tab");
         let d = ExtError::disconnected("edge-dell");
         assert!(d.sent, "written then lost: outcome unknown");
         assert!(!d.to_browse("eval").relay_down && !d.to_browse("eval").tab_hung);
@@ -1882,7 +2148,7 @@ mod ws_tests {
             "console lists tokens without key material (no pairing link any more)");
         assert!(!console.to_string().contains(&tok.key), "the key itself never reaches the console");
         assert_eq!(console["pendingPairs"], json!([]));
-        assert_eq!(console["driver"], "browse"); // test_setup leaves driver at its default; init() sets it
+        assert_eq!(console["driver"], "extension"); // test_setup sets the extension driver
     }
 
     #[tokio::test]
@@ -2415,5 +2681,102 @@ mod ws_tests {
         let e = reg.call("edge-x", "muse", "click", json!({ "selector": "#send" }), past).await.err().unwrap();
         assert_eq!(e.code, "timeout"); assert!(!e.sent);
         assert!(tokio::time::timeout(Duration::from_millis(200), ext.ws.next()).await.is_err(), "no frame was written");
+    }
+
+    #[tokio::test]
+    async fn ghost_bare_sites_removed_on_pair_and_site_remove_api() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        // Install-template shape: bare muse/hark + defaultBrowser vivaldi
+        // expands to vivaldi-<hub machine>, never paired. Pairing edge-c
+        // covers both families via @edge-c, so the ghosts go.
+        write_cfg(&reg, "defaultBrowser: vivaldi\ntabs:\n  muse: muse\n  hark: hark\n");
+        reg.tokens.lock().push(ExtTokenCfg { id: "t1".into(), label: "edge-c".into(), key: "k".repeat(64), created_at: 1, browser: Some("edge-c".into()) });
+        let prov = reg.persist_op(PersistOp::Paired("edge-c".into())).unwrap();
+        assert_eq!(prov.removed_tabs, vec!["muse".to_string(), "hark".to_string()], "ghost bare sites removed");
+        assert!(prov.added_tabs.contains(&"muse@edge-c".to_string()));
+        let yaml = cfg_yaml(&reg);
+        assert!(!yaml.contains("\n  muse: muse") && yaml.contains("muse@edge-c"), "{yaml}");
+        // remove_site contract: present -> removed+restartNeeded; absent -> ok:false.
+        let v = reg.remove_site("muse@edge-c").await.unwrap();
+        assert_eq!(v["ok"], true); assert_eq!(v["restartNeeded"], true);
+        assert!(!cfg_yaml(&reg).contains("muse@edge-c"));
+        let v = reg.remove_site("muse@edge-c").await.unwrap();
+        assert_eq!(v["ok"], false); assert_eq!(v["removed"], false);
+        assert!(reg.remove_site("  ").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn init_after_startup_preserves_live_tokens() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let tok = reg.create_token("edge-x").unwrap();
+        // Config PUT re-init with a stale file (no extension section) must not
+        // drop the live token.
+        let cfg: Config = serde_yaml::from_str("tabs:\n  muse: muse\n").unwrap();
+        let path = reg.cfg_path.lock().clone().unwrap();
+        reg.init(&cfg, path, 3220, "extension");
+        assert_eq!(reg.tokens().len(), 1);
+        assert_eq!(reg.tokens()[0].id, tok.id);
+    }
+
+    #[tokio::test]
+    async fn wait_connected_for_targets_one_browser() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        reg.sites.lock().push(SiteBinding { site: "muse@other-y".into(), family: "muse".into(), browser: "other-y".into() });
+        let tok = reg.create_token("v").unwrap();
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, _) = Ext::connect(addr, "edge-x", &tok.key, Some(ORIGIN)).await.unwrap();
+        ext.hello(&tok.key, json!(2)).await;
+        assert_eq!(ext.recv().await["ok"], true);
+        ext.tabs(json!([{ "tabId": 7.0, "url": "https://muse.ai/", "title": "m", "active": true, "lastAccessed": 1.0, "marked": true }])).await;
+        // edge-x is up: targeted wait passes although other-y is offline.
+        reg.wait_connected_for("edge-x", Duration::from_secs(2)).await.unwrap();
+        assert!(reg.wait_connected(Duration::from_millis(300)).await.is_err(), "all-browsers wait still sees other-y");
+        // tabList marks the claimed tab with site/family (float tabId accepted).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let st = reg.status_json();
+        let tab = &st["tabList"][0];
+        assert_eq!(tab["id"], 7); assert_eq!(tab["claimed"], true);
+        assert_eq!(tab["family"], "muse"); assert_eq!(tab["site"], "muse");
+        assert_eq!(tab["browser"], "edge-x");
+        // closed without tabId must not clear the claim; float id does.
+        let conn = reg.conn("edge-x").unwrap();
+        assert_eq!(conn.claim_tab.lock().get("muse"), Some(&7));
+        reg.on_event(&conn, "tab", json!({ "site": "muse", "change": "closed" }));
+        assert_eq!(conn.claim_tab.lock().get("muse"), Some(&7), "missing id clears nothing");
+        reg.on_event(&conn, "tab", json!({ "site": "muse", "change": "closed", "tabId": 7.0 }));
+        assert_eq!(conn.claim_tab.lock().get("muse"), None);
+    }
+
+    #[tokio::test]
+    async fn upload_defaults_to_chunked_even_on_loopback() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let tok = reg.create_token("v").unwrap();
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, _) = Ext::connect(addr, "edge-x", &tok.key, Some(ORIGIN)).await.unwrap();
+        ext.hello(&tok.key, json!(2)).await;
+        assert_eq!(ext.recv().await["ok"], true);
+        ext.tabs(json!([{ "tabId": 7, "url": "https://muse.ai/", "title": "m", "active": true, "lastAccessed": 1.0, "marked": true }])).await;
+        let (id, _) = ext.expect_request("claim").await;
+        ext.answer(&id, json!({ "tabId": 7 })).await;
+        let file = std::env::temp_dir().join(format!("ab-up-test-{}.txt", std::process::id()));
+        std::fs::write(&file, b"hello").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        // Loopback peer, but no localBrowsers marking: chunked, not paths.
+        let up = tokio::spawn({ let r = reg.clone(); let p = path.clone(); async move { r.upload("edge-x", "muse", &[p], "input[type=file]", soon(10_000)).await } });
+        let (id, _) = ext.expect_request("upload_begin").await;
+        ext.answer(&id, json!({ "uploadId": "u1" })).await;
+        let (id, _) = ext.expect_request("upload_chunk").await;
+        ext.answer(&id, json!({})).await;
+        let (id, _) = ext.expect_request("upload_commit").await;
+        ext.answer(&id, json!({ "ok": true })).await;
+        up.await.unwrap().unwrap();
+        // Explicitly marked local: path fast path.
+        reg.local_browsers.lock().push("edge-x".to_string());
+        let up = tokio::spawn({ let r = reg.clone(); async move { r.upload("edge-x", "muse", &[path], "input[type=file]", soon(10_000)).await } });
+        let (id, params) = ext.expect_request("upload").await;
+        assert!(params["files"].as_array().is_some_and(|f| f.len() == 1));
+        ext.answer(&id, json!({ "ok": true })).await;
+        up.await.unwrap().unwrap();
+        let _ = std::fs::remove_file(&file);
     }
 }

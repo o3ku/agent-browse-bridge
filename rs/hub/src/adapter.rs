@@ -31,6 +31,7 @@ pub struct Probe {
 pub trait SiteAdapter: Send + Sync {
     fn site(&self) -> &SiteId;
     fn tab_id(&self) -> &str;
+    fn browser_id(&self) -> Option<&str> { None }
     /// Open the tab if the user closed it and wait until the page is usable.
     async fn ensure_ready(&self) -> Result<()>;
     /// What the page is doing right now (busy / awaiting / blocked).
@@ -205,7 +206,8 @@ pub fn parse_display_time_d(text: &str, date_text: &str) -> (String, String, Opt
     let (mut month, mut day, mut hour, mut minute, mut pm): (i32, i32, i32, u32, Option<bool>) = (-1, -1, -1, 0, None);
     for part in format!("{date_text} {text}").split(|c: char| c.is_whitespace() || c == ',') {
         if part.is_empty() { continue; }
-        let mi = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| part[..3.min(part.len())].eq_ignore_ascii_case(m) && !WEEKDAY.is_match(part));
+        let head: String = part.chars().take(3).collect();
+        let mi = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| head.eq_ignore_ascii_case(m) && !WEEKDAY.is_match(part));
         if let Some(mi) = mi { month = mi as i32; continue; }
         if let Some(t) = TIME.captures(part) {
             hour = t[1].parse::<i32>().unwrap_or(0) % 12;
@@ -273,7 +275,7 @@ pub async fn download_via_page(ctx: &AdapterContext, attachment_name: &str) -> R
 async fn download_via_page_inner(ctx: &AdapterContext, attachment_name: &str) -> Result<DownloadedFile> {
     async fn phase(ctx: &AdapterContext, name: &str, phase: &str, offset: usize) -> Result<Value> {
         let js = ctx.pages.render_with("_shared/download", &[("phase", phase.to_string()), ("name", name.to_string()), ("offset", offset.to_string())])?;
-        let raw = ctx.browse.eval(&ctx.tab_id, &js).await?;
+        let raw = ctx.browse.eval_long(&ctx.tab_id, &js).await?;
         Ok(raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw))
     }
     let direct = phase(ctx, attachment_name, "direct", 0).await?;

@@ -321,3 +321,89 @@ pub struct TaskListEntry {
 }
 
 pub type TaskList = BTreeMap<SiteId, TaskListEntry>;
+
+/// Identity segment of a task URL: the id after `/thread/` (muse) or
+/// `/project/` (hark), without query/fragment/trailing path.
+pub fn url_identity(url: &str) -> Option<String> {
+    for marker in ["/thread/", "/project/"] {
+        if let Some(rest) = url.split(marker).nth(1) {
+            let id = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+            if !id.is_empty() { return Some(id.to_string()); }
+        }
+    }
+    None
+}
+
+/// Does the page's current task provably IS `task`? The console must never
+/// show B's transcript under A's name, so this is strict:
+/// - both URLs carry an identity: ids must match AND the page's readable
+///   name must match the target (a stale name->URL mapping pointing at B
+///   fails on the name even though the URL "matches" the mapping);
+/// - target has no URL: exact name match only, and an ordinal duplicate
+///   (`Name #2`) can never be proven by name alone;
+/// - page name unknown (empty or the URL itself): identity must match.
+pub fn page_task_matches(task: &Task, page: &Task) -> bool {
+    if task.kind == TaskKind::Main { return page.kind == TaskKind::Main; }
+    if page.kind == TaskKind::Main { return false; }
+    let base = strip_ordinal(&task.name);
+    let ordinal = base != task.name;
+    let page_name_known = !page.name.trim().is_empty() && page.url.as_deref() != Some(page.name.as_str());
+    let name_ok = !page_name_known || page.name == task.name || page.name == base;
+    let task_id = task.url.as_deref().and_then(url_identity);
+    let page_id = page.url.as_deref().and_then(url_identity);
+    match (task_id, page_id) {
+        (Some(a), Some(b)) => a == b && name_ok,
+        (Some(_), None) => false,
+        (None, _) => {
+            if ordinal { return false; }
+            if let (Some(tu), Some(pu)) = (&task.url, &page.url) {
+                return tu.trim_end_matches('/') == pu.trim_end_matches('/') && name_ok;
+            }
+            page_name_known && page.name == task.name
+        }
+    }
+}
+
+fn strip_ordinal(name: &str) -> &str {
+    if let Some((base, n)) = name.rsplit_once(" #") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) { return base; }
+    }
+    name
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    fn task(name: &str, url: Option<&str>) -> Task {
+        Task { id: name.into(), name: name.into(), kind: TaskKind::Side, url: url.map(String::from) }
+    }
+    #[test]
+    fn page_identity_never_crosses_tasks() {
+        let a = task("Fix Word doc", None);
+        let page_b = task("Deploy Cloudflare", Some("https://muse.ai/thread/bbb"));
+        assert!(!page_task_matches(&a, &page_b), "no-url target on another thread is not showing");
+        let page_a = task("Fix Word doc", Some("https://muse.ai/thread/aaa"));
+        assert!(page_task_matches(&a, &page_a));
+        // Stale mapping: A name carrying B's URL, page really is B.
+        let stale = task("Fix Word doc", Some("https://muse.ai/thread/bbb"));
+        assert!(!page_task_matches(&stale, &page_b), "identity matches mapping but name exposes B");
+        let a_url = task("Fix Word doc", Some("https://muse.ai/thread/aaa?x=1"));
+        assert!(page_task_matches(&a_url, &page_a));
+        assert!(!page_task_matches(&a_url, &page_b));
+        // Page name unreadable: identity alone decides.
+        let unknown = task("https://muse.ai/thread/aaa", Some("https://muse.ai/thread/aaa"));
+        assert!(page_task_matches(&a_url, &unknown));
+        assert!(!page_task_matches(&a, &unknown), "unknown page + no target url proves nothing");
+        // Ordinal duplicate: name alone insufficient, identity+base name ok.
+        let dup = task("Fix Word doc #2", None);
+        assert!(!page_task_matches(&dup, &page_a));
+        let dup_url = task("Fix Word doc #2", Some("https://muse.ai/thread/aaa"));
+        assert!(page_task_matches(&dup_url, &page_a));
+        // Main.
+        let main = Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: None };
+        assert!(!page_task_matches(&main, &page_a));
+        assert!(page_task_matches(&main, &main));
+        assert_eq!(url_identity("https://hark.com/project/abc-123?x=1").as_deref(), Some("abc-123"));
+        assert_eq!(url_identity("https://muse.ai/"), None);
+    }
+}

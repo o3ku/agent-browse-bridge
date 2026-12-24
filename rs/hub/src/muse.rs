@@ -279,6 +279,7 @@ impl MuseAdapter {
 impl SiteAdapter for MuseAdapter {
     fn site(&self) -> &SiteId { &self.ctx.site }
     fn tab_id(&self) -> &str { &self.ctx.tab_id }
+    fn browser_id(&self) -> Option<&str> { self.ctx.browser.as_deref() }
 
     async fn ensure_ready(&self) -> Result<()> {
         let opts = self.tab_opts();
@@ -293,10 +294,17 @@ impl SiteAdapter for MuseAdapter {
         // reopen the tab immediately and go straight to the shorter composer wait. A never-used tab skips the
         // probe (ensure_tab creates it fresh).
         let mut reopened = false;
-        if self.ctx.browse.last_call(&self.ctx.tab_id).is_some() && self.ctx.browse.ping(&self.ctx.tab_id).await.is_err() {
-            (self.ctx.log)(format!("{}: wake probe failed, reopening tab", self.ctx.site));
-            self.ctx.browse.reopen(opts.clone()).await?;
-            reopened = true;
+        if self.ctx.browse.last_call(&self.ctx.tab_id).is_some() {
+            if let Err(e) = self.ctx.browse.ping(&self.ctx.tab_id).await {
+                // not_connected/not_claimed is driver state, not a hung tab:
+                // reopening would churn tabs and mask the cause. Only a
+                // genuinely hung page reopens.
+                if crate::browse::wake_probe_should_reopen(&e) {
+                    (self.ctx.log)(format!("{}: wake probe failed ({e}), reopening tab", self.ctx.site));
+                    self.ctx.browse.reopen(opts.clone()).await?;
+                    reopened = true;
+                }
+            }
         }
         self.ctx.browse.ensure_tab(opts.clone()).await?;
         Self::require_layout(&self, &self.ctx, opts.clone()).await?;
@@ -397,8 +405,11 @@ impl SiteAdapter for MuseAdapter {
             if !d.url.contains("/thread/") { continue; }
             let Some(pos) = group.iter().position(|e| e.1 == ai) else { continue };
             group[pos].2.url = Some(d.url.clone());
-            let mut rest: Vec<String> = pool.into_iter().filter(|u| *u != d.url).collect();
-            for i in 0..group.len() { if i != pos { group[i].2.url = if rest.is_empty() { None } else { Some(rest.remove(0)) }; } }
+            // The other duplicates' URLs are NOT guessed from the pool: an
+            // arbitrary assignment is exactly how A ends up carrying B's URL.
+            // They open by ordinal row click, which verifies the landing.
+            let _ = pool;
+            for i in 0..group.len() { if i != pos { group[i].2.url = None; } }
             for (_, _, t) in &group { self.thread_urls.lock().remove(&t.name); }
             for (_, _, t) in &group { if let Some(u) = &t.url { self.thread_urls.lock().insert(t.name.clone(), u.clone()); } }
             for t in tasks.iter_mut() { if let Some(g) = group.iter().find(|(_, _, gt)| gt.name == t.name) { t.url = g.2.url.clone(); } }
@@ -411,17 +422,36 @@ impl SiteAdapter for MuseAdapter {
         if task.kind == TaskKind::Main {
             if self.base().url().await? != HOME { self.ctx.browse.navigate(&self.ctx.tab_id, HOME).await?; }
             self.wait_composer().await?;
+            let at = self.base().url().await.unwrap_or_default();
+            if url_identity(&at).is_some() {
+                bail!("muse: 打开 Main chat 后页面仍在会话 {}，拒绝把该内容当 Main chat", crate::util::truncate_chars(&at, 80));
+            }
             return Ok(());
         }
         if let Some(u) = &task.url {
-            // Navigate only when we are not already there; then wait for the URL to contain the target thread id
-            // (cheap poll; NOT a composer wait — read_transcript polls each row itself and the console reads right after).
-            let want_id = u.rsplit('/').next().unwrap_or("").split('?').next().unwrap_or("").to_string();
-            if !self.base().url().await?.contains(&want_id) { self.ctx.browse.navigate(&self.ctx.tab_id, u).await?; }
-            let landed = self.base().wait_for(|| async { Ok(self.base().url().await?.contains(&want_id)) }, 15_000, true).await?;
-            if !landed { let at = self.base().url().await.unwrap_or_default(); (self.ctx.log)(format!("open_task: navigation did not land (want {want_id}, at {at})")); }
-            // Do not wait for the transcript here: a slow hydration used to trigger a full reload (up to 26 s) that
-            // held the per-site lock and made rapid task switches queue behind it. The console reads right after.
+            // Navigate only when the current thread identity differs; then
+            // REQUIRE landing on the target identity. A navigation that did
+            // not land is an error, never a silent Ok with B on screen.
+            let want_id = url_identity(u).unwrap_or_default();
+            if want_id.is_empty() { bail!("muse: 任务「{}」的 URL 没有 thread id：{u}", task.name); }
+            if url_identity(&self.base().url().await?).as_deref() != Some(want_id.as_str()) {
+                self.ctx.browse.navigate(&self.ctx.tab_id, u).await?;
+            }
+            let landed = self.base().wait_for(|| async { Ok(url_identity(&self.base().url().await?).as_deref() == Some(want_id.as_str())) }, 15_000, true).await?;
+            if !landed {
+                let at = self.base().url().await.unwrap_or_default();
+                self.thread_urls.lock().remove(&task.name);
+                bail!("muse: 打开「{}」未落到目标会话（want thread {want_id}，页面在 {}），拒绝显示其它会话内容", task.name, crate::util::truncate_chars(&at, 80));
+            }
+            // Identity landed; if the active row name is readable it must also
+            // agree — otherwise the name->URL mapping was stale (A -> B's URL).
+            if let Some(active) = self.current_thread_name().await.ok().flatten().filter(|a| !a.trim().is_empty()) {
+                let base = self.name_parts(&task.name).0;
+                if active != task.name && active != base {
+                    self.thread_urls.lock().remove(&task.name);
+                    bail!("muse: 打开「{}」后页面当前会话是「{active}」（thread {want_id}），名称与 URL 映射不一致，拒绝把「{active}」内容挂在「{}」名下；请刷新任务列表", task.name, task.name);
+                }
+            }
             self.thread_urls.lock().insert(task.name.clone(), u.clone());
             return Ok(());
         }
@@ -436,7 +466,16 @@ impl SiteAdapter for MuseAdapter {
         // or the URL moved to a new thread while the active name is unreadable.
         let base = self.name_parts(&task.name).0;
         let matches = |active: &Option<String>| active.as_deref().map(|a| self.name_parts(a).0 == base || a == task.name).unwrap_or(false);
-        if matches(&self.current_thread_name().await.ok().flatten()) { let u = self.base().url().await?; if u.contains("/thread/") { self.thread_urls.lock().insert(task.name.clone(), u); return Ok(()); } }
+        if matches(&self.current_thread_name().await.ok().flatten()) {
+            let u = self.base().url().await?;
+            // Ordinal duplicate: the active row name alone cannot prove WHICH
+            // duplicate this is; only a previously verified URL mapping can.
+            let (base_name, _, is_ordinal) = self.name_parts(&task.name);
+            let _ = base_name;
+            let known_ok = !is_ordinal || self.thread_urls.lock().get(&task.name)
+                .is_some_and(|known| url_identity(known) == url_identity(&u) && url_identity(&u).is_some());
+            if u.contains("/thread/") && known_ok { self.thread_urls.lock().insert(task.name.clone(), u); return Ok(()); }
+        }
         let mut url = String::new();
         let mut verified = false;
         for attempt in 0..3 {
@@ -447,6 +486,7 @@ impl SiteAdapter for MuseAdapter {
             let eval_mode = |mode: &str| { let js = self.base().page("open_side_chat", &[("nameParts_task_name", json!({"base": b, "index": i, "mode": mode}).to_string())]); async move { let js = js?; let v = self.ctx.browse.eval(&self.ctx.tab_id, &js).await?; Ok::<Value, anyhow::Error>(serde_json::from_str(v.as_str().unwrap_or("{}")).unwrap_or(Value::Null)) } };
             let mut diag = String::new();
             let mut acted = false;
+            let mut acted_href_id: Option<String> = None;
             if attempt == 1 {
                 if let Ok(d) = eval_mode("probe").await { diag = format!("rect={} hit={} active=\"{}\" {}", d["rect"], d["hit"].as_str().unwrap_or("?"), d["active"].as_str().unwrap_or(""), d["href"].as_str().unwrap_or("")); }
                 // Trusted click; a stale ref gets one fresh outline + retry before giving up on this layer.
@@ -470,7 +510,7 @@ impl SiteAdapter for MuseAdapter {
                 diag = format!("rect={} hit={} active=\"{}\" {}", opened["rect"], opened["hit"].as_str().unwrap_or("?"), opened["active"].as_str().unwrap_or(""), if opened["href"].as_str().map(|h| !h.is_empty()).unwrap_or(false) { "thread-link" } else { "" });
                 match opened["status"].as_str() {
                     Some("ok") => acted = true,
-                    Some("href") => { let href = opened["href"].as_str().unwrap_or_default().to_string(); self.ctx.browse.navigate(&self.ctx.tab_id, &href).await?; acted = true; }
+                    Some("href") => { let href = opened["href"].as_str().unwrap_or_default().to_string(); acted_href_id = url_identity(&href); self.ctx.browse.navigate(&self.ctx.tab_id, &href).await?; acted = true; }
                     _ => {
                         let dom = self.ctx.browse.eval(&self.ctx.tab_id, "JSON.stringify({n: document.querySelectorAll('[data-testid=\"hatch-thread-row\"]').length, first: (document.querySelector('[data-testid=\"hatch-thread-row\"] [title]')||{getAttribute:()=>''}).getAttribute('title')||'', url: location.href})").await.unwrap_or(Value::Null);
                         (self.ctx.log)(format!("muse open \"{}\": eval={opened:?} ref={r:?} dom={dom:?}", task.name));
@@ -480,13 +520,24 @@ impl SiteAdapter for MuseAdapter {
             }
             self.base().wait_for(|| async { let u = self.base().url().await?; Ok(u.contains("/thread/") && u != before) }, 2_000, true).await?;
             url = self.base().url().await?;
-            let active = self.current_thread_name().await.ok().flatten();
+            // Poll the active row name briefly: it can lag the URL change.
+            let mut active = self.current_thread_name().await.ok().flatten();
+            for _ in 0..8 {
+                if active.as_deref().is_some_and(|a| !a.trim().is_empty()) { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                active = self.current_thread_name().await.ok().flatten();
+                url = self.base().url().await.unwrap_or(url);
+            }
             if url.contains("/thread/") && matches(&active) { verified = true; break; }
             if !url.contains("/thread/") || url == before {
-                (self.ctx.log)(format!("open by name: click ignored for \"{}\" (attempt {}, layer {}), still at {} [{diag}]", task.name, attempt + 1, attempt + 1, &url[..url.len().min(50)]));
+                (self.ctx.log)(format!("open by name: click ignored for \"{}\" (attempt {}, layer {}), still at {} [{diag}]", task.name, attempt + 1, attempt + 1, crate::util::truncate_chars(&url, 50)));
                 continue;
             }
-            if active.as_deref().map(|a| a.trim().is_empty()).unwrap_or(true) { verified = true; break; }
+            // URL moved but the active name is unreadable: verified ONLY when
+            // we navigated the row's own href and landed on that identity.
+            // A bare click landing somewhere unknown is not proof.
+            if active.as_deref().map(|a| a.trim().is_empty()).unwrap_or(true)
+                && acted_href_id.is_some() && acted_href_id == url_identity(&url) { verified = true; break; }
             (self.ctx.log)(format!("open by name: landed on \"{}\" instead of \"{}\" (attempt {}), retrying [{diag}]", active.unwrap_or_default(), task.name, attempt + 1));
         }
         if !verified || !url.contains("/thread/") { bail!("muse: could not open side chat \"{}\" (sidebar click ignored through all 3 layers)", task.name); }
@@ -554,8 +605,9 @@ impl SiteAdapter for MuseAdapter {
         let a: ActivityRaw = serde_json::from_value(parsed["activity"].clone())?;
         let task = if url.contains("/thread/") {
             let name = parsed["thread"].as_str().unwrap_or("").trim().to_string();
-            // The active row is not always marked; fall back to the cached name for this URL, else the URL.
-            let name = if name.is_empty() { self.thread_urls.lock().iter().find(|(_, u)| **u == url).map(|(n, _)| n.clone()).unwrap_or_else(|| url.clone()) } else { name };
+            // No reverse-map fallback: a stale thread_urls entry would label
+            // B's page as A. Empty name = unknown; identity decides.
+            let name = if name.is_empty() { url.clone() } else { name };
             Some(Task { id: name.clone(), name, kind: TaskKind::Side, url: Some(url) })
         } else if url == HOME { Some(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) }) } else { None };
         Ok(Probe { task, activity: Activity { text: a.text, busy: a.busy, blocked: if a.blocked.is_empty() { None } else { Some(a.blocked) }, awaiting: if a.awaiting == "choice" || a.awaiting == "approval" { Some(a.awaiting) } else { None } }, signature: parsed["sig"].as_str().unwrap_or("").to_string() })
@@ -615,12 +667,30 @@ impl SiteAdapter for MuseAdapter {
 
     async fn shows_task(&self, task: &Task) -> Result<bool> {
         let url = self.base().url().await?;
-        self.shows_task_with(&url, task).await
+        if self.shows_task_with(&url, task).await? { return Ok(true); }
+        // No URL on the task: the active row name is the only proof, and an
+        // ordinal duplicate cannot be proven by name (open_task verifies it).
+        if task.kind != TaskKind::Main && task.url.is_none() && url.contains("/thread/") {
+            let (base, _, is_ordinal) = self.name_parts(&task.name);
+            if !is_ordinal {
+                if let Some(active) = self.current_thread_name().await.ok().flatten() {
+                    return Ok(active == task.name || active == base);
+                }
+            }
+        }
+        Ok(false)
     }
-    /// No page round trip: the URL came from probe().
+    /// No page round trip: the URL came from probe(). Strict identity only:
+    /// a side task without a URL is never "showing" by URL alone (any thread
+    /// would match — that put B's transcript under A's name).
     async fn shows_task_with(&self, url: &str, task: &Task) -> Result<bool> {
-        if let Some(u) = &task.url { return Ok(url == u); }
-        Ok(match task.kind { TaskKind::Main => url == HOME, _ => url.contains("/thread/") })
+        Ok(match task.kind {
+            TaskKind::Main => url_identity(url).is_none() && crate::util::url_host(url).as_deref() == Some("muse.ai"),
+            _ => match (&task.url, url_identity(url)) {
+                (Some(u), Some(page_id)) => url_identity(u).as_deref() == Some(page_id.as_str()),
+                _ => false,
+            },
+        })
     }
 
     async fn download_attachment(&self, task: &Task, attachment_name: &str) -> Result<DownloadedFile> {

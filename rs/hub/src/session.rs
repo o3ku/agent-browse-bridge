@@ -42,6 +42,9 @@ pub struct Sessions {
     sig: Mutex<HashMap<String, String>>,
     open_seq: Mutex<HashMap<SiteId, u64>>,
     activity_cache: Mutex<HashMap<SiteId, (Instant, Activity)>>,
+    /// Sites whose browser is offline: skip activity/current probes until
+    /// this instant (60 s), instead of a wait_connected burn per status poll.
+    offline_until: Mutex<HashMap<SiteId, Instant>>,
     /// Whole-map current-task cache (5 s): status polls every 2 s, the showing task changes only on open/create.
     current_cache: Mutex<Option<(Instant, HashMap<SiteId, Option<Task>>)>>,
     prevent_sleep: bool,
@@ -51,7 +54,7 @@ impl Sessions {
     pub fn new(hub: Arc<Hub>) -> Arc<Self> { Self::with_prevent_sleep(hub, true) }
 
     pub fn with_prevent_sleep(hub: Arc<Hub>, prevent_sleep: bool) -> Arc<Self> {
-        Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), current_cache: Mutex::new(None), prevent_sleep })
+        Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(None), prevent_sleep })
     }
 
     /// Tasks of one site; served from cache for 60 s unless `refresh`. Concurrent refreshes share one page read.
@@ -99,13 +102,26 @@ impl Sessions {
         let sites = self.hub.sites();
         let mut futs = Vec::new();
         for site in sites {
+            if self.offline_until.lock().get(&site).is_some_and(|t| Instant::now() < *t) {
+                out.insert(site.clone(), self.activity_cache.lock().get(&site).map(|(_, x)| x.clone()).unwrap_or_default());
+                continue;
+            }
             if let Some((at, act)) = self.activity_cache.lock().get(&site) { if at.elapsed() < Duration::from_millis(1500) { out.insert(site, act.clone()); continue; } }
             let a = self.hub.adapter(&site).ok();
             futs.push((site, a));
         }
         // Sites are independent tabs: probe them concurrently (per-tab relay calls still serialize in browse).
         let set: Vec<(SiteId, Activity)> = futures::future::join_all(futs.into_iter().map(|(site, a)| async move {
-            let act = match a { Some(a) => match tokio::time::timeout(Duration::from_secs(4), a.activity()).await { Ok(Ok(v)) => v, _ => self.activity_cache.lock().get(&site).map(|(_, x)| x.clone()).unwrap_or_default() }, None => Activity::default() };
+            let act = match a { Some(a) => match tokio::time::timeout(Duration::from_secs(4), a.activity()).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    if crate::browse::error_code(&e).as_deref() == Some("not_connected") {
+                        self.offline_until.lock().insert(site.clone(), Instant::now() + Duration::from_secs(60));
+                    }
+                    self.activity_cache.lock().get(&site).map(|(_, x)| x.clone()).unwrap_or_default()
+                }
+                _ => self.activity_cache.lock().get(&site).map(|(_, x)| x.clone()).unwrap_or_default()
+            }, None => Activity::default() };
             (site, act)
         })).await;
         for (site, mut act) in set {
@@ -129,6 +145,9 @@ impl Sessions {
         }
         // Sites in parallel: each leg is a page eval on its own tab.
         let pairs: Vec<(SiteId, Option<Task>)> = futures::future::join_all(self.hub.sites().into_iter().map(|site| async move {
+            if self.offline_until.lock().get(&site).is_some_and(|t| Instant::now() < *t) {
+                return (site, None);
+            }
             // hark maps a project uuid to its name only after a listing (a cheap DOM read, no navigation).
             if family_of(&site) == "hark" { let _ = tokio::time::timeout(Duration::from_secs(3), self.tasks(&site, false)).await; }
             let a = self.hub.adapter(&site).ok();
@@ -147,7 +166,13 @@ impl Sessions {
         // A ref that carries its URL needs no task listing (listing opens the site's drawer / side panel).
         if let Some(url) = &r.url {
             let cached = self.task_cache.lock().get(&r.site).and_then(|(_, t)| t.iter().find(|t| t.url.as_deref() == Some(url.as_str())).cloned());
-            let task = cached.unwrap_or_else(|| Task { id: url.clone(), name: r.name.clone(), kind: if family_of(&r.site) == "muse" { if url.contains("/thread/") { TaskKind::Side } else { TaskKind::Main } } else { TaskKind::Project }, url: Some(url.clone()) });
+            // A cached task for this URL under a DIFFERENT name means the
+            // caller's name->URL mapping is stale; keep the caller's name so
+            // the page-identity check can catch it instead of relabeling.
+            let task = match cached {
+                Some(c) if c.name == r.name => c,
+                _ => Task { id: url.clone(), name: r.name.clone(), kind: if family_of(&r.site) == "muse" { if url.contains("/thread/") { TaskKind::Side } else { TaskKind::Main } } else { TaskKind::Project }, url: Some(url.clone()) },
+            };
             return Ok((task, adapter));
         }
         let tasks = self.tasks(&r.site, false).await?;
@@ -155,11 +180,38 @@ impl Sessions {
         if task.is_none() {
             let want = r.name.trim().to_lowercase();
             let strip = |x: &str| strip_status_suffix(x).to_lowercase();
-            task = tasks.iter().find(|t| strip(&t.name) == want).cloned().or_else(|| tasks.iter().find(|t| strip(&t.name).starts_with(&want) || want.starts_with(&strip(&t.name))).cloned());
+            // Exact (status-stripped) match only: prefix matching resolved
+            // "Fix Word" to "Fix Word doc v2" — a different task.
+            task = tasks.iter().find(|t| strip(&t.name) == want).cloned();
         }
         if task.is_none() && r.url.is_some() { task = Some(Task { id: r.url.clone().unwrap(), name: r.name.clone(), kind: if family_of(&r.site) == "muse" { TaskKind::Side } else { TaskKind::Project }, url: r.url.clone() }); }
         let task = task.ok_or_else(|| anyhow!("[{}] 没有任务 \"{}\"", r.site, r.name))?;
         Ok((task, adapter))
+    }
+
+    /// Prove the page currently shows `task` (probe identity + name). On
+    /// success returns the page task (its URL binds ordinal duplicates).
+    async fn verify_page(&self, adapter: &Arc<dyn SiteAdapter>, task: &Task) -> Result<Task> {
+        let p = adapter.probe().await?;
+        let Some(page) = p.task else {
+            bail!("[{}] 页面当前不在任何会话上，无法确认「{}」", adapter.site(), task.name);
+        };
+        // Ordinal/no-URL target: page name base must match; the landed URL
+        // then becomes the binding (open_task verified the row click).
+        let ordinal_bind = task.url.is_none() && task.kind != TaskKind::Main
+            && page.url.as_deref().and_then(url_identity).is_some()
+            && (page.name == task.name || page.name == task.name.rsplit_once(" #").map(|(b, _)| b).unwrap_or(&task.name));
+        if page_task_matches(task, &page) || ordinal_bind {
+            return Ok(page);
+        }
+        // Page name unreadable via probe (sidebar closed): the adapter's own
+        // shows_task (heading fallback) may still prove it.
+        let name_unknown = page.url.as_deref() == Some(page.name.as_str());
+        if name_unknown && adapter.shows_task(task).await.unwrap_or(false) {
+            return Ok(page);
+        }
+        bail!("[{}] 页面当前会话是「{}」（{}），与目标「{}」不一致，拒绝把其它会话内容挂在「{}」名下",
+            adapter.site(), page.name, page.url.clone().unwrap_or_default(), task.name, task.name)
     }
 
     /// Open the task in its site tab (switch page if needed) and return what `read` would. Two quick selections of
@@ -173,20 +225,37 @@ impl Sessions {
             if pre.showing && *self.open_seq.lock().get(&r.site).unwrap_or(&0) == my { return Ok(pre); }
         }
         let (task, _) = self.resolve(r).await?;
-        let t2 = task.clone();
-        self.hub.with_site(&r.site, |a| async move {
-            let cur = *self.open_seq.lock().get(&r.site).unwrap_or(&0);
-            if cur != my { return Ok(()); }
-            a.open_task(&t2).await
-        }, None).await?;
+        // Open + verify under the site lock, one retry: the page must provably
+        // show the target before any transcript is read under its name.
+        let mut bound_url: Option<String> = None;
+        for attempt in 0..2 {
+            let t2 = task.clone();
+            let page = self.hub.with_site(&r.site, |a| async move {
+                let cur = *self.open_seq.lock().get(&r.site).unwrap_or(&0);
+                if cur != my { return Ok(None); }
+                a.open_task(&t2).await?;
+                self.verify_page(&a, &t2).await.map(Some)
+            }, None).await;
+            match page {
+                Ok(Some(page)) => { bound_url = page.url.clone(); break; }
+                Ok(None) => break, // superseded below
+                Err(e) if attempt == 0 => {
+                    self.hub.bus.log("warn", format!("open {}:{} 一致性校验失败，重试一次：{e}", r.site, task.name));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let cur = *self.open_seq.lock().get(&r.site).unwrap_or(&0);
         if cur != my { let url = task.url.clone().unwrap_or_default(); return Ok(ReadOut { messages: vec![], has_more_older: true, task, url, showing: false, activity: None, unchanged: None, superseded: Some(true) }); }
-        // After a navigation the page is fresh: drop the cached signature so the read below is a real one (a stale
-        // signature from the previous visit would answer "unchanged" with no messages).
-        self.sig.lock().remove(&format!("{}:{}", r.site, task.name));
-        // read() probes the page once (url/activity/signature) and reads the transcript. The URL it reports is where
-        // open_task navigated — remember it so a later open by name skips the task listing.
-        let out = self.read(r).await?;
+        self.sig.lock().remove(&sig_key(&r.site, &task));
+        // Read with the verified landed URL bound, so identity checks in
+        // read() compare thread ids, not just names.
+        let r2 = TaskRef { site: r.site.clone(), name: r.name.clone(), url: bound_url.clone().or_else(|| r.url.clone()), full: r.full };
+        let out = self.read(&r2).await?;
+        if !out.showing {
+            bail!("[{}] 打开「{}」后页面仍未显示该会话（页面在 {}），拒绝显示其它会话内容", r.site, task.name, out.url);
+        }
         self.drop_current_cache();
         if out.showing && !out.url.is_empty() {
             let mut c = self.task_cache.lock();
@@ -201,11 +270,13 @@ impl Sessions {
         let (task, adapter) = self.resolve(r).await?;
         // One page round trip for url/activity/signature (was 4-5).
         let p = adapter.probe().await?;
-        let url = p.task.as_ref().and_then(|t| t.url.clone()).or(task.url.clone()).unwrap_or_default();
-        let showing = adapter.shows_task_with(&url, &task).await.unwrap_or(false);
+        // The page's own URL only — falling back to the target URL made
+        // shows_task trivially true on whatever page was actually up.
+        let url = p.task.as_ref().and_then(|t| t.url.clone()).unwrap_or_default();
+        let showing = p.task.as_ref().is_some_and(|page| page_task_matches(&task, page));
         if !showing { return Ok(ReadOut { messages: vec![], has_more_older: true, task, url, showing: false, activity: None, unchanged: None, superseded: None }); }
         let activity = p.activity;
-        let key = format!("{}:{}", r.site, task.name);
+        let key = sig_key(&r.site, &task);
         let sig = p.signature;
         let cached_sig = self.sig.lock().get(&key).cloned();
         if !r.full.unwrap_or(false) && !sig.is_empty() && cached_sig.as_deref() == Some(sig.as_str()) && !activity.busy {
@@ -214,6 +285,14 @@ impl Sessions {
         }
         eprintln!("read CHANGED {key}: sig={sig:?} cached={cached_sig:?} busy={}", activity.busy);
         let t = adapter.read_transcript().await?;
+        // Re-verify after the read: the page may have switched mid-read
+        // (user click in the browser, a superseding open). Discard rather
+        // than hand back another task's transcript under this name.
+        let p2 = adapter.probe().await?;
+        if !p2.task.as_ref().is_some_and(|page| page_task_matches(&task, page)) {
+            let at = p2.task.as_ref().and_then(|x| x.url.clone()).unwrap_or_default();
+            return Ok(ReadOut { messages: vec![], has_more_older: true, task, url: at, showing: false, activity: None, unchanged: None, superseded: None });
+        }
         if !sig.is_empty() { self.sig.lock().insert(key, sig); }
         Ok(ReadOut { messages: t.messages, has_more_older: t.has_more_older, task, url, showing: true, activity: Some(activity), unchanged: None, superseded: None })
     }
@@ -224,6 +303,7 @@ impl Sessions {
         self.hub.with_site(&r.site, |a| async move {
             a.ensure_ready().await?;
             if !a.shows_task(&task).await? { a.open_task(&task).await?; }
+            self.verify_page(&a, &task).await?;
             let before = a.read_transcript().await?;
             let before_len = before.messages.len();
             let before_first = before.messages.first().map(|m| m.id.clone());
@@ -231,7 +311,7 @@ impl Sessions {
             // (a slow load can land after load_older's poll cap but before this read), so it does not gate.
             let _changed = a.load_older().await?;
             let t = a.read_transcript().await?;
-            self.sig.lock().remove(&format!("{}:{}", r.site, task.name));
+            self.sig.lock().remove(&sig_key(&r.site, &task));
             // No growth in row count and the same head message: the scroll loaded nothing, there is no
             // older history — answer false exactly, whatever the read estimate says. Growth plus the
             // adapter's estimate (which also knows an exhausted head) decides the rest.
@@ -261,6 +341,7 @@ impl Sessions {
         let (reply, timed_out) = self.hub.with_site(&r.site, |a| async move {
             a.ensure_ready().await?;
             a.open_task(&task).await?;
+            self.verify_page(&a, &task).await?;
             if !files2.is_empty() { a.upload_files(&task, &files2).await?; }
             a.send(&text2).await?;
             let (text_out, timed_out, _ms, _interrupted) = wait_reply(a.clone(), &text2, &tracker, |s| {
@@ -296,6 +377,7 @@ impl Sessions {
         self.hub.with_site(&r.site, |a| async move {
             a.ensure_ready().await?;
             a.open_task(&task).await?;
+            self.verify_page(&a, &task).await?;
             if !files.is_empty() { a.upload_files(&task, &files).await?; }
             a.send(text).await
         }, None).await
@@ -377,6 +459,13 @@ impl Sessions {
     }
 }
 
+
+/// Signature cache key: site + thread/project identity + name. Name alone
+/// let B's signature answer "unchanged" for A after a cross-task read.
+fn sig_key(site: &str, task: &Task) -> String {
+    let id = task.url.as_deref().and_then(url_identity).unwrap_or_default();
+    format!("{site}|{id}|{}", task.name)
+}
 
 /// hark shows a project name with a trailing status ("o3ku/RdpBox 15m", "Unread updates"); strip it for matching.
 pub fn strip_status_suffix(name: &str) -> String {
