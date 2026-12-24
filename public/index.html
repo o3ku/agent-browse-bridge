@@ -2270,8 +2270,9 @@
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === ',') { ev.preventDefault(); settingsOpen ? closeSettings() : openSettings(); return; }
     if (settingsOpen) return; // modal owns the keyboard (Esc/Tab handled on the backdrop)
     if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'k') { ev.preventDefault(); paletteEl ? closePalette() : openPalette(); return; }
-    // Ctrl+1..8 is reserved for browser-tab switching in Chrome/Edge and may never reach the page; Alt+1..8 is the reliable twin.
-    if ((ev.ctrlKey || ev.altKey) && !ev.metaKey && /^Digit[1-8]$/.test(ev.code)) {
+    // Alt+1..8 only: Ctrl+1..8 is the browser's own tab switching (Vivaldi/Edge deliver the keydown AND switch
+    // tabs, so the page must not also act on it); Alt+digit is free in every Chromium browser.
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && /^Digit[1-8]$/.test(ev.code)) {
       const t = pinnedTabs[Number(ev.code.slice(5)) - 1];
       if (t) { ev.preventDefault(); openPinned(t); }
       return;
