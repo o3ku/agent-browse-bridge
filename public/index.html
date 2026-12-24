@@ -2575,13 +2575,20 @@
       const e = JSON.parse(ev.data);
       if (!e.site) return;
       pageEventAt.set(e.site, Date.now());
+      // Leading edge + minimum interval (not a reset trailing timer): the extension's observer samples
+      // every 200 ms while a reply streams, and a trailing timer that every event pushes back would never
+      // fire — event-driven reads went silent exactly when they mattered and the poll chain widened to 5 s.
+      const gated = (key, ms, run) => {
+        const now = Date.now(), since = now - (connect[key + 'At'] || 0);
+        if (since >= ms) { connect[key + 'At'] = now; clearTimeout(connect[key]); connect[key] = null; run(); return; }
+        if (connect[key]) return; // one trailing run at the interval boundary, never pushed back
+        connect[key] = setTimeout(() => { connect[key] = null; connect[key + 'At'] = Date.now(); run(); }, ms - since);
+      };
       if (selected && e.site === selected.site) {
-        clearTimeout(connect.pageTimer);
-        connect.pageTimer = setTimeout(() => { if (selected && e.site === selected.site) { readTx(); loadStatus(!!nodeOf(e.site)); } }, 250);
+        gated('pageTimer', 250, () => { if (selected && e.site === selected.site) { readTx(); loadStatus(!!nodeOf(e.site)); } });
       } else {
         // Another site/tab changed: refresh status dots, throttled.
-        clearTimeout(connect.pageStatusTimer);
-        connect.pageStatusTimer = setTimeout(() => loadStatus(), 1000);
+        gated('pageStatusTimer', 1000, () => loadStatus());
       }
     });
     // The hub writes a "live" event after the replay; everything before it is history, everything after it is news.
