@@ -37,12 +37,18 @@ export function createChromeAdapter() {
         // Window may already be normal/gone; require_layout re-checks size.
       }
     },
-    // MAIN-world eval (protocol §4). Direct indirect eval first; pages whose
-    // CSP lacks 'unsafe-eval' (muse.ai) throw EvalError, and we fall back
-    // to inserting a nonce'd inline <script> ('strict-dynamic' makes a
+    // MAIN-world eval (protocol §4). Which path to take is decided by a
+    // harmless CSP probe (eval of a no-op) *before* the user expression
+    // runs anywhere: pages whose CSP lacks 'unsafe-eval' (muse.ai)
+    // throw EvalError on the probe, and only then do we fall back to
+    // inserting a nonce'd inline <script> ('strict-dynamic' makes a
     // runtime-inserted script carrying the page nonce legal), with the
-    // result handed back through window.__abR. Still MAIN world (the
-    // download hook must patch page prototypes) and never debugger attach.
+    // result handed back through window.__abR. Probing first means the
+    // expression executes exactly once — the old try-direct-then-nonce
+    // flow re-ran it whenever it threw an EvalError itself (nested eval,
+    // CSP-shaped error) after already producing side effects. Still MAIN
+    // world (the download hook must patch page prototypes) and never
+    // debugger attach.
     // Returns { value, via: 'direct' | 'nonce' }; page exceptions throw
     // ExtError('eval_error') with .via set; scripting API failures throw the
     // raw error for tabs.js to classify (§9).
@@ -58,13 +64,29 @@ export function createChromeAdapter() {
             name: (e && e.name) || 'Error',
             message: String((e && e.message) || e),
           });
+          // CSP probe: decides direct vs nonce without executing expr.
+          let cspBlocked = false;
+          let probeError = null;
           try {
-            return { ok: true, via: 'direct', value: norm(await (0, eval)(expr)) };
+            (0, eval)('void 0');
           } catch (e) {
-            const info = errOf(e);
-            const csp = info.name === 'EvalError'
-              || /Content Security Policy|unsafe-eval/i.test(info.message);
-            if (!csp) return { ok: false, via: 'direct', error: info };
+            probeError = errOf(e);
+            cspBlocked = probeError.name === 'EvalError'
+              || /Content Security Policy|unsafe-eval/i.test(probeError.message);
+            if (!cspBlocked) return { ok: false, via: 'direct', error: probeError };
+          }
+          if (!cspBlocked) {
+            try {
+              return { ok: true, via: 'direct', value: norm(await (0, eval)(expr)) };
+            } catch (e) {
+              // Genuine page error (EvalError included): the expression
+              // already ran; never re-run it through the nonce path.
+              return { ok: false, via: 'direct', error: errOf(e) };
+            }
+          }
+          // CSP-blocked: nonce inline-script path (expr runs here, once).
+          {
+            const info = probeError;
             const nonce = document.querySelector('script[nonce]')?.nonce;
             if (!nonce) {
               return {
@@ -203,10 +225,13 @@ export function createChromeAdapter() {
       }
     },
     // Ask the bridge to stop itself and the MAIN observer (claim ended).
-    // Rejects when no bridge is listening (document already replaced);
-    // tabs.js treats that as already-stopped.
-    async stopObserver(tabId) {
-      await chrome.tabs.sendMessage(tabId, { type: 'ab-observer-stop' });
+    // The generation tags which SW generation's observer this stop is
+    // for: a stale stop (queued by a previous SW/claim cycle) must not
+    // kill a newer generation's freshly injected observer. Rejects when
+    // no bridge is listening (document already replaced); tabs.js treats
+    // that as already-stopped.
+    async stopObserver(tabId, generation) {
+      await chrome.tabs.sendMessage(tabId, { type: 'ab-observer-stop', generation });
     },
     // chrome.debugger (protocol §6): attach is on-demand only, driven by
     // debugger.js; the adapter just forwards. sendCommand resolves with

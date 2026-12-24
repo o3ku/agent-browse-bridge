@@ -248,6 +248,7 @@ class FakeAdapter {
     // Page-event observer injection (stage 4).
     this.injectCalls = []; // tabIds, in order
     this.stopCalls = [];
+    this.stopGenerations = [];
     this.observerOps = []; // ['inject'|'stop', tabId] start order
     this.injectGenerations = [];
     this.injectError = null;
@@ -276,6 +277,8 @@ class FakeAdapter {
     this.focusedBackend = null;
     this.focusFails = false;
     this.mouseError = null;
+    this.mouseErrorOn = null; // only fail this dispatchMouseEvent type
+    this.domClickResult = 'ok'; // ok | hidden | disabled (DOM_CLICK verdict)
     this.domClicks = [];
     this.viewport = { w: 1280, h: 800 };
     this.evalImpl = async (tabId, expression) => {
@@ -319,8 +322,9 @@ class FakeAdapter {
     if (this.injectGate) await this.injectGate;
     if (this.injectError) throw this.injectError;
   }
-  async stopObserver(tabId) {
+  async stopObserver(tabId, generation) {
     this.stopCalls.push(tabId);
+    this.stopGenerations.push(generation);
     this.observerOps.push(['stop', tabId]);
     if (this.stopGate) await this.stopGate;
     if (this.stopError) throw this.stopError;
@@ -402,6 +406,10 @@ class FakeAdapter {
           this.selectAllCalls.push(backend);
           return { result: { value: true } };
         }
+        if (fn.includes('__abDomClick')) {
+          if (this.domClickResult === 'ok') this.domClicks.push(backend);
+          return { result: { value: this.domClickResult } };
+        }
         if (fn.includes('this.click()')) {
           this.domClicks.push(backend);
           return { result: { value: true } };
@@ -412,7 +420,9 @@ class FakeAdapter {
         if (!this.focusFails) this.focusedBackend = params.backendNodeId;
         return {};
       case 'Input.dispatchMouseEvent':
-        if (this.mouseError) throw this.mouseError;
+        if (this.mouseError && (!this.mouseErrorOn || this.mouseErrorOn === params.type)) {
+          throw this.mouseError;
+        }
         return {};
       default:
         throw new Error(`fake debugger: unhandled ${method}`);
@@ -438,7 +448,7 @@ function defaultAxNodes() {
   ];
 }
 
-function makeExtension({ hub, adapter, config, timers, now, logs }) {
+function makeExtension({ hub, adapter, config, timers, now, logs, retryStore = {} }) {
   // A config with a token simulates a completed pairing, which stores
   // pairedHost (§10); pass pairedHost: null explicitly for the legacy case.
   if (config.token && config.pairedHost === undefined) config.pairedHost = hostOfHubUrl(config.hubUrl);
@@ -461,17 +471,22 @@ function makeExtension({ hub, adapter, config, timers, now, logs }) {
       config.browserId = null;
       config.pairedHost = null;
     },
+    // Persisted retry wait: per-extension store by default (separate
+    // browsers have separate storage); pass a shared retryStore to
+    // simulate an SW recycle of the same browser.
+    loadRetryState: async () => retryStore.state || null,
+    saveRetryState: async (state) => { retryStore.state = state; },
     onDisconnected: () => { tabs.abortAllUploads().catch(() => {}); },
     randomId: () => 'req-test-1',
     createSocket: hub.createSocket,
     handlers: tabs.handlers(),
     timers,
     random: () => 0.5, // jitter factor exactly 1.0
-    now,
+    now: now || (() => timers.now),
     log: (m) => logs?.push(m),
     onConnected: (welcome) => { tabs.setPolicy(welcome?.policy); tabs.sendTabs(true); },
   });
-  return { tabs, connection };
+  return { tabs, connection, retryStore };
 }
 
 let passed = 0;
@@ -671,7 +686,13 @@ await test('same token supersedes (4001), different token duplicate_browser', as
   assert.equal(second.connection.state, 'connected');
   assert.equal(first.connection.state, 'superseded');
   const count = hub.connectCount;
-  await timers.advance(120_000); // superseded side must not fight back
+  // Superseded side must not fight back. (Ping the owner midway: the
+  // hub's huge pingIntervalMs is clamped to 25 s, so its watchdog is
+  // 75 s and would otherwise reconnect on its own.)
+  await timers.advance(60_000);
+  hub.ping('vivaldi-dell');
+  await flush();
+  await timers.advance(60_000);
   assert.equal(hub.connectCount, count);
 
   const impostor = makeExtension({
@@ -862,7 +883,7 @@ await test('chrome adapter: InjectionResult.error, CSP nonce fallback, nav soft 
     globalThis.chrome.scripting.executeScript = async () => [{ error: { message: 'ReferenceError: boom' } }];
     await assert.rejects(adapter.executeScript(1, 'boom'), (e) => e.code === 'eval_error' && /boom/.test(e.message));
 
-    // CSP: direct eval throws EvalError once; nonce script carries the result.
+    // CSP: probe decides nonce; nonce script carries the result.
     const fakeWindow = {};
     globalThis.window = fakeWindow;
     globalThis.document = {
@@ -877,11 +898,34 @@ await test('chrome adapter: InjectionResult.error, CSP nonce fallback, nav soft 
       },
     };
     globalThis.chrome.scripting.executeScript = async (opts) => [{ result: await opts.func(...opts.args) }];
-    const expr = `(() => { if (!window.__cspOnce) { window.__cspOnce = 1;`
-      + ` const e = new Error("Refused to evaluate a string as JavaScript because 'unsafe-eval'");`
-      + ` e.name = 'EvalError'; throw e; } return Promise.resolve(42); })()`;
-    assert.deepEqual(await adapter.executeScript(1, expr), { value: 42, via: 'nonce' });
+    // CSP probe: eval itself is blocked (simulated by replacing the
+    // global eval the injected func resolves), so the probe decides
+    // nonce before the expression runs; it then executes exactly once.
+    const realEval = globalThis.eval;
+    globalThis.eval = () => {
+      const e = new Error("Refused to evaluate a string as JavaScript because 'unsafe-eval'");
+      e.name = 'EvalError';
+      throw e;
+    };
+    try {
+      const expr = `(() => { window.__cspRuns = (window.__cspRuns || 0) + 1;`
+        + ` return Promise.resolve(42); })()`;
+      assert.deepEqual(await adapter.executeScript(1, expr), { value: 42, via: 'nonce' });
+      assert.equal(fakeWindow.__cspRuns, 1, 'expression executed once via nonce');
+    } finally {
+      globalThis.eval = realEval;
+    }
     assert.deepEqual(fakeWindow.__abR, {}, 'result slot cleaned up');
+
+    // An expression that itself throws EvalError (nested eval) after a
+    // side effect must NOT be re-run through the nonce path: the probe
+    // already proved direct eval is allowed.
+    await assert.rejects(
+      adapter.executeScript(1, `(() => { window.__directRuns = (window.__directRuns || 0) + 1;`
+        + ` const e = new Error('nested eval refused'); e.name = 'EvalError'; throw e; })()`),
+      (e) => e.code === 'eval_error' && e.via === 'direct' && /nested eval/.test(e.message),
+    );
+    assert.equal(fakeWindow.__directRuns, 1, 'EvalError from the expression: no duplicate execution');
 
     // Non-CSP page error stays direct eval_error.
     await assert.rejects(
@@ -2002,8 +2046,9 @@ await test('chrome adapter: observer injection order/worlds, stop message', asyn
     globalThis.window.__abPageBridge = { stopped: true, generation: 'gen-1' };
     await assert.rejects(adapter.injectObserver(7, 'gen-1'), /did not install \(ISOLATED\)/);
 
-    await adapter.stopObserver(7);
-    assert.deepEqual(messageCalls, [[7, { type: 'ab-observer-stop' }]]);
+    await adapter.stopObserver(7, 'gen-1');
+    assert.deepEqual(messageCalls, [[7, { type: 'ab-observer-stop', generation: 'gen-1' }]],
+      'stop carries the SW generation for bridge validation');
   } finally {
     delete globalThis.chrome;
     delete globalThis.window;
@@ -2109,10 +2154,18 @@ await test('observer/bridge generation: orphan replaced, baseline inherited, att
   bridge.post('activity');
   assert.equal(bridge.sent.length, 2, 'only the new bridge forwards, exactly once');
   assert.equal(bridge.sent[1].kind, 'activity');
+  // A stale stop from the previous generation (or untagged) must not
+  // kill the current bridge/observer.
+  bridge.runtime({ type: 'ab-observer-stop', generation: 'gen-1' });
   bridge.runtime({ type: 'ab-observer-stop' });
+  bridge.post('activity');
+  assert.equal(bridge.sent.length, 3, 'stale-generation stop ignored');
+  bridge.runtime({ type: 'ab-observer-stop', generation: 'gen-2' });
   assert.equal(bridge.win.posts.at(-1)[0].__abPageObserverStop, 1);
+  assert.equal(bridge.win.posts.at(-1)[0].generation, 'gen-2',
+    'forwarded stop carries the generation for observer validation');
   bridge.post('transcript');
-  assert.equal(bridge.sent.length, 2, 'stopped new bridge stays silent');
+  assert.equal(bridge.sent.length, 3, 'stopped new bridge stays silent');
 
   // Pre-generation orphan bridge shape ({stopped} only, listener reads
   // the shared state object): marking it stopped makes it inert.
@@ -2370,6 +2423,589 @@ await test('default timers are this-safe (Vivaldi SW Illegal invocation)', async
   const conn = new HubConnection({ getConfig: async () => ({}), createSocket: () => { throw new Error('no'); }, handlers: {} });
   const id = conn.timers.setTimeout(() => {}, 1);
   conn.timers.clearTimeout(id);
+});
+
+// ---- audit regressions ----
+
+await test('audit: persisted retry wait survives SW recycle, alarm cannot punch through', async () => {
+  // Pair rejection (5 min): alarm ensureConnected and a cold-started SW
+  // (new HubConnection, same persisted store) both respect the wait.
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: {} });
+  const config = { hubUrl: 'ws://x/api/ext', token: null, browserId: null, browserKind: 'edge' };
+  const retryStore = {};
+  const now = () => 1_000_000 + timers.now;
+  const first = makeExtension({
+    hub, adapter: new FakeAdapter(), timers, config, retryStore, now,
+  });
+  await first.connection.ensureConnected();
+  await flush();
+  assert.equal(first.connection.state, 'pairing');
+  hub.rejectPair();
+  await flush();
+  assert.equal(first.connection.state, 'waiting');
+  assert.equal(retryStore.state.state, 'waiting');
+  assert.equal(retryStore.state.retryNotBefore, 1_000_000 + 5 * 60_000,
+    'retryNotBefore persisted');
+  await first.connection.ensureConnected(); // alarm wakeup
+  await timers.advance(60_000);
+  await first.connection.ensureConnected(); // next alarm
+  assert.equal(hub.connectCount, 1, 'alarm does not punch through the wait');
+  first.connection.stop(); // simulate SW recycle: timers die, store lives
+  const second = makeExtension({
+    hub, adapter: new FakeAdapter(), timers, config, retryStore, now,
+  });
+  await second.connection.ensureConnected();
+  assert.equal(second.connection.state, 'waiting', 'cold start restores the wait');
+  assert.equal(hub.connectCount, 1);
+  await timers.advance(60_000);
+  await second.connection.ensureConnected();
+  assert.equal(hub.connectCount, 1, 'still waiting after recycle + alarm');
+  await timers.advance(3 * 60_000); // deadline reached
+  await flush();
+  assert.equal(hub.connectCount, 2, 'retries once the persisted deadline passes');
+  assert.equal(second.connection.state, 'pairing');
+  second.connection.stop();
+
+  // Superseded (4001): same persistence, state included.
+  const timers2 = new FakeTimers();
+  const token = 'a'.repeat(64);
+  const hub2 = new MockHub({ tokens: { [token]: null } });
+  const config2 = { hubUrl: 'ws://x/api/ext', token, browserId: 'vivaldi-dell' };
+  const storeA = {};
+  let now2 = 2_000_000;
+  const a = makeExtension({
+    hub: hub2, adapter: new FakeAdapter(), timers: timers2, config: config2,
+    retryStore: storeA, now: () => now2,
+  });
+  await a.connection.ensureConnected();
+  await flush();
+  const b = makeExtension({
+    hub: hub2, adapter: new FakeAdapter(), timers: timers2, config: config2,
+    retryStore: {}, now: () => now2,
+  });
+  await b.connection.ensureConnected();
+  await flush();
+  assert.equal(a.connection.state, 'superseded');
+  assert.equal(storeA.state.state, 'superseded');
+  assert.equal(storeA.state.retryNotBefore, now2 + 5 * 60_000);
+  a.connection.stop();
+  const a2 = makeExtension({
+    hub: hub2, adapter: new FakeAdapter(), timers: timers2, config: config2,
+    retryStore: storeA, now: () => now2,
+  });
+  const count = hub2.connectCount;
+  await a2.connection.ensureConnected();
+  assert.equal(a2.connection.state, 'superseded', 'cold start restores superseded');
+  assert.equal(hub2.connectCount, count, 'no fight-back after recycle');
+  now2 += 5 * 60_000;
+  await a2.connection.ensureConnected();
+  await flush();
+  assert.equal(a2.connection.state, 'connected');
+  assert.equal(b.connection.state, 'superseded');
+  a2.connection.stop();
+  b.connection.stop();
+});
+
+// Minimal socket that never closes on its own: close() records but does
+// not emit onclose (half-open), emitClose delivers it explicitly.
+class AuditSocket {
+  constructor(url) {
+    this.url = url;
+    this.sent = [];
+    this.closeCalls = 0;
+  }
+  send(text) { this.sent.push(JSON.parse(text)); }
+  close() { this.closeCalls += 1; }
+  open() { this.onopen?.(); }
+  message(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
+  emitClose(code = 1006) { this.onclose?.({ code, reason: '' }); }
+  welcome(pingIntervalMs = 20_000) {
+    this.message({
+      id: 'x-0', ok: true,
+      result: { protoVersion: PROTO_VERSION, pingIntervalMs, hubVersion: 'audit' },
+    });
+  }
+}
+
+function makeAuditConnection({ timers, sockets, handlers = {}, getConfig, retryStore = {} }) {
+  return new HubConnection({
+    loadRetryState: async () => retryStore.state || null,
+    saveRetryState: async (state) => { retryStore.state = state; },
+    getConfig: getConfig || (async () => ({
+      hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64),
+      browserId: 'vivaldi-dell', pairedHost: 'x',
+    })),
+    createSocket: (url) => {
+      const socket = new AuditSocket(url);
+      sockets.push(socket);
+      return socket;
+    },
+    handlers,
+    timers,
+    random: () => 0.5,
+    now: () => timers.now,
+  });
+}
+
+await test('audit: half-open connect/handshake/watchdog timeouts schedule reconnect, ping clamped', async () => {
+  const timers = new FakeTimers();
+  const sockets = [];
+  const connection = makeAuditConnection({ timers, sockets });
+  await connection.ensureConnected();
+  assert.equal(connection.state, 'connecting');
+  assert.equal(sockets.length, 1);
+  // Socket never opens, never closes: deadline armed at createSocket.
+  await timers.advance(4_999);
+  assert.equal(connection.state, 'connecting');
+  await timers.advance(1);
+  assert.equal(connection.state, 'waiting', 'connect timeout schedules reconnect itself');
+  assert.equal(sockets[0].closeCalls, 1);
+  await timers.advance(1_000); // backoff attempt 0
+  assert.equal(sockets.length, 2);
+  // Opens but hello is never answered, close never arrives.
+  sockets[1].open();
+  assert.equal(connection.state, 'handshaking');
+  assert.equal(sockets[1].sent[0].method, 'hello');
+  await timers.advance(5_000);
+  assert.equal(connection.state, 'waiting', 'handshake timeout does not depend on onclose');
+  await timers.advance(2_000); // backoff attempt 1
+  assert.equal(sockets.length, 3);
+  sockets[2].open();
+  sockets[2].welcome(3_600_000); // absurd ping interval
+  assert.equal(connection.state, 'connected');
+  assert.equal(connection.pingIntervalMs, 25_000, 'pingIntervalMs clamped to 25s');
+  // Watchdog: 3x clamped ping without a ping, socket never closes.
+  await timers.advance(74_999);
+  assert.equal(connection.state, 'connected');
+  await timers.advance(1);
+  assert.equal(connection.state, 'waiting', 'watchdog schedules reconnect itself');
+  assert.equal(sockets[2].closeCalls, 1);
+  await timers.advance(1_000); // attempt was reset by the welcome
+  assert.equal(sockets.length, 4, 'reconnected after watchdog');
+  connection.stop();
+});
+
+await test('audit: restart races in-flight connect; connect exception backs off', async () => {
+  // getConfig for the first connect is gated; restart meanwhile must
+  // start its own connect with the new config, and the stale connect
+  // must abort instead of creating a socket over it.
+  const timers = new FakeTimers();
+  const sockets = [];
+  let configCalls = 0;
+  let releaseConfig;
+  const configGate = new Promise((r) => { releaseConfig = r; });
+  const connection = makeAuditConnection({
+    timers,
+    sockets,
+    getConfig: async () => {
+      configCalls += 1;
+      if (configCalls === 1) {
+        await configGate;
+        return {
+          hubUrl: 'ws://old/api/ext', token: 'a'.repeat(64),
+          browserId: 'vivaldi-dell', pairedHost: 'old',
+        };
+      }
+      return {
+        hubUrl: 'ws://new/api/ext', token: 'a'.repeat(64),
+        browserId: 'vivaldi-dell', pairedHost: 'new',
+      };
+    },
+  });
+  const firstEnsure = connection.ensureConnected();
+  await flush();
+  assert.equal(sockets.length, 0, 'first connect still in getConfig');
+  await connection.restart();
+  assert.deepEqual(sockets.map((s) => s.url), ['ws://new/api/ext'],
+    'restart connects with the new config without awaiting the stale connect');
+  releaseConfig();
+  await firstEnsure;
+  await flush();
+  assert.deepEqual(sockets.map((s) => s.url), ['ws://new/api/ext'],
+    'stale connect aborted, no old-config socket');
+  assert.equal(connection.state, 'connecting');
+  connection.stop();
+
+  // getConfig throwing schedules a backoff reconnect, not a wedge.
+  const timers2 = new FakeTimers();
+  const sockets2 = [];
+  let calls2 = 0;
+  const connection2 = makeAuditConnection({
+    timers: timers2,
+    sockets: sockets2,
+    getConfig: async () => {
+      calls2 += 1;
+      if (calls2 === 1) throw new Error('storage unavailable');
+      return {
+        hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64),
+        browserId: 'vivaldi-dell', pairedHost: 'x',
+      };
+    },
+  });
+  await connection2.ensureConnected();
+  assert.equal(connection2.state, 'waiting', 'connect exception -> waiting, not stuck');
+  assert.equal(sockets2.length, 0);
+  await timers2.advance(1_000);
+  assert.equal(sockets2.length, 1, 'retried after backoff');
+  connection2.stop();
+
+  // Explicit restart clears a persisted wait even before it was loaded
+  // in this lifetime, so it cannot resurrect on the next recycle.
+  const timers3 = new FakeTimers();
+  const sockets3 = [];
+  const retryStore3 = {
+    state: { retryNotBefore: 300_000, state: 'superseded', detail: 'x' },
+  };
+  const connection3 = makeAuditConnection({ timers: timers3, sockets: sockets3, retryStore: retryStore3 });
+  await connection3.restart();
+  assert.equal(sockets3.length, 1, 'restart connects immediately despite persisted wait');
+  assert.equal(retryStore3.state, null, 'persisted wait cleared by restart');
+  connection3.stop();
+});
+
+await test('audit: dispatch late response pinned to old socket, timeout abandons', async () => {
+  const timers = new FakeTimers();
+  const sockets = [];
+  let releaseEval;
+  let releaseStatus;
+  const contexts = {};
+  const connection = makeAuditConnection({
+    timers,
+    sockets,
+    handlers: {
+      eval: (params, ctx) => {
+        contexts.eval = ctx;
+        return new Promise((r) => { releaseEval = () => r({ value: 1 }); });
+      },
+      status: (params, ctx) => {
+        contexts.status = ctx;
+        return new Promise((r) => { releaseStatus = () => r({ ok: true }); });
+      },
+    },
+  });
+  await connection.ensureConnected();
+  sockets[0].open();
+  sockets[0].welcome();
+  assert.equal(connection.state, 'connected');
+  sockets[0].message({ id: 'h-1', method: 'eval', params: { site: 'muse', expression: '1' } });
+  await flush();
+  assert.ok(contexts.eval, 'handler running');
+  // Connection drops and is replaced while the handler is in flight.
+  sockets[0].emitClose(1006);
+  assert.equal(connection.state, 'waiting');
+  await timers.advance(1_000);
+  assert.equal(sockets.length, 2);
+  sockets[1].open();
+  sockets[1].welcome();
+  assert.equal(connection.state, 'connected');
+  releaseEval();
+  await flush();
+  assert.ok(!sockets[1].sent.some((f) => f.id === 'h-1'),
+    'late response not sent on the new socket');
+  assert.ok(!sockets[0].sent.some((f) => f.id === 'h-1'),
+    'late response not sent on the dead socket either');
+
+  // Timeout: abandon flag + AbortSignal fire, exactly one response.
+  sockets[1].message({ id: 'h-2', method: 'status', params: {} });
+  await flush();
+  await timers.advance(5_000); // status cap
+  const timeoutFrames = sockets[1].sent.filter((f) => f.id === 'h-2');
+  assert.equal(timeoutFrames.length, 1);
+  assert.equal(timeoutFrames[0].error.code, 'timeout');
+  assert.equal(contexts.status.abandoned, true, 'abandon flag set on timeout');
+  assert.equal(contexts.status.signal.aborted, true, 'AbortSignal fired on timeout');
+  releaseStatus();
+  await flush();
+  assert.equal(sockets[1].sent.filter((f) => f.id === 'h-2').length, 1,
+    'abandoned handler sends no second response');
+  connection.stop();
+});
+
+await test('audit debugger: attach URL recheck, attaching completion, reconcile exclusion', async () => {
+  // Tab navigates off-site during the attach IPC: completion validation
+  // self-detaches and fails instead of attaching to a non-site page.
+  {
+    const { adapter, req, attachEvents, connection } = await makeStage3();
+    let releaseAttach;
+    adapter.dbgAttachGate = new Promise((r) => { releaseAttach = r; });
+    const pending = req('snapshot', { site: 'muse' });
+    const rejected = assert.rejects(pending, (e) => e.code === 'tab_gone');
+    await flush();
+    adapter.tabs.get(11).url = 'https://example.com/';
+    adapter.dbgAttachGate = null;
+    releaseAttach();
+    await rejected;
+    assert.ok(!adapter.dbgAttached.has(11), 'off-site attach self-detached');
+    assert.deepEqual(attachEvents(), [], 'no attached:true for the invalid attach');
+    adapter.tabs.get(11).url = 'https://muse.ai/thread/1';
+    await req('snapshot', { site: 'muse' });
+    assert.ok(adapter.dbgAttached.has(11), 'clean re-attach afterwards');
+    connection.stop();
+  }
+
+  // Claim switch during attach: the attaching session is no longer
+  // current at completion, so it self-detaches, emits nothing, and the
+  // snapshot fails instead of running on a detached session.
+  {
+    const { adapter, req, attachEvents, tabs, connection } = await makeStage3();
+    adapter.tabs.set(12, {
+      id: 12, url: 'https://muse.ai/thread/2', title: '', active: false,
+      lastAccessed: 0, windowId: 1,
+    });
+    let releaseAttach;
+    adapter.dbgAttachGate = new Promise((r) => { releaseAttach = r; });
+    const pending = req('snapshot', { site: 'muse' });
+    const rejected = assert.rejects(pending, (e) => e.code === 'tab_gone');
+    await flush();
+    const claimSwitch = tabs.claim({ site: 'muse', tabId: 12 });
+    await flush();
+    adapter.dbgAttachGate = null;
+    releaseAttach();
+    await rejected;
+    await claimSwitch;
+    assert.ok(!adapter.dbgAttached.has(11), 'superseded attach self-detached');
+    assert.equal(tabs.claimedTabId('muse'), 12);
+    assert.deepEqual(attachEvents(), [], 'no attach events for the superseded session');
+    await req('snapshot', { site: 'muse' });
+    assert.ok(adapter.dbgAttached.has(12));
+    assert.deepEqual(attachEvents(), [{ site: 'muse', attached: true }]);
+    connection.stop();
+  }
+
+  // Reconcile mutual exclusion: concurrent reconciles share one run,
+  // and a snapshot arriving mid-reconcile waits instead of attaching
+  // into the reconcile detach.
+  {
+    const { adapter, req, tabs, connection } = await makeStage3();
+    adapter.dbgAttached.add(11); // leftover attach from a previous SW
+    let releaseDetach;
+    adapter.dbgDetachGate = new Promise((r) => { releaseDetach = r; });
+    const reconcile1 = tabs.reconcileDebugger();
+    const reconcile2 = tabs.reconcileDebugger();
+    await flush();
+    assert.equal(adapter.dbg('detach').length, 1, 'concurrent reconciles detach once');
+    const pending = req('snapshot', { site: 'muse' });
+    await flush();
+    assert.equal(adapter.dbg('attach').length, 0, 'snapshot waits for reconcile');
+    adapter.dbgDetachGate = null;
+    releaseDetach();
+    await Promise.all([reconcile1, reconcile2]);
+    await pending;
+    assert.equal(adapter.dbg('attach').length, 1, 'snapshot attaches after reconcile');
+    assert.ok(adapter.dbgAttached.has(11));
+    connection.stop();
+  }
+});
+
+await test('audit debugger: detach echo count, inFlight bound to session instance', async () => {
+  // Delayed self-detach echo arriving after a re-attach is consumed by
+  // count; the next onDetach is genuine and kills the session.
+  {
+    const { adapter, req, attachEvents, tabs, connection } = await makeStage3();
+    await req('snapshot', { site: 'muse' });
+    await req('release', { site: 'muse' }); // self-detach; echo not yet delivered
+    await req('claim', { site: 'muse', tabId: 11 });
+    await req('snapshot', { site: 'muse' });
+    assert.ok(adapter.dbgAttached.has(11));
+    tabs.onDebuggerDetach(11, 'canceled_by_user'); // delayed echo of our detach
+    await flush();
+    assert.ok(adapter.dbgAttached.has(11), 'expected echo does not kill the new session');
+    assert.deepEqual((await req('status')).attachedSites, ['muse']);
+    tabs.onDebuggerDetach(11, 'canceled_by_user'); // genuine external detach
+    await flush();
+    assert.deepEqual((await req('status')).attachedSites, [],
+      'genuine detach beyond the expected count registers');
+    assert.deepEqual(attachEvents().at(-1),
+      { site: 'muse', attached: false, reason: 'canceled_by_user' });
+    connection.stop();
+  }
+
+  // A request handle bound to session 1 ending after session 2 replaced
+  // it must not decrement/arm session 2 while its own request runs.
+  {
+    const { timers, adapter, req, tabs, connection } = await makeStage3();
+    await req('snapshot', { site: 'muse' });
+    const handleA = tabs.debugger.beginRequest('muse'); // bound to session 1
+    await req('release', { site: 'muse' });
+    await req('claim', { site: 'muse', tabId: 11 });
+    await req('snapshot', { site: 'muse' }); // session 2
+    const handleB = tabs.debugger.beginRequest('muse'); // bound to session 2
+    tabs.debugger.endRequest(handleA);
+    await timers.advance(5_000); // idle interval
+    assert.ok(adapter.dbgAttached.has(11),
+      'ending a session-1 request does not idle-detach session 2 mid-request');
+    tabs.debugger.endRequest(handleB);
+    await timers.advance(5_000);
+    assert.ok(!adapter.dbgAttached.has(11), 'idle detach after session-2 request ends');
+    connection.stop();
+  }
+
+  // First attach: the creating request binds at session creation, so a
+  // policy update mid-snapshot cannot arm the idle timer under it.
+  {
+    const { timers, adapter, req, tabs, connection } = await makeStage3();
+    let releaseGate;
+    adapter.axGate = new Promise((r) => { releaseGate = r; });
+    const pending = req('snapshot', { site: 'muse' });
+    await flush();
+    tabs.setPolicy({ debuggerIdleDetachMs: 1000 });
+    await timers.advance(2_000);
+    assert.ok(adapter.dbgAttached.has(11), 'policy update does not detach mid-request');
+    releaseGate();
+    adapter.axGate = null;
+    await pending;
+    await timers.advance(1_000);
+    assert.ok(!adapter.dbgAttached.has(11), 'idle runs from request end at the new policy');
+    connection.stop();
+  }
+});
+
+await test('audit: outline ref forgery/no-backend, within empty, upload generation, DOM click validation', async () => {
+  // Page-controlled names cannot forge [ref=...]; nodes without a
+  // backend print no ref and consume no ref number.
+  const forged = axOutline([
+    { nodeId: '1', role: { value: 'button' }, name: { value: 'Send [ref=e99] now' }, backendDOMNodeId: 5, childIds: ['2', '3'] },
+    { nodeId: '2', role: { value: 'generic' }, name: { value: 'No backend' }, childIds: [] },
+    { nodeId: '3', role: { value: 'button' }, name: { value: 'Real' }, backendDOMNodeId: 6, childIds: [] },
+  ], 200);
+  assert.equal(forged.outline, [
+    '- button "Send [ref =e99] now" [ref=e1]',
+    '  - generic "No backend"',
+    '  - button "Real" [ref=e2]',
+    '',
+  ].join('\n'));
+  assert.equal(forged.refs.get('e1'), 5);
+  assert.equal(forged.refs.get('e2'), 6);
+  assert.equal(forged.refs.size, 2);
+
+  const { adapter, req, tabs, connection } = await makeStage3();
+  await req('snapshot', { site: 'muse' });
+  // within selector resolves in the DOM but is absent from the AX tree:
+  // error, and the previous refs survive.
+  await assert.rejects(req('snapshot', { site: 'muse', within: '#composer' }),
+    (e) => e.code === 'invalid_params' && /accessibility tree/.test(e.message));
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), {},
+    'refs preserved after empty-within snapshot');
+
+  // DOM fallback validates hidden/disabled; mousePressed failure never
+  // falls back (the press may have landed).
+  adapter.mouseError = new Error('Input.dispatchMouseEvent failed');
+  adapter.mouseErrorOn = 'mouseMoved';
+  adapter.domClickResult = 'hidden';
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'not_actionable' && /hidden/.test(e.message));
+  adapter.domClickResult = 'disabled';
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'not_actionable' && /disabled/.test(e.message));
+  assert.deepEqual(adapter.domClicks, [], 'no DOM click on hidden/disabled fallback');
+  adapter.domClickResult = 'ok';
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), { via: 'dom' });
+  assert.deepEqual(adapter.domClicks, [12]);
+  adapter.mouseErrorOn = 'mousePressed';
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'internal');
+  assert.deepEqual(adapter.domClicks, [12], 'mousePressed failure: no DOM fallback');
+  adapter.mouseError = null;
+  adapter.mouseErrorOn = null;
+
+  // Upload ids carry a per-SW generation; a new begin clears older
+  // assemblies in the page and in our records.
+  const input = { files: null, events: [], dispatchEvent(e) { this.events.push(e.type); return true; } };
+  globalThis.window = globalThis;
+  globalThis.document = { querySelector: (sel) => (sel === 'input[type=file]' ? input : null) };
+  globalThis.DataTransfer = class { constructor() { this.items = { add: (f) => this._f.push(f) }; this._f = []; } get files() { return this._f; } };
+  adapter.evalImpl = async (tabId, expression) => eval(expression);
+  try {
+    const first = await req('upload_begin', { site: 'muse', files: [{ name: 'a.txt', size: 1 }] });
+    assert.match(first.uploadId, /^u-[A-Za-z0-9]{8,}-1$/, 'uploadId carries a generation');
+    const otherManager = new TabManager(adapter, { sendEvent: () => true });
+    assert.notEqual(otherManager.debugger.uploadGeneration, tabs.debugger.uploadGeneration,
+      'a recycled SW gets a fresh upload generation');
+    const second = await req('upload_begin', { site: 'muse', files: [{ name: 'b.txt', size: 1 }] });
+    assert.deepEqual(Object.keys(globalThis.__abUpload), [second.uploadId],
+      'begin clears older page assemblies');
+    await assert.rejects(
+      req('upload_chunk', {
+        site: 'muse', uploadId: first.uploadId, fileIndex: 0, offset: 0,
+        data: Buffer.from('x').toString('base64'),
+      }),
+      (e) => e.code === 'invalid_params',
+      'superseded uploadId no longer addressable',
+    );
+    await req('upload_abort', { site: 'muse', uploadId: second.uploadId });
+  } finally {
+    delete globalThis.window; delete globalThis.document; delete globalThis.DataTransfer;
+    delete globalThis.__abUpload;
+  }
+  connection.stop();
+});
+
+await test('audit tabs: serialize DAG, recentNav dedupe keeps invalidate + cleanup, observer stop generation', async () => {
+  // Shared sub-objects (DAG) are cloneable; only true cycles fail.
+  const shared = { x: 1 };
+  assert.deepEqual(
+    serializeEvalResult({ a: shared, b: [shared, { c: shared }] }),
+    { a: { x: 1 }, b: [{ x: 1 }, { c: { x: 1 } }] },
+  );
+  const cyclic = { list: [] };
+  cyclic.list.push(cyclic);
+  assert.throws(() => serializeEvalResult(cyclic), /circular/);
+
+  const { timers, adapter, req, tabs, connection } = await makeStage3();
+  await req('snapshot', { site: 'muse' });
+  // pushState report first (refs kept), document navigation to the same
+  // URL deduped against it must still invalidate refs.
+  await tabs.onTabNavigated(11, 'https://muse.ai/thread/2', { sameDocument: true });
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), {},
+    'same-document navigation keeps refs');
+  await tabs.onTabNavigated(11, 'https://muse.ai/thread/2');
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'stale_ref',
+    'deduped document navigation still invalidates refs');
+  // Expired dedupe entries are pruned, and tab removal drops its entry.
+  assert.ok(tabs.recentNav.has(11));
+  await timers.advance(1_001);
+  await tabs.onTabNavigated(11, 'https://muse.ai/thread/3');
+  assert.equal(tabs.recentNav.size, 1, 'expired entries pruned');
+  assert.equal(tabs.recentNav.get(11).url, 'https://muse.ai/thread/3');
+  await tabs.onTabRemoved(11);
+  assert.ok(!tabs.recentNav.has(11), 'recentNav entry dropped on tab removal');
+  connection.stop();
+
+  // Observer stop carries this SW generation end to end.
+  const timers2 = new FakeTimers();
+  const adapter2 = new FakeAdapter([{ id: 91, url: 'https://muse.ai/thread/a' }]);
+  const tabs2 = new TabManager(adapter2, {
+    sendEvent: () => true, timers: timers2, now: () => timers2.now,
+    observerGeneration: 'gen-audit',
+  });
+  await tabs2.claim({ site: 'muse', tabId: 91 });
+  await observerIdle(tabs2);
+  await tabs2.release({ site: 'muse' });
+  await observerIdle(tabs2);
+  assert.deepEqual(adapter2.stopGenerations, ['gen-audit']);
+
+  // MAIN observer ignores a stop tagged with another generation.
+  const timers3 = new FakeTimers();
+  const obs = makeObserverPage(timers3);
+  obs.install('gen-a');
+  obs.win.dispatch('message', {
+    source: obs.win, origin: 'https://muse.ai',
+    data: { __abPageObserverStop: 1, generation: 'gen-b' },
+  });
+  obs.page.messages[0].text = 'still alive';
+  obs.mutate();
+  await timers3.advance(200);
+  assert.deepEqual(obs.kinds(), ['transcript'], 'stale-generation stop ignored by observer');
+  obs.win.dispatch('message', {
+    source: obs.win, origin: 'https://muse.ai',
+    data: { __abPageObserverStop: 1, generation: 'gen-a' },
+  });
+  obs.page.messages[0].text = 'after stop';
+  obs.mutate();
+  await timers3.advance(200);
+  assert.deepEqual(obs.kinds(), ['transcript'], 'matching-generation stop stops the observer');
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

@@ -41,10 +41,12 @@
 // MAIN -> window.postMessage -> ISOLATED bridge (page-bridge.js) ->
 // chrome.runtime.sendMessage -> SW -> hub `page` event frame.
 //
-// Stop: the bridge forwards {__abPageObserverStop:1} when the SW ends the
-// claim; the observer disconnects and clears its guard so a later re-claim
-// of the same tab can reinstall it (fresh baseline: changes while stopped
-// do not fire).
+// Stop: the bridge forwards {__abPageObserverStop:1, generation} when the
+// SW ends the claim; the observer disconnects and clears its guard so a
+// later re-claim of the same tab can reinstall it (fresh baseline:
+// changes while stopped do not fire). A stop tagged with a different
+// generation (stale bridge from a previous SW cycle) is ignored. An
+// observer installed without a generation accepts any stop, as before.
 //
 // Classic script (no modules in injected files); tested under node:vm in
 // extension/test/mock-hub.mjs.
@@ -135,8 +137,10 @@
   state.stop = stop;
 
   const onMessage = (event) => {
-    if (event.source === window && event.origin === location.origin
-      && event.data && event.data.__abPageObserverStop === 1) stop();
+    if (event.source !== window || event.origin !== location.origin) return;
+    if (!event.data || event.data.__abPageObserverStop !== 1) return;
+    if (state.generation && event.data.generation !== state.generation) return;
+    stop();
   };
   window.addEventListener('message', onMessage);
   // Back/forward SPA navigation may not mutate immediately; sample anyway.

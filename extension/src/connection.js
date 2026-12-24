@@ -16,7 +16,17 @@ import {
   validBrowserId,
 } from './protocol.js';
 
+// Armed the moment createSocket returns: a half-open socket that never
+// fires onopen/onclose must not wedge the connection in `connecting`
+// (alarms would see that state and do nothing forever).
 const HANDSHAKE_TIMEOUT_MS = 5_000;
+// After pair_result / unauthorized we wait for the hub's close before the
+// immediate reconnect (frame order vs pair_ack), but not forever: if the
+// close frame is lost, this grace timer runs the reconnect path itself.
+const CLOSE_GRACE_MS = 5_000;
+// A hub asking for a longer ping interval than this would let a half-open
+// socket (and the MV3 SW idle timer) go unnoticed too long; clamp it.
+const MAX_PING_INTERVAL_MS = 25_000;
 // proto_mismatch / duplicate_browser: stop fast retry and fall back to the
 // alarms cadence (protocol §2.5). unauthorized instead clears the token and
 // returns to the pairing flow (§2.1).
@@ -35,6 +45,11 @@ export class HubConnection {
   //   getConfig: async () => ({ hubUrl, token?, browserId?, pairedHost?, browserKind?, paused? })
   //   savePairing: async ({ token, browserId, hubUrl, pairedHost }) => void  // pair_result landed
   //   clearPairing: async () => void  // token revoked/invalid/address changed: back to pairing
+  //   loadRetryState: async () => ({ retryNotBefore, state, detail } | null)
+  //   saveRetryState: async (state | null) => void
+  //     Retry waits (pair rejection, slow retry, superseded) persist across
+  //     SW recycling: a cold-started SW woken by the 1-minute alarm must
+  //     not punch through a 5-minute wait just because its timers died.
   //   onDisconnected: () => void      // socket dropped: abort page-side upload assemblies
   //   createSocket: (url) => WebSocket-like { send, close, onopen, onmessage, onclose, onerror }
   //   handlers: { method: async (params) => result }
@@ -49,6 +64,8 @@ export class HubConnection {
     this.savePairing = opts.savePairing || (async () => {});
     this.savePairRequestId = opts.savePairRequestId || (async () => {});
     this.clearPairing = opts.clearPairing || (async () => {});
+    this.loadRetryState = opts.loadRetryState || (async () => null);
+    this.saveRetryState = opts.saveRetryState || (async () => {});
     this.randomId = opts.randomId || (() => globalThis.crypto?.randomUUID?.() || `r-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`);
     this.createSocket = opts.createSocket;
     this.handlers = opts.handlers || {};
@@ -69,6 +86,17 @@ export class HubConnection {
     this.reconnectTimer = null;
     this.handshakeTimer = null;
     this.watchdogTimer = null;
+    this.closeTimer = null;
+    this.connecting = null;
+    this.ensuring = null;
+    // Persisted retry wait (see loadRetryState): epoch ms before which no
+    // connect attempt may start, plus the state/detail to report meanwhile.
+    this.retryNotBefore = null;
+    this.retryState = null;
+    this.retryDetail = '';
+    this.retryLoaded = false;
+    this.retryLoadPromise = null;
+    this.retryPersistChain = Promise.resolve();
     this.pingIntervalMs = 20_000;
     this.stopped = false;
     this.generation = 0; // invalidates callbacks from replaced sockets
@@ -84,34 +112,151 @@ export class HubConnection {
     this.onState(this.status());
   }
 
+  // Retry waits persist (storage.local via background glue) so neither the
+  // 1-minute alarm nor an SW recycle can punch through them. Writes are
+  // serialised on a chain: a slow save must not land after a later clear
+  // (restart / successful hello) and resurrect an old wait.
+  persistRetryState() {
+    const snapshot = this.retryNotBefore != null
+      ? { retryNotBefore: this.retryNotBefore, state: this.retryState, detail: this.retryDetail }
+      : null;
+    this.retryPersistChain = this.retryPersistChain
+      .then(() => this.saveRetryState(snapshot))
+      .catch((e) => this.log(`retry 状态保存失败：${truncateMessage(e?.message || e)}`));
+    return this.retryPersistChain;
+  }
+
+  setRetryWait(notBefore, state, detail) {
+    this.retryNotBefore = notBefore;
+    this.retryState = state;
+    this.retryDetail = detail;
+    this.persistRetryState();
+  }
+
+  clearRetryWait(force = false) {
+    // force: persist the clear even when this lifetime never loaded a
+    // wait (restart before first ensure, expired leftover in storage),
+    // or the stored wait would resurrect on the next SW recycle.
+    if (!force && this.retryNotBefore == null && this.retryState == null) return;
+    this.retryNotBefore = null;
+    this.retryState = null;
+    this.retryDetail = '';
+    this.supersededAt = null;
+    this.persistRetryState();
+  }
+
+  async loadRetryWait(gen) {
+    if (this.retryLoaded) return;
+    if (this.retryLoadPromise) return this.retryLoadPromise;
+    this.retryLoadPromise = (async () => {
+      let saved = null;
+      try {
+        saved = await this.loadRetryState();
+      } catch (e) {
+        this.log(`retry 状态读取失败：${truncateMessage(e?.message || e)}`);
+      }
+      // A restart during the load already cleared the wait on purpose;
+      // the stale snapshot must not re-apply it.
+      if (gen !== this.generation || this.retryLoaded) return;
+      this.retryLoaded = true;
+      const notBefore = Number(saved?.retryNotBefore);
+      if (Number.isFinite(notBefore) && notBefore > this.now()) {
+        this.retryNotBefore = notBefore;
+        this.retryState = saved.state === 'superseded' ? 'superseded' : 'waiting';
+        this.retryDetail = typeof saved.detail === 'string' ? saved.detail : '';
+        if (this.retryState === 'superseded') {
+          this.supersededAt = notBefore - SUPERSEDED_RETRY_MS;
+        }
+      } else if (saved) {
+        this.clearRetryWait(true); // expired leftover: drop it from storage
+      }
+    })().finally(() => { this.retryLoadPromise = null; });
+    return this.retryLoadPromise;
+  }
+
+  armReconnectTimer(delayMs) {
+    this.clearTimer('reconnectTimer');
+    this.reconnectTimer = this.timers.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) return;
+      if (this.retryNotBefore != null && this.now() < this.retryNotBefore) {
+        // Clock/timer skew (or a manual clock in tests): wait the rest.
+        this.armReconnectTimer(this.retryNotBefore - this.now());
+        return;
+      }
+      this.clearRetryWait();
+      if (this.state === 'waiting' || this.state === 'superseded') this.setState('idle');
+      this.ensureConnected();
+    }, Math.max(0, delayMs));
+  }
+
   // Idempotent: safe to call from SW start, alarms, options changes.
+  // Alarms in particular must respect an in-progress retry wait instead
+  // of clearing its timer and connecting immediately.
   async ensureConnected() {
     if (this.stopped) return;
-    if (this.state === 'connecting' || this.state === 'handshaking' || this.state === 'pairing' || this.state === 'connected') return;
-    if (this.state === 'superseded') {
-      // Another connection owns this browserId; only retry once it has had
-      // ample time to disappear (alarms wake us every minute).
-      if (this.supersededAt == null || this.now() - this.supersededAt < SUPERSEDED_RETRY_MS) return;
-      this.supersededAt = null;
-      this.setState('idle');
+    if (this.ensuring) return this.ensuring;
+    const gen = this.generation;
+    const run = (async () => {
+      await this.loadRetryWait(gen);
+      if (this.stopped || gen !== this.generation) return;
+      // A socket exists: connecting/handshaking/pairing/connected, or a
+      // refusal whose close we are still waiting on. Never stack a second
+      // connect on top of it (the timeouts below unwedge a dead socket).
+      if (this.socket) return;
+      if (this.reconnectNow || this.clearingPairing) return;
+      if (this.retryNotBefore != null && this.now() < this.retryNotBefore) {
+        this.setState(this.retryState || 'waiting', this.retryDetail || this.detail);
+        if (this.reconnectTimer == null) {
+          this.armReconnectTimer(this.retryNotBefore - this.now());
+        }
+        return;
+      }
+      if (this.retryNotBefore != null) {
+        this.clearRetryWait();
+        this.clearTimer('reconnectTimer');
+      }
+      if (this.state === 'waiting' || this.state === 'superseded') this.setState('idle');
+      if (this.connecting) return this.connecting;
+      const connecting = this.connect(gen);
+      this.connecting = connecting;
+      try {
+        await connecting;
+      } finally {
+        if (this.connecting === connecting) this.connecting = null;
+      }
+    })();
+    this.ensuring = run;
+    try {
+      await run;
+    } finally {
+      if (this.ensuring === run) this.ensuring = null;
     }
-    if (this.connecting) return this.connecting;
-    this.clearTimer('reconnectTimer');
-    this.connecting = this.connect().finally(() => { this.connecting = null; });
-    await this.connecting;
   }
 
   // Config changed (options page): drop everything and reconnect fresh.
+  // Explicit user action, so it also clears any persisted retry wait.
+  // An in-flight connect() from before the restart must not win: the
+  // generation bump makes it abort at its next await, and clearing
+  // ensuring/connecting lets this restart start its own connect instead
+  // of awaiting (and being satisfied by) the stale one.
   async restart() {
     this.generation += 1;
     this.attempt = 0;
     this.slowRetry = false;
     this.pairRetryMs = null;
     this.reconnectNow = false;
+    this.pairingWrite = null;
+    this.clearingPairing = null;
     this.supersededAt = null;
+    this.ensuring = null;
+    this.connecting = null;
+    this.retryLoaded = true;
+    this.clearRetryWait(true);
     this.clearTimer('reconnectTimer');
     this.clearTimer('handshakeTimer');
     this.clearTimer('watchdogTimer');
+    this.clearTimer('closeTimer');
     const socket = this.socket;
     this.socket = null;
     this.welcome = null;
@@ -120,15 +265,19 @@ export class HubConnection {
       try { this.onDisconnected(); } catch { /* cleanup only */ }
     }
     this.setState('idle');
+    await this.retryPersistChain.catch(() => {});
     await this.ensureConnected();
   }
 
   stop() {
     this.stopped = true;
     this.generation += 1;
+    this.ensuring = null;
+    this.connecting = null;
     this.clearTimer('reconnectTimer');
     this.clearTimer('handshakeTimer');
     this.clearTimer('watchdogTimer');
+    this.clearTimer('closeTimer');
     if (this.socket) {
       try { this.socket.close(1000, 'stopped'); } catch { /* ignore */ }
       this.socket = null;
@@ -136,51 +285,78 @@ export class HubConnection {
     this.setState('idle');
   }
 
-  async connect() {
-    const config = await this.getConfig();
-    if (this.stopped) return;
-    if (!config || config.paused) {
-      this.setState('unpaired', '已断开配对：在选项页点「重新配对」');
-      return;
-    }
-    // Paired (stored token + hub-assigned browserId + pairedHost matching the
-    // current address) -> hello; otherwise the auto-pair flow: pair_request
-    // and wait for the console to confirm (§2.1). A token is only valid for
-    // the host:port it was paired with (§10): changing the hub address means
-    // disconnecting from the old hub, clearing the old pairing and asking the
-    // new address afresh — never hello-ing the old token to a new host. A
-    // token without a usable browserId (old link flow) or without pairedHost
-    // (paired before this binding existed) is likewise dropped and re-paired.
-    const host = hostOfHubUrl(config.hubUrl);
-    this.currentHubUrl = config.hubUrl;
-    this.pairing = !(config.token && validBrowserId(config.browserId)
-      && config.pairedHost && host && config.pairedHost === host);
-    if (this.pairing && config.token) {
-      if (config.pairedHost && host && config.pairedHost !== host) {
-        this.log(`hub 地址已变更（${config.pairedHost} -> ${host}），清除旧配对后向新地址重新配对`);
-      }
-      await this.clearPairing();
-    }
-    const gen = ++this.generation;
-    this.setState('connecting', config.hubUrl);
+  // startGen is the generation ensureConnected captured: a restart/stop
+  // during any await below bumps it, and this stale connect must abort
+  // instead of creating a socket with the old config over the new one.
+  // Any exception (getConfig, clearPairing, createSocket) schedules a
+  // backoff reconnect instead of wedging in idle/connecting with an
+  // unhandled rejection on the alarm path.
+  async connect(startGen) {
+    const stale = () => this.stopped || startGen !== this.generation;
+    let config;
+    let gen;
     let socket;
     try {
-      socket = this.createSocket(config.hubUrl);
+      config = await this.getConfig();
+      if (stale()) return;
+      if (!config || config.paused) {
+        this.setState('unpaired', '已断开配对：在选项页点「重新配对」');
+        return;
+      }
+      // Paired (stored token + hub-assigned browserId + pairedHost matching the
+      // current address) -> hello; otherwise the auto-pair flow: pair_request
+      // and wait for the console to confirm (§2.1). A token is only valid for
+      // the host:port it was paired with (§10): changing the hub address means
+      // disconnecting from the old hub, clearing the old pairing and asking the
+      // new address afresh — never hello-ing the old token to a new host. A
+      // token without a usable browserId (old link flow) or without pairedHost
+      // (paired before this binding existed) is likewise dropped and re-paired.
+      const host = hostOfHubUrl(config.hubUrl);
+      this.currentHubUrl = config.hubUrl;
+      this.pairing = !(config.token && validBrowserId(config.browserId)
+        && config.pairedHost && host && config.pairedHost === host);
+      if (this.pairing && config.token) {
+        if (config.pairedHost && host && config.pairedHost !== host) {
+          this.log(`hub 地址已变更（${config.pairedHost} -> ${host}），清除旧配对后向新地址重新配对`);
+        }
+        await this.clearPairing();
+        if (stale()) return;
+      }
+      gen = ++this.generation;
+      this.setState('connecting', config.hubUrl);
+      try {
+        socket = this.createSocket(config.hubUrl);
+      } catch (e) {
+        this.scheduleReconnect(`无法创建连接：${truncateMessage(e?.message || e)}`);
+        return;
+      }
     } catch (e) {
-      this.scheduleReconnect(`无法创建连接：${truncateMessage(e.message)}`);
+      if (!stale()) {
+        this.scheduleReconnect(`连接失败：${truncateMessage(e?.message || e)}`);
+      }
       return;
     }
     this.socket = socket;
+    // Arm the connect+handshake deadline immediately, not in onopen: a
+    // half-open socket that never opens (or never closes) times out here
+    // and schedules its own reconnect without depending on onclose.
+    this.clearTimer('handshakeTimer');
+    this.handshakeTimer = this.timers.setTimeout(() => {
+      this.handshakeTimer = null;
+      this.log('连接/握手超时，断开重连');
+      this.failConnection(gen, socket, '连接/握手超时，稍后重连');
+    }, HANDSHAKE_TIMEOUT_MS);
 
     socket.onopen = () => {
-      if (gen !== this.generation) return;
+      if (gen !== this.generation || this.socket !== socket) return;
       this.setState('handshaking');
+      let sent;
       if (this.pairing) {
         // Persisted across SW recycles/reconnects: the hub rebinds the same
         // pending card instead of replacing it under the console.
         this.pairRequestId = config.pairRequestId || this.randomId();
         if (!config.pairRequestId) this.savePairRequestId(this.pairRequestId).catch(() => {});
-        this.sendRaw({
+        sent = this.sendRaw({
           id: 'x-0',
           method: 'pair_request',
           params: {
@@ -189,9 +365,9 @@ export class HubConnection {
             protoVersion: PROTO_VERSION,
             requestId: this.pairRequestId,
           },
-        });
+        }, { socket, gen });
       } else {
-        this.sendRaw({
+        sent = this.sendRaw({
           id: 'x-0',
           method: 'hello',
           params: {
@@ -200,19 +376,15 @@ export class HubConnection {
             protoVersion: PROTO_VERSION,
             token: config.token,
           },
-        });
+        }, { socket, gen });
       }
-      this.handshakeTimer = this.timers.setTimeout(() => {
-        if (gen !== this.generation) return;
-        this.log('握手超时，断开重连');
-        try { socket.close(1000, 'handshake timeout'); } catch { /* ignore */ }
-      }, HANDSHAKE_TIMEOUT_MS);
+      if (!sent) this.failConnection(gen, socket, '握手帧发送失败，稍后重连');
     };
 
     socket.onmessage = (event) => {
-      if (gen !== this.generation) return;
+      if (gen !== this.generation || this.socket !== socket) return;
       const text = typeof event.data === 'string' ? event.data : String(event.data ?? '');
-      this.onFrame(text, gen);
+      this.onFrame(text, gen, socket);
     };
 
     socket.onerror = () => {
@@ -220,11 +392,12 @@ export class HubConnection {
     };
 
     socket.onclose = (event) => {
-      if (gen !== this.generation) return;
+      if (gen !== this.generation || this.socket !== socket) return;
       this.socket = null;
       this.welcome = null;
       this.clearTimer('handshakeTimer');
       this.clearTimer('watchdogTimer');
+      this.clearTimer('closeTimer');
       // Page-side upload assemblies cannot outlive the connection that was
       // feeding them (§4): abort locally instead of leaving up to 64 MiB in
       // the page until expiry/navigation.
@@ -232,34 +405,32 @@ export class HubConnection {
       if (this.stopped) return;
       if (event && event.code === 4001) {
         // Same browserId + same token reconnected elsewhere (protocol §2.6):
-        // the newer connection owns the claim; do not fight it.
+        // the newer connection owns the claim; do not fight it. The wait
+        // persists, so an SW recycle + alarm cannot fight it either.
         this.supersededAt = this.now();
-        this.setState('superseded', '已被同一浏览器的新连接取代');
+        this.scheduleReconnect(
+          '已被同一浏览器的新连接取代', SUPERSEDED_RETRY_MS,
+          { state: 'superseded', countAttempt: false },
+        );
         return;
       }
       if (this.reconnectNow) {
-        // pair_result saved (or token cleared after revoke): reconnect at once
-        // so the hello / fresh pair_request goes out without a backoff wait.
-        // The hub closes right after pair_result, possibly before the storage
-        // write lands: wait for it, or getConfig would re-read the old state.
-        this.reconnectNow = false;
-        this.attempt = 0;
-        const write = this.pairingWrite;
-        this.pairingWrite = null;
-        const go = () => { if (!this.stopped) { this.setState('idle'); this.ensureConnected(); } };
-        if (write) write.catch(() => {}).finally(go);
-        else go();
+        this.runReconnectNow(gen);
         return;
       }
       if (event && event.code === 4003 && !this.pairing) {
         // Token revoked while connected: drop it and fall back to pairing.
+        // ensureConnected stays out while the clear is in flight, or it
+        // would hello the revoked token again.
         this.log('令牌已被 hub 吊销，清除后重新配对');
-        this.clearPairing().catch(() => {}).finally(() => {
-          if (this.stopped) return;
+        const clearing = this.clearPairing().catch(() => {}).finally(() => {
+          if (this.clearingPairing === clearing) this.clearingPairing = null;
+          if (this.stopped || gen !== this.generation) return;
           this.attempt = 0;
           this.setState('idle');
           this.ensureConnected();
         });
+        this.clearingPairing = clearing;
         return;
       }
       if (this.pairing && event && (event.code === 4006 || event.code === 4007) && !this.pairRetryMs) {
@@ -273,31 +444,93 @@ export class HubConnection {
         const detail = this.detail;
         const delay = this.pairRetryMs;
         this.pairRetryMs = null;
-        this.setState('waiting', detail);
         this.scheduleReconnect(detail, delay);
         return;
       }
       if (this.slowRetry) {
-        const detail = this.detail;
-        this.setState(this.slowState || 'waiting', detail);
-        this.scheduleReconnect(detail, SLOW_RETRY_MS);
+        this.slowRetry = false;
+        this.scheduleReconnect(this.detail, SLOW_RETRY_MS);
         return;
       }
       this.scheduleReconnect('与 hub 的连接已断开');
     };
   }
 
-  scheduleReconnect(detail, delayMs) {
+  scheduleReconnect(detail, delayMs, { state = 'waiting', countAttempt = true } = {}) {
     if (this.stopped) return;
     const delay = delayMs ?? backoffMs(this.attempt, this.random);
-    this.attempt += 1;
-    this.setState('waiting', detail);
-    this.clearTimer('reconnectTimer');
-    this.reconnectTimer = this.timers.setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.state === 'waiting') this.setState('idle');
+    if (countAttempt) this.attempt += 1;
+    this.setState(state, detail);
+    // Persist the deadline, not just the timer: the timer dies with the
+    // SW, the deadline must not (alarm wakeups respect it, see ensure).
+    this.setRetryWait(this.now() + delay, state, detail);
+    this.armReconnectTimer(delay);
+  }
+
+  // Tear down a socket we have given up on (connect/handshake/watchdog/
+  // pairing timeout, refusal) and schedule the retry ourselves. Never
+  // wait for onclose: a half-open socket may never deliver it, and the
+  // generation bump makes a late onclose/onmessage from it a no-op.
+  failConnection(gen, socket, detail, delayMs, opts) {
+    if (this.stopped || gen !== this.generation || this.socket !== socket) return false;
+    this.generation += 1;
+    this.clearTimer('handshakeTimer');
+    this.clearTimer('watchdogTimer');
+    this.clearTimer('closeTimer');
+    this.socket = null;
+    this.welcome = null;
+    try { this.onDisconnected(); } catch { /* cleanup only */ }
+    try { socket.close(1000, 'reconnecting'); } catch { /* already gone */ }
+    this.scheduleReconnect(detail, delayMs, opts);
+    return true;
+  }
+
+  // pair_result saved (or token cleared after unauthorized): reconnect at
+  // once so the hello / fresh pair_request goes out without a backoff
+  // wait. The hub closes right after pair_result, possibly before the
+  // storage write lands: wait for the write, or getConfig would re-read
+  // the old state. A restart meanwhile (generation moved) cancels this.
+  runReconnectNow(gen) {
+    this.reconnectNow = false;
+    this.attempt = 0;
+    const write = this.pairingWrite;
+    this.pairingWrite = null;
+    const go = () => {
+      if (this.stopped || gen !== this.generation) return;
+      this.setState('idle');
       this.ensureConnected();
-    }, delay);
+    };
+    if (write) write.catch(() => {}).finally(go);
+    else go();
+  }
+
+  // We closed our side and are waiting for the hub's close before the
+  // immediate reconnect (pair_ack frame order). If that close never
+  // arrives, run the reconnect path after a grace period instead of
+  // wedging in `waiting` with a dead socket ensureConnected skips over.
+  armCloseGrace(gen, socket) {
+    this.clearTimer('closeTimer');
+    this.closeTimer = this.timers.setTimeout(() => {
+      this.closeTimer = null;
+      if (this.stopped || gen !== this.generation || this.socket !== socket) return;
+      this.log('hub 未关闭连接，宽限期后自行重连');
+      this.generation += 1;
+      const nextGen = this.generation;
+      this.clearTimer('handshakeTimer');
+      this.clearTimer('watchdogTimer');
+      this.socket = null;
+      this.welcome = null;
+      try { this.onDisconnected(); } catch { /* cleanup only */ }
+      try { socket.close(1000, 'close grace expired'); } catch { /* ignore */ }
+      if (this.reconnectNow) this.runReconnectNow(nextGen);
+      else if (this.pairRetryMs) {
+        const delay = this.pairRetryMs;
+        this.pairRetryMs = null;
+        this.scheduleReconnect(this.detail, delay);
+      } else {
+        this.scheduleReconnect('与 hub 的连接已断开');
+      }
+    }, CLOSE_GRACE_MS);
   }
 
   clearTimer(name) {
@@ -307,8 +540,13 @@ export class HubConnection {
     }
   }
 
-  sendRaw(frame) {
-    if (!this.socket) return false;
+  // target {socket, gen} pins a frame to the connection that prompted it:
+  // a late dispatch response / pair_ack must never leak onto a newer
+  // socket that happens to be current when the async work finishes.
+  sendRaw(frame, target = null) {
+    const socket = target?.socket || this.socket;
+    if (!socket) return false;
+    if (target && (this.socket !== socket || this.generation !== target.gen)) return false;
     const text = JSON.stringify(frame);
     if (byteLength(text) > MAX_OUTBOUND_BYTES) {
       if (frame.id && frame.ok !== undefined) {
@@ -317,13 +555,13 @@ export class HubConnection {
           id: frame.id,
           ok: false,
           error: { code: 'too_large', message: 'response exceeds 16 MiB frame cap' },
-        });
+        }, target);
       }
       this.log(`丢弃超限事件帧 ${frame.event || ''}`);
       return false;
     }
     try {
-      this.socket.send(text);
+      socket.send(text);
       return true;
     } catch {
       return false;
@@ -335,25 +573,26 @@ export class HubConnection {
     return this.sendRaw({ event, params });
   }
 
-  armWatchdog(gen) {
+  armWatchdog(gen, socket) {
     this.clearTimer('watchdogTimer');
     this.watchdogTimer = this.timers.setTimeout(() => {
-      if (gen !== this.generation) return;
+      this.watchdogTimer = null;
       this.log('3×pingInterval 未收到 ping，主动断开重连');
-      if (this.socket) {
-        try { this.socket.close(1000, 'ping timeout'); } catch { /* ignore */ }
-      }
+      // Directly schedule the reconnect: a half-open socket's onclose
+      // may never arrive to do it for us.
+      this.failConnection(gen, socket, '与 hub 的连接已断开（ping 超时）');
     }, this.pingIntervalMs * 3);
   }
 
-  onFrame(text, gen) {
+  onFrame(text, gen, socket) {
+    const target = { socket, gen };
     if (byteLength(text) > MAX_INBOUND_BYTES) {
       // Oversized hub -> extension frame: answer too_large if it looks like a
       // request, never disconnect (protocol §1).
       let id = null;
       try { id = JSON.parse(text).id; } catch { /* unparseable */ }
       if (typeof id === 'string') {
-        this.sendRaw({ id, ok: false, error: { code: 'too_large', message: 'frame exceeds 1 MiB cap' } });
+        this.sendRaw({ id, ok: false, error: { code: 'too_large', message: 'frame exceeds 1 MiB cap' } }, target);
       } else {
         this.log('丢弃超限帧');
       }
@@ -370,18 +609,18 @@ export class HubConnection {
 
     // Response to our hello / pair_request (the only extension-initiated requests).
     if (frame.id === 'x-0' && frame.ok !== undefined) {
-      if (this.pairing) this.onPairResponse(frame, gen);
-      else this.onHelloResponse(frame, gen);
+      if (this.pairing) this.onPairResponse(frame, gen, socket);
+      else this.onHelloResponse(frame, gen, socket);
       return;
     }
     if (typeof frame.event === 'string') {
       if (frame.event === 'pair_result' || frame.event === 'pair_rejected') {
-        this.onPairEvent(frame, gen);
+        this.onPairEvent(frame, gen, socket);
         return;
       }
       if (frame.event === 'ping') {
-        this.sendRaw({ event: 'pong', params: {} });
-        if (this.state === 'connected') this.armWatchdog(gen);
+        this.sendRaw({ event: 'pong', params: {} }, target);
+        if (this.state === 'connected') this.armWatchdog(gen, socket);
       } else {
         this.log(`忽略未知 hub 事件 ${frame.event}`);
       }
@@ -394,11 +633,11 @@ export class HubConnection {
         this.log(`握手未完成，丢弃 hub 请求 ${frame.method}`);
         return;
       }
-      this.dispatch(frame);
+      this.dispatch(frame, gen, socket);
     }
   }
 
-  onHelloResponse(frame, gen) {
+  onHelloResponse(frame, gen, socket) {
     this.clearTimer('handshakeTimer');
     if (frame.ok) {
       this.welcome = frame.result || {};
@@ -406,22 +645,26 @@ export class HubConnection {
       if (typeof negotiated === 'number' && (negotiated < 1 || negotiated > PROTO_VERSION)) {
         // Hub claims a negotiated version we cannot speak: same handling as
         // an explicit proto_mismatch refusal (slow retry, no fast loop).
+        // Schedule it ourselves; do not depend on the hub's close arriving.
         this.log(`welcome.protoVersion=${negotiated} 超出支持范围，断开慢重试`);
-        this.slowRetry = true;
-        this.slowState = 'waiting';
-        this.setState('waiting', '协议版本不兼容，请更新扩展或 hub');
-        if (this.socket) {
-          try { this.socket.close(1000, 'proto mismatch'); } catch { /* ignore */ }
-        }
+        this.welcome = null;
+        this.failConnection(gen, socket, '协议版本不兼容，请更新扩展或 hub', SLOW_RETRY_MS);
         return;
       }
       const ping = this.welcome.pingIntervalMs;
-      this.pingIntervalMs = Number.isFinite(ping) && ping >= 1000 ? ping : 20_000;
+      this.pingIntervalMs = Number.isFinite(ping) && ping >= 1000
+        ? Math.min(ping, MAX_PING_INTERVAL_MS)
+        : 20_000;
       this.attempt = 0;
       this.slowRetry = false;
+      this.clearRetryWait();
       this.setState('connected', this.welcome.hubVersion ? `hub ${this.welcome.hubVersion}` : '');
-      this.armWatchdog(gen);
-      this.onConnected(this.welcome);
+      this.armWatchdog(gen, socket);
+      try {
+        this.onConnected(this.welcome);
+      } catch (e) {
+        this.log(`onConnected 失败：${truncateMessage(e?.message || e)}`);
+      }
       return;
     }
     const code = frame.error?.code || 'internal';
@@ -429,25 +672,23 @@ export class HubConnection {
     this.log(`hello 被拒绝：${code} ${message}`);
     if (code === 'unauthorized') {
       // Token invalid/revoked/bound elsewhere: clear it and go back to the
-      // pairing flow; the console confirms the new token (§2.1).
+      // pairing flow; the console confirms the new token (§2.1). Wait for
+      // the hub's close (grace-timed) before the immediate reconnect.
       this.reconnectNow = true;
       this.setState('waiting', '令牌无效，正在重新配对…');
       this.pairingWrite = this.clearPairing().catch(() => {});
+      try { socket.close(1000, 'hello refused'); } catch { /* ignore */ }
+      this.armCloseGrace(gen, socket);
     } else if (SLOW_RETRY_CODES.has(code)) {
-      this.slowRetry = true;
-      this.slowState = 'waiting';
-      this.setState('waiting', message);
-    }
-    // Hub disconnects after a refused hello; onclose schedules the retry.
-    // If it does not, close ourselves so the retry path still runs.
-    if (this.socket) {
-      try { this.socket.close(1000, 'hello refused'); } catch { /* ignore */ }
+      this.failConnection(gen, socket, message, SLOW_RETRY_MS);
+    } else {
+      this.failConnection(gen, socket, message);
     }
   }
 
   // pair_request ack/refusal. Ack = pending on the hub console; the decision
   // arrives later as a pair_result / pair_rejected event on this connection.
-  onPairResponse(frame, gen) {
+  onPairResponse(frame, gen, socket) {
     this.clearTimer('handshakeTimer');
     if (frame.ok && frame.result?.pending) {
       const name = frame.result.suggestedName || '';
@@ -455,27 +696,22 @@ export class HubConnection {
       const expires = Number(frame.result.expiresInMs);
       const waitMs = Number.isFinite(expires) && expires > 0 ? expires + 5_000 : 10 * 60_000;
       this.handshakeTimer = this.timers.setTimeout(() => {
-        if (gen !== this.generation) return;
+        this.handshakeTimer = null;
         this.log('配对确认超时，断开后重新请求');
-        this.pairRetryMs = PAIR_RETRY_MS;
-        if (this.socket) {
-          try { this.socket.close(1000, 'pair timeout'); } catch { /* ignore */ }
-        }
+        this.failConnection(gen, socket, '配对确认超时，稍后自动重新请求', PAIR_RETRY_MS);
       }, waitMs);
       return;
     }
     const code = frame.error?.code || 'internal';
     const message = truncateMessage(frame.error?.message || code);
     this.log(`pair_request 被拒绝：${code} ${message}`);
-    this.pairRetryMs = code === 'proto_mismatch' ? SLOW_RETRY_MS : PAIR_RETRY_MS;
-    this.setState('waiting', code === 'pair_rate_limited' ? '配对请求过于频繁，稍后自动重试' : message);
-    if (this.socket) {
-      try { this.socket.close(1000, 'pair refused'); } catch { /* ignore */ }
-    }
+    const delay = code === 'proto_mismatch' ? SLOW_RETRY_MS : PAIR_RETRY_MS;
+    const detail = code === 'pair_rate_limited' ? '配对请求过于频繁，稍后自动重试' : message;
+    this.failConnection(gen, socket, detail, delay);
   }
 
-  async onPairEvent(frame, gen) {
-    if (!this.pairing) return;
+  async onPairEvent(frame, gen, socket) {
+    if (!this.pairing || gen !== this.generation || this.socket !== socket) return;
     const params = frame.params || {};
     if (params.requestId && this.pairRequestId && params.requestId !== this.pairRequestId) return;
     this.clearTimer('handshakeTimer');
@@ -497,33 +733,49 @@ export class HubConnection {
         });
       })();
       const saved = await this.pairingWrite.then(() => true, () => false);
+      // A restart/replacement during the storage write owns the current
+      // socket now: acking or closing it from this stale pairing would
+      // corrupt the new connection.
+      if (gen !== this.generation || this.socket !== socket) return;
       if (saved) {
         // pair_ack (§2.1): only now does the hub count the token delivered;
         // without it the hub rolls the token back instead of leaving an
         // orphan bound to this name. Sent before our own close below, so
         // frame order on the socket guarantees the hub sees it first.
-        this.sendRaw({ event: 'pair_ack', params: { requestId: params.requestId || this.pairRequestId } });
+        this.sendRaw(
+          { event: 'pair_ack', params: { requestId: params.requestId || this.pairRequestId } },
+          { socket, gen },
+        );
+        this.log(`配对成功：节点 ${browserId}，重连 hello`);
+        try { socket.close(1000, 'pair decided'); } catch { /* ignore */ }
+        this.armCloseGrace(gen, socket);
       } else {
         this.log('pair_result 落盘失败，不回 pair_ack（hub 将回滚令牌）');
         this.reconnectNow = false;
-        this.pairRetryMs = PAIR_RETRY_MS;
+        this.failConnection(gen, socket, '配对结果保存失败，稍后自动重试', PAIR_RETRY_MS);
       }
-      if (gen !== this.generation) return;
-      this.log(`配对成功：节点 ${browserId}，重连 hello`);
     } else {
       const reason = params.reason || 'rejected';
       this.log(`配对未通过：${reason}`);
-      this.pairRetryMs = reason === 'rejected' ? PAIR_REJECTED_RETRY_MS : PAIR_RETRY_MS;
-      this.setState('waiting', reason === 'rejected' ? 'hub 控制台拒绝了配对，稍后自动重试（或在选项页点「重新配对」）' : '配对请求已过期，稍后自动重试');
-    }
-    // The hub closes after the decision; close ourselves too so the retry /
-    // hello path runs even if its close frame is lost.
-    if (this.socket) {
-      try { this.socket.close(1000, 'pair decided'); } catch { /* ignore */ }
+      const delay = reason === 'rejected' ? PAIR_REJECTED_RETRY_MS : PAIR_RETRY_MS;
+      const detail = reason === 'rejected'
+        ? 'hub 控制台拒绝了配对，稍后自动重试（或在选项页点「重新配对」）'
+        : '配对请求已过期，稍后自动重试';
+      // Schedule the backoff ourselves; the hub's close may never arrive.
+      this.failConnection(gen, socket, detail, delay);
     }
   }
 
-  async dispatch(frame) {
+  // The response is pinned to the socket/generation that carried the
+  // request: if that connection drops and a new one replaces it while
+  // the handler is still running, the late result is dropped instead of
+  // being answered on the new socket under a stale request id. On
+  // timeout the dispatch is marked abandoned (and its AbortSignal
+  // fires) before the timeout error goes out, so a handler finishing
+  // afterwards can neither send a second response nor be mistaken for
+  // still-owned work by handlers that check the flag.
+  async dispatch(frame, gen, socket) {
+    const target = { socket, gen };
     const { id, method } = frame;
     const params = frame.params && typeof frame.params === 'object' ? frame.params : {};
     const handler = this.handlers[method];
@@ -535,30 +787,51 @@ export class HubConnection {
           code: 'unknown_method',
           message: `unknown method: ${method} (extension ${EXT_VERSION}, proto ${PROTO_VERSION}): 请升级这台机器上的扩展（重新加载 extension/ 文件夹）`,
         },
-      });
+      }, target);
       return;
     }
     const timeoutMs = METHOD_TIMEOUTS_MS[method] ?? 30_000;
-    let timer = null;
-    try {
-      const result = await Promise.race([
-        Promise.resolve().then(() => handler(params)),
-        new Promise((_, reject) => {
-          timer = this.timers.setTimeout(() => {
-            reject(new ExtError('timeout', `timed out after ${timeoutMs} ms waiting for page`));
-          }, timeoutMs);
-        }),
-      ]);
-      this.sendRaw({ id, ok: true, result: result ?? {} });
-    } catch (e) {
-      const code = e instanceof ExtError ? e.code : 'internal';
-      this.sendRaw({
-        id,
-        ok: false,
-        error: { code, message: truncateMessage(e?.message || String(e)) },
-      });
-    } finally {
-      if (timer != null) this.timers.clearTimeout(timer);
-    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const state = { abandoned: false };
+    const context = {
+      signal: controller?.signal,
+      get abandoned() { return state.abandoned; },
+    };
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = (frameOut) => {
+        if (settled) return;
+        settled = true;
+        this.timers.clearTimeout(timer);
+        if (frameOut) this.sendRaw(frameOut, target);
+        resolve();
+      };
+      const timer = this.timers.setTimeout(() => {
+        state.abandoned = true;
+        try { controller?.abort(); } catch { /* ignore */ }
+        finish({
+          id,
+          ok: false,
+          error: { code: 'timeout', message: `timed out after ${timeoutMs} ms waiting for page` },
+        });
+      }, timeoutMs);
+      Promise.resolve()
+        .then(() => handler(params, context))
+        .then(
+          (result) => {
+            if (!state.abandoned) finish({ id, ok: true, result: result ?? {} });
+            else finish(null);
+          },
+          (e) => {
+            if (state.abandoned) { finish(null); return; }
+            const code = e instanceof ExtError ? e.code : 'internal';
+            finish({
+              id,
+              ok: false,
+              error: { code, message: truncateMessage(e?.message || String(e)) },
+            });
+          },
+        );
+    });
   }
 }

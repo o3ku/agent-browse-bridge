@@ -57,6 +57,28 @@ const connection = new HubConnection({
   clearPairing: async () => {
     await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
   },
+  // Retry waits (pair rejection / slow retry / superseded) survive SW
+  // recycling in storage.local, so the 1-minute alarm cannot punch
+  // through a multi-minute wait after a cold start. These keys are not
+  // in the storage.onChanged restart list below, so writing them does
+  // not restart the connection they describe.
+  loadRetryState: async () => {
+    const stored = await chrome.storage.local.get(['retryNotBefore', 'retryState', 'retryDetail']);
+    return stored.retryNotBefore
+      ? { retryNotBefore: stored.retryNotBefore, state: stored.retryState, detail: stored.retryDetail }
+      : null;
+  },
+  saveRetryState: async (state) => {
+    if (!state) {
+      await chrome.storage.local.remove(['retryNotBefore', 'retryState', 'retryDetail']);
+    } else {
+      await chrome.storage.local.set({
+        retryNotBefore: state.retryNotBefore,
+        retryState: state.state,
+        retryDetail: state.detail,
+      });
+    }
+  },
   onDisconnected: () => { tabs.abortAllUploads().catch((e) => log(e.message)); },
   createSocket: (url) => new WebSocket(url),
   handlers,

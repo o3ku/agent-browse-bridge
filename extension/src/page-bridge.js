@@ -35,9 +35,14 @@
 // If the extension context is invalidated (extension reload), the bridge
 // stops itself; the SW re-injects a fresh bridge on the next claim/commit.
 //
-// Stop: SW sends {type:'ab-observer-stop'} (tabs.sendMessage) when the
-// claim ends; the bridge forwards the stop to the MAIN observer and
-// removes its listeners, clearing the guard for a possible re-claim.
+// Stop: SW sends {type:'ab-observer-stop', generation} (tabs.sendMessage)
+// when the claim ends; the bridge forwards the stop (with its generation)
+// to the MAIN observer and removes its listeners, clearing the guard for
+// a possible re-claim. A stop tagged with a different generation — queued
+// by a previous SW/claim cycle and delivered after this bridge was
+// injected — is ignored, so it cannot kill the current observer. A
+// bridge installed without a generation (pre-generation orphan shape)
+// accepts any stop, as before.
 //
 // Classic script (no modules in injected files); tested under node:vm in
 // extension/test/mock-hub.mjs.
@@ -64,7 +69,10 @@
     window.removeEventListener('message', onMessage);
     try { chrome.runtime.onMessage.removeListener(onRuntime); } catch { /* context gone */ }
     if (opts.forwardStop !== false) {
-      window.postMessage({ __abPageObserverStop: 1 }, location.origin);
+      window.postMessage(
+        { __abPageObserverStop: 1, generation: state.generation },
+        location.origin,
+      );
     }
   };
   state.stop = stop;
@@ -84,7 +92,11 @@
   };
 
   const onRuntime = (message) => {
-    if (message && message.type === 'ab-observer-stop') stop();
+    if (!message || message.type !== 'ab-observer-stop') return;
+    // Generation validation: only the SW generation that installed this
+    // bridge may stop it (see header). Missing/mismatched tags are stale.
+    if (state.generation && message.generation !== state.generation) return;
+    stop();
   };
 
   window.addEventListener('message', onMessage);

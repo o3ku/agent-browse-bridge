@@ -200,7 +200,7 @@ export class TabManager {
         // an observer into a non-claim tab. If one is recorded as
         // installed there, stop it rather than just forgetting it.
         if (this.observerTabs.delete(tabId)) {
-          await this.adapter.stopObserver(tabId).catch(() => {});
+          await this.adapter.stopObserver(tabId, this.observerGeneration).catch(() => {});
         }
         return false;
       }
@@ -227,7 +227,7 @@ export class TabManager {
       this.cancelPendingPageEvent(tabId);
       this.observerTabs.delete(tabId);
       try {
-        await this.adapter.stopObserver(tabId);
+        await this.adapter.stopObserver(tabId, this.observerGeneration);
       } catch {
         // No bridge listening: document already replaced or tab gone,
         // which means the observer is gone too.
@@ -426,6 +426,7 @@ export class TabManager {
     this.observerInBackground(this.forgetObserver(tabId));
     this.cancelPendingPageEvent(tabId);
     this.pageEventGates.delete(tabId);
+    this.recentNav.delete(tabId);
     await this.loadState();
     let wasClaim = false;
     for (const [site, id] of [...this.claims]) {
@@ -442,8 +443,18 @@ export class TabManager {
     // tabs.onUpdated and webNavigation.onCommitted both report the same
     // document navigation; emit one `tab` event for it.
     const now = this.now();
+    // Prune expired dedupe entries: the map is only useful inside its
+    // 1 s window and must not grow one entry per tab forever.
+    for (const [id, entry] of this.recentNav) {
+      if (now - entry.at >= 1000) this.recentNav.delete(id);
+    }
     const recent = this.recentNav.get(tabId);
     if (recent && recent.url === url && now - recent.at < 1000) {
+      // Dedupe the event, never the ref invalidation: a same-document
+      // (pushState) report may have landed first and kept refs, and the
+      // document navigation deduped against it still replaced the
+      // document those refs pointed into.
+      if (!sameDocument) this.debugger.invalidateRefs(tabId);
       this.scheduleTabs();
       return;
     }
@@ -760,11 +771,11 @@ export class TabManager {
     for (const [method, handler] of Object.entries(raw)) {
       wrapped[method] = async (params) => {
         const site = params?.site;
-        this.debugger.beginRequest(site);
+        const request = this.debugger.beginRequest(site);
         try {
           return await handler(params);
         } finally {
-          this.debugger.endRequest(site);
+          this.debugger.endRequest(request);
         }
       };
     }
@@ -791,10 +802,13 @@ export function classifyEvalFailure(e) {
 
 // undefined -> null; uncloneable (function/symbol/bigint/circular) ->
 // eval_error (protocol §4). Chrome's scripting API already rejects most
-// uncloneable results; this guards the values that do cross.
+// uncloneable results; this guards the values that do cross. The seen
+// set is a path set (removed on the way out), not a visited set: a DAG
+// that merely shares a sub-object ({a: shared, b: shared}) is perfectly
+// cloneable and must not be misreported as circular.
 export function serializeEvalResult(value) {
   if (value === undefined) return null;
-  const seen = new WeakSet();
+  const path = new WeakSet();
   const walk = (v) => {
     if (v === undefined) return null;
     if (v === null || typeof v === 'string' || typeof v === 'boolean') return v;
@@ -803,12 +817,16 @@ export function serializeEvalResult(value) {
       throw new ExtError('eval_error', 'eval result is not cloneable');
     }
     if (typeof v === 'object') {
-      if (seen.has(v)) throw new ExtError('eval_error', 'eval result is not cloneable (circular)');
-      seen.add(v);
-      if (Array.isArray(v)) return v.map(walk);
-      const out = {};
-      for (const [k, val] of Object.entries(v)) out[k] = walk(val);
-      return out;
+      if (path.has(v)) throw new ExtError('eval_error', 'eval result is not cloneable (circular)');
+      path.add(v);
+      try {
+        if (Array.isArray(v)) return v.map(walk);
+        const out = {};
+        for (const [k, val] of Object.entries(v)) out[k] = walk(val);
+        return out;
+      } finally {
+        path.delete(v);
+      }
     }
     return null;
   };

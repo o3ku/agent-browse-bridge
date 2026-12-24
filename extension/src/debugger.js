@@ -32,9 +32,23 @@ export class DebuggerSessions {
     this.timers = opts.timers || { setTimeout: (...a) => globalThis.setTimeout(...a), clearTimeout: (id) => globalThis.clearTimeout(id) };
     this.idleDetachMs = DEFAULT_IDLE_DETACH_MS;
     this.sessions = new Map(); // site -> session (attached or attaching)
-    this.detaching = new Map(); // tabId -> in-flight self-initiated detach
+    this.detaching = new Map(); // tabId -> Set of in-flight self-initiated detaches
+    this.attachingTabs = new Map(); // tabId -> Set of in-flight attach promises
+    // tabId -> queue of expected onDetach echoes from our own detach
+    // calls. Counted, not boolean: each self-detach expects exactly one
+    // echo, an echo may arrive after a re-attach, and a genuine external
+    // detach after the expected echoes are consumed must still register.
+    this.expectedDetachEchoes = new Map();
+    this.reconcilePromise = null; // reconcile() mutual exclusion
+    this.activeRequests = new Set(); // inFlight handles (see beginRequest)
     this.uploads = new Map(); // uploadId -> cross-machine upload state (§4)
     this.uploadSeq = 0;
+    // Per-SW-lifetime upload generation: uploadIds must not repeat after
+    // an SW recycle, or a hub holding a pre-recycle id could chunk/commit
+    // into a fresh assembly that reused the same sequential id.
+    this.uploadGeneration = opts.uploadGeneration
+      || globalThis.crypto?.randomUUID?.().replace(/-/g, '').slice(0, 12)
+      || `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   }
 
   // welcome.policy (protocol §2/§6). Out-of-range values are clamped to a
@@ -55,16 +69,49 @@ export class DebuggerSessions {
   // TabManager wraps every handler with begin/end; the stage 3 methods
   // below also count themselves so direct callers cannot idle-detach
   // mid-operation. Nested counts are fine.
+  //
+  // A handle binds to one session *instance*: begin may run before any
+  // session exists (the request itself creates it in ensureAttached,
+  // which then binds pending handles), and end must decrement that same
+  // instance — looking the session up by site at end time would let a
+  // request that outlived its session decrement (and idle-arm) its
+  // replacement while the replacement's own request is still running.
   beginRequest(site) {
-    const session = site ? this.sessions.get(site) : null;
-    if (!session) return;
+    const handle = { site: site || null, session: null, counted: false };
+    if (!site) return handle;
+    this.activeRequests.add(handle);
+    const session = this.sessions.get(site);
+    if (session && !session.closing && !session.dead) this.bindRequest(handle, session);
+    return handle;
+  }
+
+  bindRequest(handle, session) {
+    if (handle.session || handle.site !== session.site) return;
+    handle.session = session;
+    handle.counted = true;
     session.inFlight += 1;
     this.clearIdle(session);
   }
 
-  endRequest(site) {
-    const session = site ? this.sessions.get(site) : null;
-    if (!session) return;
+  bindPendingRequests(session) {
+    for (const handle of this.activeRequests) this.bindRequest(handle, session);
+  }
+
+  endRequest(handle) {
+    // Tolerate the old site-string form for direct callers: it can only
+    // decrement the current session, which is exactly the race handles
+    // exist to avoid, so internal callers always pass the handle.
+    if (!handle || typeof handle !== 'object') {
+      const session = handle ? this.sessions.get(handle) : null;
+      if (!session) return;
+      session.inFlight = Math.max(0, session.inFlight - 1);
+      if (session.inFlight === 0) this.armIdle(session);
+      return;
+    }
+    this.activeRequests.delete(handle);
+    if (!handle.counted || !handle.session) return;
+    handle.counted = false;
+    const session = handle.session;
     session.inFlight = Math.max(0, session.inFlight - 1);
     if (session.inFlight === 0) this.armIdle(session);
   }
@@ -81,67 +128,218 @@ export class DebuggerSessions {
     if (!session.attached || session.inFlight > 0) return;
     session.idleTimer = this.timers.setTimeout(() => {
       session.idleTimer = null;
+      if (session.inFlight > 0) return; // a request bound after arming
       this.detachSession(session, 'idle_detach').catch((e) => this.log(`debugger detach 失败：${e.message}`));
     }, this.idleDetachMs);
+  }
+
+  // The tab must still belong to the site at attach time, not just when
+  // TabManager checked the claim: it may have navigated off-site (or
+  // closed) between that check and the attach IPC, or during it.
+  // Attaching a debugger to a non-site page is never acceptable.
+  async requireSiteTab(site, tabId) {
+    if (typeof this.adapter.getTab !== 'function') return;
+    const tab = await this.adapter.getTab(tabId).catch(() => null);
+    if (!tab || siteForUrl(tab.url) !== site) {
+      throw new ExtError('tab_gone', `claimed tab for ${site} is gone`);
+    }
+  }
+
+  registerTabWork(map, tabId, work) {
+    let set = map.get(tabId);
+    if (!set) {
+      set = new Set();
+      map.set(tabId, set);
+    }
+    set.add(work);
+    const done = () => {
+      set.delete(work);
+      if (set.size === 0 && map.get(tabId) === set) map.delete(tabId);
+    };
+    work.then(done, done);
+  }
+
+  // One expected onDetach echo per self-initiated detach call. The
+  // expectation survives the detach promise resolving (Chrome may
+  // deliver the echo after a re-attach) but expires: if no echo ever
+  // comes (detach of an already-detached target), a stale expectation
+  // must not swallow a genuine external detach minutes later.
+  expectDetachEcho(tabId) {
+    const token = { timer: null };
+    let queue = this.expectedDetachEchoes.get(tabId);
+    if (!queue) {
+      queue = [];
+      this.expectedDetachEchoes.set(tabId, queue);
+    }
+    queue.push(token);
+    token.timer = this.timers.setTimeout(() => this.cancelDetachEcho(tabId, token), 5_000);
+    return token;
+  }
+
+  cancelDetachEcho(tabId, token) {
+    const queue = this.expectedDetachEchoes.get(tabId);
+    if (!queue) return;
+    const idx = queue.indexOf(token);
+    if (idx >= 0) queue.splice(idx, 1);
+    if (queue.length === 0) this.expectedDetachEchoes.delete(tabId);
+    if (token.timer != null) {
+      this.timers.clearTimeout(token.timer);
+      token.timer = null;
+    }
+  }
+
+  consumeDetachEcho(tabId) {
+    const queue = this.expectedDetachEchoes.get(tabId);
+    if (!queue || queue.length === 0) return false;
+    const token = queue.shift();
+    if (queue.length === 0) this.expectedDetachEchoes.delete(tabId);
+    if (token.timer != null) this.timers.clearTimeout(token.timer);
+    return true;
+  }
+
+  // adapter.debuggerDetach with echo accounting: register the expected
+  // echo before the call (it may fire synchronously inside it), cancel
+  // the expectation if the call fails (no echo is coming then).
+  async detachTab(tabId) {
+    const echo = this.expectDetachEcho(tabId);
+    try {
+      await this.adapter.debuggerDetach(tabId);
+    } catch (e) {
+      this.cancelDetachEcho(tabId, echo);
+      throw e;
+    }
   }
 
   // Attach (or reuse) the debugger session for a claimed tab. Reuse across
   // one send flow (snapshot->click->fill) is the point of idle detach: the
   // infobar must not flash per operation.
   async ensureAttached(site, tabId) {
-    // A self-initiated detach for this tab may still be in flight (idle
-    // detach immediately followed by a new request): wait it out so the
-    // detach's onDetach cannot be mistaken for an external detach of the
-    // new session, and Chrome never sees attach racing detach.
-    const pendingDetach = this.detaching.get(tabId);
-    if (pendingDetach) await pendingDetach.catch(() => {});
-    const existing = this.sessions.get(site);
-    if (existing && existing.tabId === tabId) {
-      if (existing.attaching) await existing.attaching;
-      if (existing.attached) return existing;
+    for (;;) {
+      // Reconcile (SW-startup leftover detach) and ensureAttached are
+      // mutually exclusive: attaching into a reconcile detach, or
+      // reconcile detaching a just-attached session, both corrupt state.
+      if (this.reconcilePromise) {
+        await this.reconcilePromise.catch(() => {});
+        continue;
+      }
+      const existing = this.sessions.get(site);
+      if (existing && existing.tabId === tabId && !existing.closing && !existing.dead) {
+        this.bindPendingRequests(existing);
+        if (existing.attaching) await existing.attaching;
+        if (this.sessions.get(site) === existing && existing.attached
+          && !existing.closing && !existing.dead) {
+          // Reuse path re-checks the URL too: the tab may have left the
+          // site while the attach sat idle.
+          try {
+            await this.requireSiteTab(site, tabId);
+          } catch (e) {
+            await this.detachSession(existing, 'release').catch(() => {});
+            throw e;
+          }
+          if (this.sessions.get(site) === existing && existing.attached
+            && !existing.closing && !existing.dead) return existing;
+          continue;
+        }
+        if (!existing.attached && !existing.closing && !existing.dead) {
+          // Defensive: a session that is neither attached nor attaching
+          // nor closing must be torn down, not looped on forever.
+          await this.detachSession(existing, 'release').catch(() => {});
+        }
+        continue; // session died while attaching: loop and start fresh
+      }
+      // A self-initiated detach or another session's attach for this tab
+      // may still be in flight: wait it out so Chrome never sees attach
+      // racing detach/attach on the same tab.
+      const pending = [
+        ...(this.detaching.get(tabId) || []),
+        ...(this.attachingTabs.get(tabId) || []),
+      ];
+      if (pending.length) {
+        await Promise.allSettled(pending);
+        continue;
+      }
+      if (existing) {
+        await this.detachSession(existing, 'release');
+        continue;
+      }
+      break;
     }
-    if (existing) await this.detachSession(existing, 'release');
+    await this.requireSiteTab(site, tabId);
+    // The URL check awaited: reconcile/a detach/a competing ensure may
+    // have started meanwhile. Re-validate before creating the session.
+    if (this.reconcilePromise || this.sessions.has(site)
+      || this.detaching.has(tabId) || this.attachingTabs.has(tabId)) {
+      return this.ensureAttached(site, tabId);
+    }
     const session = {
       site,
       tabId,
       attached: false,
       attaching: null,
+      closing: false, // detachSession requested while attaching
+      dead: false, // external detach landed while attaching
+      deadReason: null,
       refs: new Map(), // ref -> backendDOMNodeId, this attach only (§6)
       inFlight: 0,
       idleTimer: null,
     };
     this.sessions.set(site, session);
+    // Requests that began before this session existed (including the
+    // one creating it) hold its idle timer from here on.
+    this.bindPendingRequests(session);
     session.attaching = (async () => {
       try {
         await this.adapter.debuggerAttach(tabId);
-      } catch (e) {
-        if (this.sessions.get(site) === session) this.sessions.delete(site);
-        throw classifyAttachFailure(e);
-      }
-      session.attached = true;
-      // DOM/Accessibility domains must be enabled before node ids and the
-      // AX tree are reliable; Page for layout metrics (click viewport).
-      try {
+        session.attached = true;
+        // DOM/Accessibility domains must be enabled before node ids and
+        // the AX tree are reliable; Page for layout metrics (viewport).
         for (const method of ['DOM.enable', 'Accessibility.enable', 'Page.enable']) {
           await this.send(session, method, {});
         }
+        // Completion validation: still the current session, not closing
+        // (release raced the attach), not externally detached, and the
+        // tab still on-site. Anything else self-detaches below instead
+        // of leaking an attach nobody owns or reporting attached:true
+        // for a session that is already gone.
+        if (session.dead) {
+          throw new ExtError('tab_gone', `debugger session detached while attaching (${session.deadReason || 'external'})`);
+        }
+        if (session.closing || this.sessions.get(site) !== session) {
+          throw new ExtError('tab_gone', 'debugger session closed while attaching');
+        }
+        await this.requireSiteTab(site, tabId);
+        if (session.dead || session.closing || this.sessions.get(site) !== session) {
+          throw new ExtError('tab_gone', 'debugger session closed while attaching');
+        }
       } catch (e) {
-        // Do not leak a half-enabled attach with no idle timer or event.
-        if (this.sessions.get(site) === session) this.sessions.delete(site);
+        const wasCurrent = this.sessions.get(site) === session;
+        if (wasCurrent) this.sessions.delete(site);
+        const wasAttached = session.attached;
         session.attached = false;
-        await this.adapter.debuggerDetach(tabId).catch(() => {});
-        throw classifyDebuggerFailure(e);
+        if (wasAttached) {
+          // Self-detach the half-enabled / superseded attach — unless a
+          // newer session for the same tab now owns the Chrome attach,
+          // in which case detaching by tabId would kill theirs.
+          const ownedByOther = [...this.sessions.values()].some((s) => s.tabId === tabId);
+          if (!ownedByOther) await this.detachTab(tabId).catch(() => {});
+        }
+        if (e instanceof ExtError) throw e;
+        throw wasAttached ? classifyDebuggerFailure(e) : classifyAttachFailure(e);
       }
       this.sendEvent('attach', { site, attached: true });
     })();
+    this.registerTabWork(this.attachingTabs, tabId, session.attaching);
     try {
       await session.attaching;
     } finally {
       session.attaching = null;
     }
+    if (this.sessions.get(site) !== session || !session.attached
+      || session.closing || session.dead) {
+      throw new ExtError('tab_gone', 'debugger session closed while attaching');
+    }
     // No idle timer here: the caller's endRequest arms it, so a first
-    // attach cannot idle-detach while its own request is still running
-    // (beginRequest ran before the session existed).
+    // attach cannot idle-detach while its own request is still running.
     return session;
   }
 
@@ -152,14 +350,16 @@ export class DebuggerSessions {
   // Single detach path: clear state first (refs die with the attach, §6),
   // then detach best-effort and emit the attach event with the reason.
   // The in-flight detach is registered in this.detaching before calling
-  // Chrome: our own detach also fires onDetach, and onExternalDetach must
-  // recognize (and swallow) that echo instead of killing a newer session
-  // on the same tab. ensureAttached waits on the same registry entry.
+  // Chrome so ensureAttached/reconcile wait it out; the onDetach echo is
+  // accounted separately (expectedDetachEchoes) so a late echo cannot
+  // kill a newer session and a genuine detach is not swallowed.
   async detachSession(session, reason) {
     if (session.detaching) return session.detaching;
+    // Mark closing synchronously: an attach still in flight checks this
+    // at completion and self-detaches instead of emitting attached:true
+    // into a session that is already being torn down.
+    session.closing = true;
     const work = (async () => {
-      // Attach IPC still in flight (release/dropClaim racing attach):
-      // wait for it, or the completed attach leaks with no idle timer.
       if (session.attaching) await session.attaching.catch(() => {});
       const wasCurrent = this.sessions.get(session.site) === session;
       if (wasCurrent) this.sessions.delete(session.site);
@@ -169,7 +369,7 @@ export class DebuggerSessions {
       session.attached = false;
       if (!wasAttached) return;
       try {
-        await this.adapter.debuggerDetach(session.tabId);
+        await this.detachTab(session.tabId);
       } catch {
         // Already detached (DevTools took over, tab closed): state is
         // clear either way, and the event below is what the hub needs.
@@ -179,11 +379,10 @@ export class DebuggerSessions {
       }
     })();
     session.detaching = work;
-    this.detaching.set(session.tabId, work);
+    this.registerTabWork(this.detaching, session.tabId, work);
     try {
       await work;
     } finally {
-      if (this.detaching.get(session.tabId) === work) this.detaching.delete(session.tabId);
       session.detaching = null;
     }
   }
@@ -193,28 +392,36 @@ export class DebuggerSessions {
   // muse/hark target still attached; the next request re-attaches on
   // demand. Simpler and safer than guessing Chrome's repeat-attach
   // semantics (a blind re-attach could misreport debugger_busy).
+  // Concurrent reconcile calls share one run, and ensureAttached waits
+  // for it (mutual exclusion above).
   async reconcile() {
-    if (typeof this.adapter.debuggerGetTargets !== 'function') return;
-    let targets;
-    try {
-      targets = await this.adapter.debuggerGetTargets();
-    } catch (e) {
-      this.log(`debugger 对账失败：${e.message}`);
-      return;
-    }
-    for (const target of targets || []) {
-      if (!target?.attached || target.tabId == null) continue;
-      if (!siteForUrl(target.url)) continue;
-      if ([...this.sessions.values()].some((s) => s.tabId === target.tabId)) continue;
-      // Register in detaching so a request arriving mid-reconcile waits
-      // instead of attaching into the path of this detach.
-      const work = this.adapter.debuggerDetach(target.tabId).catch(() => {});
-      this.detaching.set(target.tabId, work);
+    if (this.reconcilePromise) return this.reconcilePromise;
+    const run = (async () => {
+      if (typeof this.adapter.debuggerGetTargets !== 'function') return;
+      let targets;
       try {
-        await work;
-      } finally {
-        if (this.detaching.get(target.tabId) === work) this.detaching.delete(target.tabId);
+        targets = await this.adapter.debuggerGetTargets();
+      } catch (e) {
+        this.log(`debugger 对账失败：${e.message}`);
+        return;
       }
+      for (const target of targets || []) {
+        if (!target?.attached || target.tabId == null) continue;
+        if (!siteForUrl(target.url)) continue;
+        if ([...this.sessions.values()].some((s) => s.tabId === target.tabId)) continue;
+        // Someone is already detaching/attaching this tab: that work
+        // owns the outcome; a second detach would double-count echoes.
+        if (this.detaching.has(target.tabId) || this.attachingTabs.has(target.tabId)) continue;
+        const work = this.detachTab(target.tabId).catch(() => {});
+        this.registerTabWork(this.detaching, target.tabId, work);
+        await work;
+      }
+    })();
+    this.reconcilePromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.reconcilePromise === run) this.reconcilePromise = null;
     }
   }
 
@@ -224,19 +431,27 @@ export class DebuggerSessions {
   }
 
   // chrome.debugger.onDetach from the background glue. Our own detach
-  // calls land here too; the detaching registry swallows those echoes
-  // (detachSession emits the event itself), so a newer session on the
-  // same tab is never mistaken for externally detached.
+  // calls land here too: each consumes exactly one expected echo (see
+  // expectDetachEcho). Anything beyond the expected count is a genuine
+  // external detach (DevTools takeover, user cancel, tab closed) and
+  // kills the current session for the tab — including one still
+  // attaching, which is marked dead so its completion self-detaches
+  // instead of resurrecting the session.
   onExternalDetach(tabId, chromeReason) {
-    if (this.detaching.has(tabId)) return;
+    if (this.consumeDetachEcho(tabId)) return;
     for (const session of [...this.sessions.values()]) {
       if (session.tabId !== tabId) continue;
       const reason = EXTERNAL_DETACH_REASONS[chromeReason] || 'canceled_by_user';
+      const wasAttached = session.attached;
+      session.dead = true;
+      session.deadReason = reason;
       this.sessions.delete(session.site);
       this.clearIdle(session);
       session.refs.clear();
       session.attached = false;
-      this.sendEvent('attach', { site: session.site, attached: false, reason });
+      if (wasAttached) {
+        this.sendEvent('attach', { site: session.site, attached: false, reason });
+      }
     }
   }
 
@@ -357,7 +572,7 @@ export class DebuggerSessions {
     if (within != null && (typeof within !== 'string' || !within)) {
       throw new ExtError('invalid_params', 'within must be a selector string');
     }
-    this.beginRequest(site);
+    const request = this.beginRequest(site);
     try {
       const session = await this.ensureAttached(site, tabId);
       const withinBackend = within ? await this.selectorBackend(session, within) : null;
@@ -368,10 +583,16 @@ export class DebuggerSessions {
         throw classifyDebuggerFailure(e);
       }
       const { outline, refs } = axOutline(tree?.nodes || [], maxItems, withinBackend);
+      if (within && !outline) {
+        // The selector matched a DOM node that is not in the AX tree
+        // (ignored/hidden subtree): an empty outline is an error, and
+        // the previous snapshot's refs must survive it.
+        throw new ExtError('invalid_params', `within selector not in accessibility tree: ${within}`);
+      }
       session.refs = refs;
       return { outline };
     } finally {
-      this.endRequest(site);
+      this.endRequest(request);
     }
   }
 
@@ -379,12 +600,12 @@ export class DebuggerSessions {
 
   async click(site, tabId, params = {}) {
     const target = this.targetOf(params);
-    this.beginRequest(site);
+    const request = this.beginRequest(site);
     try {
       const { session, backend } = await this.resolveTarget(site, tabId, target);
       return await this.clickBackend(session, backend, target);
     } finally {
-      this.endRequest(site);
+      this.endRequest(request);
     }
   }
 
@@ -435,28 +656,37 @@ export class DebuggerSessions {
     if (probe === 'disabled') throw new ExtError('not_actionable', 'element is covered by its disabled state');
     if (probe !== 'ok') throw new ExtError('not_actionable', 'element is covered by another element at the click point');
 
-    // Trusted click. DOM fallback only if nothing was pressed yet: a
-    // fallback after mousePressed could double-click.
-    let pressed = false;
+    // Trusted click. DOM fallback only if no press was attempted: a
+    // mousePressed dispatch that reports failure may still have pressed
+    // (the error can surface after the event landed), so falling back
+    // then could double-click. Mark the attempt before dispatching.
+    let pressAttempted = false;
     try {
       await this.send(session, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
+      pressAttempted = true;
       await this.send(session, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-      pressed = true;
       await this.send(session, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
     } catch (e) {
-      if (!pressed) return this.domClick(session, backend);
+      if (!pressAttempted) return this.domClick(session, backend);
       throw classifyDebuggerFailure(e);
     }
     return {}; // via is only present for the DOM fallback (protocol §4)
   }
 
+  // DOM fallback still validates actionability: a blind this.click()
+  // fires on hidden elements (and the fallback paths above reach here
+  // precisely when the trusted probe could not run). Covered is fine —
+  // bypassing coverage is the fallback's point — hidden/disabled is not.
   async domClick(session, backend) {
+    let result;
     try {
-      await this.callOnNode(session, backend,
-        'function() { this.scrollIntoView({block:"center"}); this.click(); return true; }');
+      result = await this.callOnNode(session, backend, DOM_CLICK);
     } catch (e) {
       throw classifyDebuggerFailure(e);
     }
+    if (result === 'hidden') throw new ExtError('not_actionable', 'element is hidden (not visible)');
+    if (result === 'disabled') throw new ExtError('not_actionable', 'element is covered by its disabled state');
+    if (result !== 'ok') throw classifyDebuggerFailure(new Error('DOM click fallback did not run'));
     return { via: 'dom' };
   }
 
@@ -482,7 +712,7 @@ export class DebuggerSessions {
   async press(site, tabId, params = {}) {
     const spec = keySpec(params.key); // invalid_params before any side effect
     const target = this.targetOf(params, { required: false });
-    this.beginRequest(site);
+    const request = this.beginRequest(site);
     try {
       let session;
       if (target.ref || (target.selector && target.selector !== 'body')) {
@@ -510,7 +740,7 @@ export class DebuggerSessions {
       await this.dispatchKey(session, spec);
       return {};
     } finally {
-      this.endRequest(site);
+      this.endRequest(request);
     }
   }
 
@@ -542,7 +772,7 @@ export class DebuggerSessions {
     if (typeof value !== 'string') {
       throw new ExtError('invalid_params', 'fill requires a string value');
     }
-    this.beginRequest(site);
+    const request = this.beginRequest(site);
     try {
       const { session, backend } = await this.resolveTarget(site, tabId, target);
       let probe;
@@ -593,7 +823,7 @@ export class DebuggerSessions {
       }
       return {};
     } finally {
-      this.endRequest(site);
+      this.endRequest(request);
     }
   }
 
@@ -609,7 +839,7 @@ export class DebuggerSessions {
     if (typeof selector !== 'string' || !selector) {
       throw new ExtError('invalid_params', 'upload selector must be a non-empty string');
     }
-    this.beginRequest(site);
+    const request = this.beginRequest(site);
     try {
       const session = await this.ensureAttached(site, tabId);
       let nodeId = await this.querySelector(session, selector);
@@ -633,7 +863,7 @@ export class DebuggerSessions {
       }
       return {};
     } finally {
-      this.endRequest(site);
+      this.endRequest(request);
     }
   }
 
@@ -665,24 +895,39 @@ export class DebuggerSessions {
     if (typeof selector !== 'string' || !selector) {
       throw new ExtError('invalid_params', 'upload selector must be a non-empty string');
     }
-    const uploadId = `u${++this.uploadSeq}`;
+    // Generation-tagged id: a bare sequence repeats after SW recycling,
+    // and a stale hub-side id must never address a fresh assembly.
+    const uploadId = `u-${this.uploadGeneration}-${++this.uploadSeq}`;
     const meta = files.map((f) => ({
       name: f.name, size: f.size,
       type: typeof f.type === 'string' && f.type.length <= 128 ? f.type : '',
     }));
+    // A new begin supersedes every older assembly in this page (uploads
+    // to one tab are sequential; leftovers are from a dead connection /
+    // SW generation and would otherwise sit in page memory until expiry,
+    // addressable by nobody). Clear the page store wholesale and drop
+    // our same-tab records to match.
+    const dropSameTab = () => {
+      for (const [id, st] of [...this.uploads]) {
+        if (st.tabId === tabId) this.uploads.delete(id);
+      }
+    };
     try {
       await this.pageEval(tabId,
-        `(() => { window.__abUpload = window.__abUpload || {};`
+        `(() => { window.__abUpload = {};`
         + `window.__abUpload[${JSON.stringify(uploadId)}] = { files: ${JSON.stringify(meta)}.map((m) => ({ ...m, parts: [], received: 0 })) };`
         + `return true; })()`);
     } catch (e) {
-      // Begin failed after the page entry may already exist (lost response):
-      // abort the assembly locally so nothing accumulates ownerless (§4).
+      // Begin failed after the page store may already have been cleared
+      // (lost response): drop the new entry and our same-tab records so
+      // nothing accumulates ownerless (§4).
+      dropSameTab();
       await this.pageEval(tabId,
         `(() => { if (window.__abUpload) delete window.__abUpload[${JSON.stringify(uploadId)}]; return true; })()`)
         .catch(() => {});
       throw e;
     }
+    dropSameTab();
     this.uploads.set(uploadId, {
       site, tabId, selector,
       files: meta.map((m) => ({ ...m, received: 0 })),
@@ -774,7 +1019,7 @@ export class DebuggerSessions {
     if (st.files.some((f) => f.received !== f.size)) {
       throw new ExtError('invalid_params', 'upload_commit before all chunks arrived');
     }
-    this.beginRequest(site);
+    const request = this.beginRequest(site);
     try {
       // Same on-demand input handling as upload(): hark creates its file
       // input only after the attach button is clicked.
@@ -806,7 +1051,7 @@ export class DebuggerSessions {
       this.uploads.delete(params.uploadId);
       return {};
     } finally {
-      this.endRequest(site);
+      this.endRequest(request);
     }
   }
 
@@ -824,6 +1069,23 @@ const ATTACH_BUTTON_CLICK = `(() => {
   if (b) { b.click(); return true; }
   return false;
 })()`;
+
+const DOM_CLICK = `function() { /*__abDomClick*/
+  const check = () => {
+    if (this.disabled || (this.getAttribute && this.getAttribute('aria-disabled') === 'true')) return 'disabled';
+    const r = this.getBoundingClientRect();
+    const s = getComputedStyle(this);
+    if (s.display === 'none' || s.visibility === 'hidden' || r.width === 0 || r.height === 0) return 'hidden';
+    return 'ok';
+  };
+  let verdict = check();
+  if (verdict !== 'ok') return verdict;
+  this.scrollIntoView({ block: 'center' });
+  verdict = check();
+  if (verdict !== 'ok') return verdict;
+  this.click();
+  return 'ok';
+}`;
 
 const CLICK_PROBE = `function(x, y) {
   const r = this.getBoundingClientRect();
@@ -957,13 +1219,24 @@ export function axOutline(nodes, maxItems, withinBackend = null) {
       && (role !== 'generic' || name !== '');
     let childDepth = depth;
     if (show) {
-      const ref = `e${lines.length + 1}`;
-      const cleanName = name.replace(/"/g, "'").replace(/[\r\n]+/g, ' ');
+      // Page-controlled name text must not forge outline grammar: a name
+      // containing [ref=e99] would otherwise be read back as a real ref
+      // by the hub's ref extraction. Break the token with a space.
+      const cleanName = name.replace(/"/g, "'").replace(/[\r\n]+/g, ' ')
+        .replace(/\[ref=/gi, '[ref =');
+      const cleanRole = String(role).replace(/[\r\n"]/g, ' ').replace(/\[ref=/gi, '[ref =');
       const markers = markersOf(node);
-      lines.push(`${'  '.repeat(depth)}- ${role} "${cleanName}"`
-        + `${markers.length ? ` ${markers.join(' ')}` : ''} [ref=${ref}]`);
       const backend = node.backendDOMNodeId;
-      if (Number.isInteger(backend) && backend > 0) refs.set(ref, backend);
+      // No backend node -> no ref printed and no ref number consumed:
+      // a printed ref that resolves to nothing only stale_refs later.
+      let refSuffix = '';
+      if (Number.isInteger(backend) && backend > 0) {
+        const ref = `e${refs.size + 1}`;
+        refs.set(ref, backend);
+        refSuffix = ` [ref=${ref}]`;
+      }
+      lines.push(`${'  '.repeat(depth)}- ${cleanRole} "${cleanName}"`
+        + `${markers.length ? ` ${markers.join(' ')}` : ''}${refSuffix}`);
       childDepth = depth + 1;
     }
     for (const kid of node.childIds || []) walk(String(kid), childDepth);
