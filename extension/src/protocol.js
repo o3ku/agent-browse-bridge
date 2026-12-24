@@ -1,9 +1,10 @@
-// Protocol constants and pure helpers (docs/ext-protocol.md v1).
+// Protocol constants and pure helpers (docs/ext-protocol.md v2: v1 + cross-machine
+// chunked upload methods + pair_ack; hub still accepts v1, §11).
 // No chrome.* or DOM access here: this module is unit-tested under node
 // (extension/test/mock-hub.mjs).
 
-export const PROTO_VERSION = 1;
-export const EXT_VERSION = '0.3.0';
+export const PROTO_VERSION = 2;
+export const EXT_VERSION = '0.4.0';
 export const DEFAULT_HUB_URL = 'ws://127.0.0.1:3220/api/ext';
 
 // Frame caps are asymmetric (protocol §1): hub -> extension carries only
@@ -88,6 +89,14 @@ export function hubUrlFromHostPort(host, port) {
   return `ws://${h}:${p}/api/ext`;
 }
 
+// host:port a pairing token is bound to (protocol §10): a token is only ever
+// sent in a hello to the exact host:port it was paired with. Changing the hub
+// address means disconnecting from the old hub, dropping the old pairing and
+// pair_request-ing the new address for a fresh console confirmation.
+export function hostOfHubUrl(hubUrl) {
+  try { return new URL(hubUrl).host; } catch { return null; }
+}
+
 // Split a stored hubUrl back into the options page's host/port fields.
 export function parseHubUrl(hubUrl) {
   try {
@@ -107,6 +116,8 @@ export function detectBrowserKind(userAgent = '', brands = []) {
   if (names.some((n) => n.includes('microsoft edge')) || /Edg\//.test(ua)) return 'edge';
   if (names.some((n) => n.includes('brave')) || /Brave\//.test(ua)) return 'brave';
   if (/OPR\//.test(ua)) return 'opera';
+  if (names.some((n) => n.includes('helium')) || /Helium\//.test(ua)) return 'helium';
+  if (names.some((n) => n === 'arc' || n.includes('arc browser')) || /\bArc\//.test(ua)) return 'arc';
   if (names.some((n) => n.includes('chromium'))) return 'chromium';
   if (names.some((n) => n.includes('google chrome')) || /Chrome\//.test(ua)) return 'chrome';
   return 'unknown';

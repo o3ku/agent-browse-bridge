@@ -666,11 +666,23 @@ export class DebuggerSessions {
       throw new ExtError('invalid_params', 'upload selector must be a non-empty string');
     }
     const uploadId = `u${++this.uploadSeq}`;
-    const meta = files.map((f) => ({ name: f.name, size: f.size, type: typeof f.type === 'string' ? f.type : '' }));
-    await this.pageEval(tabId,
-      `(() => { window.__abUpload = window.__abUpload || {};`
-      + `window.__abUpload[${JSON.stringify(uploadId)}] = { files: ${JSON.stringify(meta)}.map((m) => ({ ...m, parts: [], received: 0 })) };`
-      + `return true; })()`);
+    const meta = files.map((f) => ({
+      name: f.name, size: f.size,
+      type: typeof f.type === 'string' && f.type.length <= 128 ? f.type : '',
+    }));
+    try {
+      await this.pageEval(tabId,
+        `(() => { window.__abUpload = window.__abUpload || {};`
+        + `window.__abUpload[${JSON.stringify(uploadId)}] = { files: ${JSON.stringify(meta)}.map((m) => ({ ...m, parts: [], received: 0 })) };`
+        + `return true; })()`);
+    } catch (e) {
+      // Begin failed after the page entry may already exist (lost response):
+      // abort the assembly locally so nothing accumulates ownerless (§4).
+      await this.pageEval(tabId,
+        `(() => { if (window.__abUpload) delete window.__abUpload[${JSON.stringify(uploadId)}]; return true; })()`)
+        .catch(() => {});
+      throw e;
+    }
     this.uploads.set(uploadId, {
       site, tabId, selector,
       files: meta.map((m) => ({ ...m, received: 0 })),
@@ -682,18 +694,56 @@ export class DebuggerSessions {
   uploadState(site, tabId, params) {
     const st = this.uploads.get(params?.uploadId);
     if (!st || st.site !== site || st.tabId !== tabId || st.expires < Date.now()) {
-      if (st) this.uploads.delete(params.uploadId);
+      if (st) {
+        this.uploads.delete(params.uploadId);
+        // Expired/mismatched: also drop the page-side assembly, not just ours.
+        this.pageEval(st.tabId,
+          `(() => { if (window.__abUpload) delete window.__abUpload[${JSON.stringify(String(params?.uploadId ?? ''))}]; return true; })()`)
+          .catch(() => {});
+      }
       throw new ExtError('invalid_params', 'unknown or expired uploadId; restart the upload');
     }
     return st;
+  }
+
+  // Periodic sweep (background alarm, 1 min): expired assemblies are deleted
+  // from the page too — expiry must not wait for a next call that may never
+  // come (hub crash, disconnect, SW restart). Returns how many were swept.
+  async sweepUploads(now = Date.now()) {
+    let swept = 0;
+    for (const [uploadId, st] of [...this.uploads]) {
+      if (st.expires >= now) continue;
+      this.uploads.delete(uploadId);
+      swept += 1;
+      await this.pageEval(st.tabId,
+        `(() => { if (window.__abUpload) delete window.__abUpload[${JSON.stringify(uploadId)}]; return true; })()`)
+        .catch(() => {});
+    }
+    return swept;
+  }
+
+  // Connection dropped: no hub will ever commit/abort these, so abort every
+  // in-flight assembly locally right away instead of at expiry.
+  async abortAllUploads() {
+    const all = [...this.uploads];
+    this.uploads.clear();
+    for (const [uploadId, st] of all) {
+      await this.pageEval(st.tabId,
+        `(() => { if (window.__abUpload) delete window.__abUpload[${JSON.stringify(uploadId)}]; return true; })()`)
+        .catch(() => {});
+    }
+    return all.length;
   }
 
   async uploadChunk(site, tabId, params = {}) {
     const st = this.uploadState(site, tabId, params);
     const { fileIndex, offset, data } = params;
     const file = st.files[fileIndex];
+    // Strict base64: padding only at the very end (<= 2), length a multiple
+    // of 4 — anything else is invalid_params here, not an atob throw in the
+    // page surfacing as `internal`.
     if (!file || !Number.isSafeInteger(offset) || typeof data !== 'string'
-      || !/^[A-Za-z0-9+/=]+$/.test(data)) {
+      || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
       throw new ExtError('invalid_params', 'upload_chunk needs fileIndex, offset and base64 data');
     }
     // Sequential offsets only; a repeated chunk (hub retry after a lost

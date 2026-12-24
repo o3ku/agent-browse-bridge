@@ -11,7 +11,8 @@ hark.com 标签页。通信合同见 [docs/ext-protocol.md](../docs/ext-protocol
 2. 扩展装好会自动连本机 hub（`127.0.0.1:3220`）请求配对；到 hub 控制台
    「设置 → 远程节点 → 专用扩展」确认待配对卡片（可改节点名，默认
    `edge-<机器名>`，须与 hub 配置一致）即可，无需粘贴链接。hub 改过端口或
-   在局域网另一台机器上时，在扩展选项页改 IP/端口。
+   在局域网另一台机器上时，在扩展选项页改 IP/端口——改地址即与旧 hub
+   断开、清除旧配对，向新地址重新请求配对（令牌只对配对地址有效）。
 3. 建议把 muse.ai / hark.com 加入浏览器睡眠例外并 pin 住标签页。
 
 扩展 ID 由 manifest 固定 `key` 决定（`oioobjpeceegppmpkkbgbhipgfhcaiip`），

@@ -1,4 +1,4 @@
-import { hubUrlFromHostPort, parseHubUrl } from './src/protocol.js';
+import { hostOfHubUrl, hubUrlFromHostPort, parseHubUrl } from './src/protocol.js';
 
 const hostInput = document.getElementById('host');
 const portInput = document.getElementById('port');
@@ -55,9 +55,18 @@ document.getElementById('save').addEventListener('click', async () => {
     errorBox.textContent = e.message;
     return;
   }
-  // storage.onChanged in the service worker reconnects to the new address;
-  // a paired token is kept (same hub, new address), an unpaired extension
-  // sends its pair_request there instead.
+  // Changing the hub address disconnects from the old hub and clears the old
+  // pairing (protocol §10): the token is only valid for the host:port it was
+  // paired with and must never be hello-ed to a different host. The new
+  // address gets a fresh pair_request for its console to confirm. Removing
+  // the pairing before writing the new address keeps every intermediate
+  // storage state token-free. Same address: pairing is kept.
+  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'pairedHost']);
+  const pairedHost = stored.pairedHost || null; // no pairedHost = pre-binding token: re-pair too
+  if (stored.token && pairedHost !== hostOfHubUrl(hubUrl)) {
+    await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
+    errorBox.textContent = '地址已变更：已断开旧 hub 并清除旧配对，正在向新地址请求配对（在新 hub 控制台确认）';
+  }
   await chrome.storage.local.set({ hubUrl, paused: false });
   setTimeout(refreshStatus, 600);
 });
@@ -65,8 +74,11 @@ document.getElementById('save').addEventListener('click', async () => {
 document.getElementById('repair').addEventListener('click', async () => {
   errorBox.textContent = '';
   // Drop the current token locally and ask the hub again; the console
-  // confirms and issues a fresh token (the old one stays revocable there).
-  await chrome.storage.local.remove(['token', 'browserId']);
+  // confirms and issues a fresh token. The old token is NOT revoked by this:
+  // it stays in the hub console's token list (and keeps the old node name
+  // occupied, so the new card may suggest a -2 name) until revoked there.
+  errorBox.textContent = '重新配对只清本地令牌：旧令牌仍在 hub 控制台令牌列表里占着旧节点名，不需要了请在那里吊销';
+  await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
   await chrome.storage.local.set({ paused: false });
   await chrome.runtime.sendMessage({ type: 'reconnect' }).catch(() => {});
   setTimeout(refreshStatus, 600);
@@ -74,7 +86,7 @@ document.getElementById('repair').addEventListener('click', async () => {
 
 document.getElementById('unpair').addEventListener('click', async () => {
   errorBox.textContent = '';
-  await chrome.storage.local.remove(['token', 'browserId']);
+  await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
   await chrome.storage.local.set({ paused: true });
   setTimeout(refreshStatus, 600);
 });

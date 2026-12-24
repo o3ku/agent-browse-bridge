@@ -18,7 +18,7 @@ import vm from 'node:vm';
 import { HubConnection } from '../src/connection.js';
 import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tabs.js';
 import { createChromeAdapter } from '../src/chrome-adapter.js';
-import { METHOD_TIMEOUTS_MS, backoffMs, detectBrowserKind, hubUrlFromHostPort, parseHubUrl, validBrowserId } from '../src/protocol.js';
+import { METHOD_TIMEOUTS_MS, PROTO_VERSION, backoffMs, detectBrowserKind, hostOfHubUrl, hubUrlFromHostPort, parseHubUrl, validBrowserId } from '../src/protocol.js';
 import { axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
 
 const flush = async () => {
@@ -92,7 +92,7 @@ class FakeClientSocket {
 
 class MockHub {
   // tokens: { [token]: browserId | null } — null binds on first hello (§2.5)
-  constructor({ tokens, pingIntervalMs = 20_000, sites = ['muse', 'hark'], expectedProto = 1, welcomeProtoVersion = 1, holdHello = false, policy = { debuggerIdleDetachMs: 8000, heartbeatMs: 60000 } }) {
+  constructor({ tokens, pingIntervalMs = 20_000, sites = ['muse', 'hark'], expectedProto = PROTO_VERSION, welcomeProtoVersion = PROTO_VERSION, holdHello = false, policy = { debuggerIdleDetachMs: 8000, heartbeatMs: 60000 } }) {
     this.tokens = new Map(Object.entries(tokens));
     this.pingIntervalMs = pingIntervalMs;
     this.sites = sites;
@@ -105,6 +105,7 @@ class MockHub {
     this.events = [];
     this.pending = new Map(); // id -> {resolve, reject}
     this.pendingPairs = []; // {socket, requestId, browserKind, extVersion}
+    this.hellos = []; // {browserId, token, url} every hello seen (address-change leak check)
     this.pairSeq = 0;
     this.seq = 0;
     this.connectCount = 0;
@@ -129,6 +130,9 @@ class MockHub {
     if (frame.method === 'pair_request') return this.onPairRequest(socket, frame);
     if (frame.event) {
       this.events.push(frame);
+      // pair_ack (§2.1): the token is persisted extension-side; only now
+      // does the hub close the pairing connection (4006).
+      if (frame.event === 'pair_ack') queueMicrotask(() => socket.serverClose(4006, 'paired'));
       return;
     }
     if (frame.id && frame.ok !== undefined) {
@@ -143,6 +147,7 @@ class MockHub {
 
   onHello(socket, frame) {
     const { browserId, token, protoVersion } = frame.params;
+    this.hellos.push({ browserId, token, url: socket.url });
     const refuse = (code, message) => {
       socket.deliver(JSON.stringify({ id: frame.id, ok: false, error: { code, message } }));
       queueMicrotask(() => socket.serverClose(1000, code));
@@ -196,7 +201,7 @@ class MockHub {
     const token = `pair-token-${++this.pairSeq}`.padEnd(64, 'x');
     this.tokens.set(token, browserId);
     p.socket.deliver(JSON.stringify({ event: 'pair_result', params: { requestId: p.requestId, token, browserId } }));
-    queueMicrotask(() => p.socket.serverClose(1000, 'paired'));
+    // No close yet: the hub waits for pair_ack after the extension persists.
     return { token, browserId };
   }
 
@@ -204,7 +209,7 @@ class MockHub {
     const p = this.pendingPairs.shift();
     assert.ok(p, 'no pending pair to reject');
     p.socket.deliver(JSON.stringify({ event: 'pair_rejected', params: { requestId: p.requestId, reason } }));
-    queueMicrotask(() => p.socket.serverClose(1000, 'pair rejected'));
+    queueMicrotask(() => p.socket.serverClose(4007, 'pair rejected'));
   }
 
   request(browserId, method, params = {}) {
@@ -434,6 +439,9 @@ function defaultAxNodes() {
 }
 
 function makeExtension({ hub, adapter, config, timers, now, logs }) {
+  // A config with a token simulates a completed pairing, which stores
+  // pairedHost (§10); pass pairedHost: null explicitly for the legacy case.
+  if (config.token && config.pairedHost === undefined) config.pairedHost = hostOfHubUrl(config.hubUrl);
   const tabs = new TabManager(adapter, {
     sendEvent: (event, params) => connection.sendEvent(event, params),
     timers,
@@ -442,15 +450,18 @@ function makeExtension({ hub, adapter, config, timers, now, logs }) {
   });
   const connection = new HubConnection({
     getConfig: async () => config,
-    savePairing: async ({ token, browserId, hubUrl }) => {
+    savePairing: async ({ token, browserId, hubUrl, pairedHost }) => {
       config.token = token;
       config.browserId = browserId;
       if (hubUrl) config.hubUrl = hubUrl;
+      config.pairedHost = pairedHost;
     },
     clearPairing: async () => {
       config.token = null;
       config.browserId = null;
+      config.pairedHost = null;
     },
+    onDisconnected: () => { tabs.abortAllUploads().catch(() => {}); },
     randomId: () => 'req-test-1',
     createSocket: hub.createSocket,
     handlers: tabs.handlers(),
@@ -483,6 +494,10 @@ await test('pure helpers: hub address, browser kind, browserId, backoff, eval se
   assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36 Vivaldi/7.0'), 'vivaldi');
   assert.equal(detectBrowserKind('', [{ brand: 'Microsoft Edge' }, { brand: 'Chromium' }]), 'edge');
   assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36'), 'chrome');
+  assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36 Helium/1.0'), 'helium');
+  assert.equal(detectBrowserKind('', [{ brand: 'Helium' }, { brand: 'Chromium' }]), 'helium');
+  assert.equal(hostOfHubUrl('ws://192.168.1.5:3220/api/ext'), '192.168.1.5:3220');
+  assert.equal(hostOfHubUrl('not a url'), null);
   assert.equal(detectBrowserKind(''), 'unknown');
   assert.ok(validBrowserId('vivaldi-dell'));
   assert.ok(!validBrowserId('bad id!'));
@@ -928,7 +943,7 @@ await test('dispatch timeout, oversized outbound, proto_mismatch slow retry', as
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
   const connection = new HubConnection({
-    getConfig: async () => ({ hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' }),
+    getConfig: async () => ({ hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell', pairedHost: 'x' }),
     createSocket: hub.createSocket,
     handlers: {
       status: () => new Promise(() => {}), // never settles
@@ -953,7 +968,7 @@ await test('dispatch timeout, oversized outbound, proto_mismatch slow retry', as
   assert.equal(connection.state, 'connected');
   connection.stop();
 
-  const hub2 = new MockHub({ tokens: { ['a'.repeat(64)]: null }, expectedProto: 2 });
+  const hub2 = new MockHub({ tokens: { ['a'.repeat(64)]: null }, expectedProto: 99 });
   const timers2 = new FakeTimers();
   const ext2 = makeExtension({
     hub: hub2, adapter: new FakeAdapter(), timers: timers2,
@@ -1073,6 +1088,9 @@ await test('auto-pairing: request, console approve, hello; reject backs off; rev
   await flush();
   assert.equal(config.token, token);
   assert.equal(config.browserId, 'edge-dell');
+  assert.equal(config.pairedHost, '127.0.0.1:3220', 'token bound to the paired host:port');
+  assert.ok(hub.events.some((e) => e.event === 'pair_ack' && e.params.requestId === 'req-test-1'),
+    'extension acked after persisting (hub counts the token delivered only then)');
   assert.equal(ext.connection.state, 'connected');
   assert.equal(hub.connectCount, 2, 'pair connection + hello connection');
   // Revoked while connected (hub closes 4003): token cleared, back to pairing.
@@ -1127,6 +1145,50 @@ await test('auto-pairing: request, console approve, hello; reject backs off; rev
   assert.equal(ext4.connection.state, 'pairing');
   assert.equal(hub4.pendingPairs.length, 1);
   ext4.connection.stop();
+});
+
+
+// P1 (PR #9 review): a paired token must never be hello-ed to a different
+// host. Changing the hub address disconnects from the old hub, clears the
+// pairing and pair_requests the new address (§10).
+await test('hub address change clears pairing, never hellos old token to new host', async () => {
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: 'edge-dell' } });
+  const config = {
+    hubUrl: 'ws://127.0.0.1:3220/api/ext', token: 'a'.repeat(64),
+    browserId: 'edge-dell', browserKind: 'edge',
+  };
+  const ext = makeExtension({ hub, adapter: new FakeAdapter(), timers, config });
+  await ext.connection.ensureConnected();
+  await flush();
+  assert.equal(ext.connection.state, 'connected');
+  assert.equal(hub.hellos.length, 1);
+  // User edits the address to another machine (options save + restart).
+  config.hubUrl = 'ws://192.168.1.5:3220/api/ext';
+  await ext.connection.restart();
+  await flush();
+  assert.equal(config.token, null, 'old pairing cleared on address change');
+  assert.equal(config.pairedHost, null);
+  assert.equal(ext.connection.state, 'pairing', 'new address gets a fresh pair_request');
+  assert.equal(hub.pendingPairs.length, 1);
+  assert.ok(!hub.hellos.some((h) => h.url.includes('192.168.1.5')),
+    'no hello (with the old token) was ever sent to the new host');
+  ext.connection.stop();
+
+  // Legacy pairing without pairedHost (pre-binding): also re-pairs instead
+  // of trusting the current address with the stored token.
+  const hub2 = new MockHub({ tokens: {} });
+  const config2 = {
+    hubUrl: 'ws://127.0.0.1:3220/api/ext', token: 'b'.repeat(64),
+    browserId: 'edge-dell', browserKind: 'edge', pairedHost: null,
+  };
+  const ext2 = makeExtension({ hub: hub2, adapter: new FakeAdapter(), timers: new FakeTimers(), config: config2 });
+  await ext2.connection.ensureConnected();
+  await flush();
+  assert.equal(config2.token, null);
+  assert.equal(ext2.connection.state, 'pairing');
+  assert.equal(hub2.hellos.length, 0);
+  ext2.connection.stop();
 });
 
 
@@ -1424,7 +1486,7 @@ await test('fill: insertText verbatim + submit Enter, force/editable rules; uplo
 });
 
 await test('cross-machine upload: chunked content assembled in page (protocol §4)', async () => {
-  const { adapter, req, connection } = await makeStage3();
+  const { adapter, req, connection, tabs } = await makeStage3();
   // Run the injected expressions for real against page stubs.
   const input = { files: null, events: [], dispatchEvent(e) { this.events.push(e.type); return true; } };
   globalThis.window = globalThis;
@@ -1459,6 +1521,7 @@ await test('cross-machine upload: chunked content assembled in page (protocol §
     assert.deepEqual(await req('upload_commit', { site: 'muse', uploadId }), {});
     assert.equal(input.files.length, 1);
     assert.equal(input.files[0].name, 'a.txt');
+    assert.equal(input.files[0].type, 'text/plain', 'MIME type carried into the page File');
     assert.equal(await input.files[0].text(), 'hello cross-machine upload');
     assert.deepEqual(input.events, ['input', 'change']);
     // Oversized declarations refused at begin.
@@ -1470,6 +1533,20 @@ await test('cross-machine upload: chunked content assembled in page (protocol §
     const second = await req('upload_begin', { site: 'muse', files: [{ name: 'b.txt', size: 1 }] });
     await req('upload_abort', { site: 'muse', uploadId: second.uploadId });
     assert.equal(globalThis.__abUpload[second.uploadId], undefined);
+    // Malformed base64 (padding mid-string) is invalid_params, not internal.
+    const third = await req('upload_begin', { site: 'muse', files: [{ name: 'c.txt', size: 4 }] });
+    await assert.rejects(
+      req('upload_chunk', { site: 'muse', uploadId: third.uploadId, fileIndex: 0, offset: 0, data: 'T===' }),
+      (e) => e.code === 'invalid_params',
+    );
+    // Alarm sweep removes expired assemblies from the page; disconnect
+    // abort removes everything in flight (§4 cleanup).
+    tabs.debugger.uploads.get(third.uploadId).expires = 0;
+    assert.equal(await tabs.sweepUploads(), 1);
+    assert.equal(globalThis.__abUpload[third.uploadId], undefined, 'swept from page');
+    const fourth = await req('upload_begin', { site: 'muse', files: [{ name: 'd.txt', size: 1 }] });
+    assert.equal(await tabs.abortAllUploads(), 1);
+    assert.equal(globalThis.__abUpload[fourth.uploadId], undefined, 'aborted from page on disconnect');
   } finally {
     delete globalThis.window; delete globalThis.document; delete globalThis.DataTransfer;
     delete globalThis.__abUpload;

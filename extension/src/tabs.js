@@ -80,6 +80,16 @@ export class TabManager {
     await this.debugger.reconcile();
   }
 
+  // Cross-machine upload assembly cleanup (§4): alarm sweep of expired
+  // assemblies, and local abort of everything in flight on disconnect.
+  async sweepUploads() {
+    return this.debugger.sweepUploads();
+  }
+
+  async abortAllUploads() {
+    return this.debugger.abortAllUploads();
+  }
+
   // Marks and claims share storage.session's lifetime: after an SW restart
   // both are restored before prune/claim decisions, so a prune arriving
   // before the hub re-claims cannot close the previous claim page. The load

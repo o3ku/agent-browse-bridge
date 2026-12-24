@@ -129,6 +129,23 @@ pub struct ExtTokenCfg {
     pub browser: Option<String>,
 }
 
+/// Bare browser product names that mean "this machine's <product>" and expand to `<product>-<machine>`
+/// in `browser_id_for`. Anything else after `@` (or in `defaultBrowser`) is a complete browserId routed
+/// as-is — including names not in this list (`firefox`, `msedge`, a LAN node like `edge-5` or `c`).
+/// Keep in sync with the extension's `detectBrowserKind` and the hub's pair_request kind whitelist.
+pub const BROWSER_PRODUCTS: &[&str] = &["edge", "chrome", "chromium", "vivaldi", "helium", "brave", "opera", "arc"];
+
+/// This machine's name for `<product>-<machine>` labels, sanitized to browserId characters
+/// (COMPUTERNAME, else HOSTNAME; non `[a-z0-9-]` becomes `-`, empty falls back to `pc`).
+/// One implementation for both `browser_id_for` and the pairing suggested name, so they agree
+/// even on hostnames containing `.`/`_`.
+pub fn machine_name() -> String {
+    let raw = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default().to_lowercase();
+    let clean: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
+    let clean = clean.trim_matches('-').to_string();
+    if clean.is_empty() { "pc".to_string() } else { clean.chars().take(48).collect() }
+}
+
 impl Config {
     pub fn load(path: &PathBuf) -> anyhow::Result<Config> {
         let text = std::fs::read_to_string(path)?;
@@ -170,12 +187,11 @@ impl Config {
     /// form means "this machine's <product>", and gets `-<COMPUTERNAME lowercase>` appended.
     pub fn browser_id_for(&self, site: &str) -> Option<String> {
         let raw = crate::types::browser_of(site).map(|b| b.to_string()).or_else(|| self.default_browser.clone())?;
-        let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default().to_lowercase();
+        let host = machine_name();
         if let Some(product) = raw.strip_suffix("-this-computer") {
             return Some(format!("{product}-{host}"));
         }
-        const PRODUCTS: &[&str] = &["edge", "chrome", "chromium", "vivaldi", "helium", "brave", "opera", "arc"];
-        if PRODUCTS.contains(&raw.to_ascii_lowercase().as_str()) {
+        if BROWSER_PRODUCTS.contains(&raw.to_ascii_lowercase().as_str()) {
             Some(format!("{}-{host}", raw.to_ascii_lowercase()))
         } else {
             Some(raw)

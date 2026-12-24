@@ -11,6 +11,7 @@ import {
   ExtError,
   backoffMs,
   byteLength,
+  hostOfHubUrl,
   truncateMessage,
   validBrowserId,
 } from './protocol.js';
@@ -31,9 +32,10 @@ const SUPERSEDED_RETRY_MS = 5 * 60_000;
 
 export class HubConnection {
   // opts:
-  //   getConfig: async () => ({ hubUrl, token?, browserId?, browserKind?, paused? })
-  //   savePairing: async ({ token, browserId, hubUrl }) => void  // pair_result landed
-  //   clearPairing: async () => void  // token revoked/invalid: back to pairing
+  //   getConfig: async () => ({ hubUrl, token?, browserId?, pairedHost?, browserKind?, paused? })
+  //   savePairing: async ({ token, browserId, hubUrl, pairedHost }) => void  // pair_result landed
+  //   clearPairing: async () => void  // token revoked/invalid/address changed: back to pairing
+  //   onDisconnected: () => void      // socket dropped: abort page-side upload assemblies
   //   createSocket: (url) => WebSocket-like { send, close, onopen, onmessage, onclose, onerror }
   //   handlers: { method: async (params) => result }
   //   onConnected: (welcome) => void   // after hello succeeds
@@ -50,6 +52,7 @@ export class HubConnection {
     this.createSocket = opts.createSocket;
     this.handlers = opts.handlers || {};
     this.onConnected = opts.onConnected || (() => {});
+    this.onDisconnected = opts.onDisconnected || (() => {});
     this.onState = opts.onState || (() => {});
     this.log = opts.log || (() => {});
     this.timers = opts.timers || { setTimeout, clearTimeout };
@@ -113,6 +116,7 @@ export class HubConnection {
     this.welcome = null;
     if (socket) {
       try { socket.close(1000, 'config changed'); } catch { /* already gone */ }
+      try { this.onDisconnected(); } catch { /* cleanup only */ }
     }
     this.setState('idle');
     await this.ensureConnected();
@@ -138,12 +142,24 @@ export class HubConnection {
       this.setState('unpaired', '已断开配对：在选项页点「重新配对」');
       return;
     }
-    // Paired (stored token + hub-assigned browserId) -> hello; otherwise the
-    // auto-pair flow: pair_request and wait for the console to confirm (§2.1).
-    // A token without a usable browserId is a leftover of the old link flow:
-    // drop it and pair afresh so the hub assigns the name.
-    this.pairing = !(config.token && validBrowserId(config.browserId));
-    if (this.pairing && config.token) await this.clearPairing();
+    // Paired (stored token + hub-assigned browserId + pairedHost matching the
+    // current address) -> hello; otherwise the auto-pair flow: pair_request
+    // and wait for the console to confirm (§2.1). A token is only valid for
+    // the host:port it was paired with (§10): changing the hub address means
+    // disconnecting from the old hub, clearing the old pairing and asking the
+    // new address afresh — never hello-ing the old token to a new host. A
+    // token without a usable browserId (old link flow) or without pairedHost
+    // (paired before this binding existed) is likewise dropped and re-paired.
+    const host = hostOfHubUrl(config.hubUrl);
+    this.currentHubUrl = config.hubUrl;
+    this.pairing = !(config.token && validBrowserId(config.browserId)
+      && config.pairedHost && host && config.pairedHost === host);
+    if (this.pairing && config.token) {
+      if (config.pairedHost && host && config.pairedHost !== host) {
+        this.log(`hub 地址已变更（${config.pairedHost} -> ${host}），清除旧配对后向新地址重新配对`);
+      }
+      await this.clearPairing();
+    }
     const gen = ++this.generation;
     this.setState('connecting', config.hubUrl);
     let socket;
@@ -205,6 +221,10 @@ export class HubConnection {
       this.welcome = null;
       this.clearTimer('handshakeTimer');
       this.clearTimer('watchdogTimer');
+      // Page-side upload assemblies cannot outlive the connection that was
+      // feeding them (§4): abort locally instead of leaving up to 64 MiB in
+      // the page until expiry/navigation.
+      try { this.onDisconnected(); } catch { /* cleanup only */ }
       if (this.stopped) return;
       if (event && event.code === 4001) {
         // Same browserId + same token reconnected elsewhere (protocol §2.6):
@@ -237,6 +257,13 @@ export class HubConnection {
           this.ensureConnected();
         });
         return;
+      }
+      if (this.pairing && event && (event.code === 4006 || event.code === 4007) && !this.pairRetryMs) {
+        // Pairing decision close whose pair_result/pair_rejected event we
+        // never saw (lost frame): do not fast-reconnect and spam a new card;
+        // back off like an expired request (§2.1).
+        this.pairRetryMs = PAIR_RETRY_MS;
+        this.detail = '配对结果未收到，稍后自动重新请求';
       }
       if (this.pairRetryMs) {
         const detail = this.detail;
@@ -459,10 +486,24 @@ export class HubConnection {
       this.reconnectNow = true;
       this.setState('waiting', `已配对为 ${browserId}，连接中…`);
       this.pairingWrite = (async () => {
-        const config = await this.getConfig().catch(() => null);
-        await this.savePairing({ token, browserId, hubUrl: config?.hubUrl });
+        await this.savePairing({
+          token, browserId,
+          hubUrl: this.currentHubUrl,
+          pairedHost: hostOfHubUrl(this.currentHubUrl),
+        });
       })();
-      await this.pairingWrite.catch(() => {});
+      const saved = await this.pairingWrite.then(() => true, () => false);
+      if (saved) {
+        // pair_ack (§2.1): only now does the hub count the token delivered;
+        // without it the hub rolls the token back instead of leaving an
+        // orphan bound to this name. Sent before our own close below, so
+        // frame order on the socket guarantees the hub sees it first.
+        this.sendRaw({ event: 'pair_ack', params: { requestId: params.requestId || this.pairRequestId } });
+      } else {
+        this.log('pair_result 落盘失败，不回 pair_ack（hub 将回滚令牌）');
+        this.reconnectNow = false;
+        this.pairRetryMs = PAIR_RETRY_MS;
+      }
       if (gen !== this.generation) return;
       this.log(`配对成功：节点 ${browserId}，重连 hello`);
     } else {
@@ -488,7 +529,7 @@ export class HubConnection {
         ok: false,
         error: {
           code: 'unknown_method',
-          message: `unknown method: ${method} (extension ${EXT_VERSION})`,
+          message: `unknown method: ${method} (extension ${EXT_VERSION}, proto ${PROTO_VERSION}): 请升级这台机器上的扩展（重新加载 extension/ 文件夹）`,
         },
       });
       return;
