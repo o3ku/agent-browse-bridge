@@ -44,14 +44,13 @@ Hub 由 supervisor 守护、挂了会自动拉起；不在跑就告诉用户，*
 | 键 | 含义 |
 |---|---|
 | `muse` / `hark` | 本机默认浏览器的 muse.ai / hark.com |
-| `muse@<浏览器>`，如 `muse@helium-this-computer` | 本机另一个浏览器（同站多账号靠这个区分） |
-| `muse@@<nodeId>` / `muse@<浏览器>@<nodeId>` | 远程机器的站点（有向访问链接）：节点 id 是**后缀**；默认浏览器时中间段为空，所以是双 `@` |
-| `@<nodeId>` | 只是任务列表里 peer 的占位/离线条目，不是可用的 site |
+| `muse@<浏览器>`，如 `muse@helium-this-computer` | 另一个浏览器（同站多账号靠这个区分） |
+| `muse@<节点名>`，如 `muse@edge-dell`、`muse@c` | 其它机器上的浏览器：后缀是专用扩展配对确认时定的节点名，单 hub 跨机路由 |
 
 任务名用列表里的原名（含 muse 同名会话的 `#2` 后缀）；列表项 `{id,name,kind:main|project|side,url?}`，能带上 `url` 时优先带（定位更准）。
 
 ```bash
-curl -s -H "Authorization: Bearer $TOKEN" "$HUB/api/tasks"                 # 全部站点（含远程 peer）
+curl -s -H "Authorization: Bearer $TOKEN" "$HUB/api/tasks"                 # 全部站点（含跨机扩展站点）
 curl -s -H "Authorization: Bearer $TOKEN" "$HUB/api/tasks?site=muse"       # 只查一个站点（更快）
 curl -s -H "Authorization: Bearer $TOKEN" "$HUB/api/tasks?site=muse&refresh=1"  # 绕过缓存重列
 # 返回 { "<site>": { "tasks": [...], "error"?: string, "stale"?: bool } }
@@ -83,7 +82,7 @@ curl -s --max-time 900 -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Typ
   - `{outcome:"done", text, timedOut:false, elapsedMs}` — 回复正文在 `text`。
   - `{outcome:"timeout", text:"", timedOut:true, elapsedMs}` — 消息**已发出**只是没等到，**不要重发**，稍后用 `open` 读转录。
   - `{outcome:"awaiting", awaiting:"choice"|"approval", options:[...], text, messageId, summary, timedOut:false, elapsedMs}` — 对方停在选择卡（muse）或授权卡（hark）等用户决定，`text` 是已生成的部分。把 `options` 原样呈现给用户、等用户明确选了再代点（见 §5），**不要替用户同意授权**。
-  - 远程站点出错时回 `{outcome:"error", error}`（仍是 200）；本地参数/定位错误回 4xx `{error}`，鉴权失败 401。
+  - 参数/定位错误回 4xx `{error}`，鉴权失败 401。
 - `ask` 只发纯文本，不能带附件（附件见 §6）。
 
 只发不等：`POST /api/session/send {site,name,text}` 立即回 `{ok:true}` 就异步发送，**不保证送达**（错误被吞）；要确认结果用 `ask`。
@@ -120,7 +119,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o <保存路径> \
 
 ## 7. 停止与会话管理（caps 两站不同）
 
-以 `GET /api/status` 的 `caps` 为准（只含本机站点；远程站点按 muse/hark 家族推断，但对方版本可能不同）。当前实现：
+以 `GET /api/status` 的 `caps` 为准（含跨机扩展站点）。当前实现：
 
 | caps | muse | hark |
 |---|---|---|

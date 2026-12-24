@@ -12,7 +12,7 @@
 //! mints a token, delivered over that same connection. There is no pairing link to paste any more; tokens
 //! issued by the old link flow keep working unchanged.
 //!
-//! This module owns the token store (config `extension.tokens`, same shape as directed-access keys), the
+//! This module owns the token store (config `extension.tokens`), the
 //! connection registry (one per browserId; a same-token reconnect supersedes the old socket with close 4001,
 //! a different token for the same browserId is refused as `duplicate_browser`), claim allocation per
 //! (browser, site) from every `tabs` event, and request/response correlation with hub-side deadlines.
@@ -21,10 +21,10 @@
 //!
 //! Two shapes of status: [`ExtRegistry::console_json`] carries the token list and pending pair requests and
 //! is served only on the console-token route `GET /api/ext`; [`ExtRegistry::status_json`] is what
-//! `/api/status` exposes — reachable with a directed remote key — and therefore carries neither.
+//! `/api/status` exposes and therefore carries neither.
 use crate::browse::BrowseError;
 use crate::config::{expand_browser_id, machine_name, Config, ExtensionCfg, ExtTokenCfg, BROWSER_PRODUCTS};
-use crate::federate::{ct_eq, rand_hex};
+use crate::util::{ct_eq, rand_hex};
 use crate::hub::Bus;
 use crate::types;
 use anyhow::{anyhow, Result};
@@ -504,7 +504,7 @@ impl ExtRegistry {
             created_at_ms: now_ms(), expires_at: now + ttl, tx,
         });
         (self.log)(format!("ext: 收到配对请求（{kind} 扩展 {ext_version}，来源 {ip}，建议节点名 {suggested}），等待控制台确认"));
-        if let Some(bus) = &self.bus { bus.log("info", format!("ext: {kind} 浏览器请求配对（来源 {ip}），在设置 → 远程节点 → 专用扩展确认")); }
+        if let Some(bus) = &self.bus { bus.log("info", format!("ext: {kind} 浏览器请求配对（来源 {ip}），在主界面顶部确认（或设置 → 专用扩展）")); }
         Ok((id, suggested, ttl))
     }
 
@@ -866,7 +866,7 @@ impl ExtRegistry {
                 return Ok(());
             }
             if t0.elapsed() >= timeout {
-                return Err(anyhow!("专用扩展未连接（{}）：在浏览器里加载 extension/（load-unpacked）后它会自动请求配对，在 hub 控制台「设置 → 远程节点 → 专用扩展」确认，节点名填 {}", missing.join(", "), self.browsers().join(" 或 ")));
+                return Err(anyhow!("专用扩展未连接（{}）：在浏览器里加载 extension/（load-unpacked）后它会自动请求配对，在 hub 控制台主界面顶部确认（或「设置 → 专用扩展」），节点名填 {}", missing.join(", "), self.browsers().join(" 或 ")));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -1088,7 +1088,7 @@ impl ExtRegistry {
         }
         v
     }
-    /// What `/api/status` exposes (reachable with a directed remote key): browsers and connection state only.
+    /// What `/api/status` exposes: browsers and connection state only (never tokens or pending pairs).
     pub fn status_json(&self) -> Value {
         if let Some((at, v)) = self.status_cache.lock().as_ref() { if at.elapsed() < Duration::from_secs(2) { return v.clone(); } }
         let v = self.status_locked(false);

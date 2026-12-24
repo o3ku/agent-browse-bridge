@@ -1,7 +1,7 @@
 # agent-bridge 配置样例（Rust hub）。复制为 config.yaml 放在 hub 根目录（exe / page / public 同级，
 # 或用环境变量 AGENT_BRIDGE_ROOT 指到该目录）后按需修改；没有 ~/.config 之类的备用位置。
 # 密钥不要提交到仓库。这里只列真正生效的字段；旧 config 里的死配置段（channels / notify / browsers /
-# defaultTask / web.enabled，飞书 / 钉钉等 IM 通道与主动通知未移植）留着不会报错，但启动时会 log 警告
+# defaultTask / web.enabled / remoteAccess / remotes（IM 通道未移植；有向远程节点已移除）留着不会报错，启动时会 log 警告
 # 「未移植/不生效」，可直接删掉。
 
 relay: http://127.0.0.1:19988        # OpenCode Browse relay（默认 19988）
@@ -13,7 +13,7 @@ defaultBrowser: edge
 # 没有单独的 browsers: 段。Firefox（BiDi 路线）已退役，只支持 Chromium 系浏览器 + Browse 扩展。
 # 页面驱动（issue #4）：默认 browse = Browse relay + 商店里的 Browse 扩展；extension = hub 自带的专用扩展
 # （extension/，load-unpacked），经 ws://127.0.0.1:<port>/api/ext 直连 hub：装好自动请求配对，控制台
-# 「专用扩展」卡片确认后 hub 下发令牌并写进下面的 extension: 段（每浏览器一把，绑定节点名，可吊销）。
+# 主界面顶部（或设置「专用扩展」）确认后 hub 下发令牌并写进下面的 extension: 段（每浏览器一把，绑定节点名，可吊销）。
 # 节点名默认 <浏览器>-<本机名>（如 vivaldi-dell），确认时可改；tabs 后缀写完整节点名原样路由
 # （如 muse@edge-5、muse@c），只有裸产品名展开为本机 <产品>-<机器名>。裸产品名白名单：
 # edge/chrome/chromium/vivaldi/helium/brave/opera/arc（含 defaultBrowser）；不在表里的裸名
@@ -48,10 +48,5 @@ web:                                 # 内置控制台 http://127.0.0.1:3220/#to
   # releaseToken: <github token>     # 私有仓库自更新用（repo 读权限）；也可用环境变量 AGENT_BRIDGE_RELEASE_TOKEN
   # releaseRepo: owner/repo          # 自更新的 GitHub 仓库（默认 o3ku/agent-browse-bridge）；fork 安装填 fork，如 iiwu/agent-browse-bridge
 
-# 有向远程访问（v0.3.59，通常由控制台「远程节点」页自动写入，不要手填密钥）：
-# remoteAccess:                     # 本机发出的访问密钥：谁持有谁能驱动本机会话（不能改配置/重启/管密钥）
-#   keys:
-#     - { id: <id>, label: b, key: <64位hex>, createdAt: <ms> }
-# remotes:                          # 本机控制的远程节点（粘贴对方访问链接添加；单向，不给对方任何权限）
-#   - { node: <对方节点id>, name: c, addr: 192.168.1.5:3220, key: <64位hex>, addedAt: <ms> }
-# 被控端需 web.host: 0.0.0.0（或局域网/Tailscale 地址）并放行防火墙 TCP 3220，主控端才能连入。
+# 跨机：单 hub + 专用扩展（见上 driver 段）；旧版有向远程节点的 remoteAccess / remotes 段已移除，
+# 旧 config 里留着会被忽略并在启动时警告，控制台保存时自动删掉。

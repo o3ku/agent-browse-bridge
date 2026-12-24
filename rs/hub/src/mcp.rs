@@ -1,7 +1,7 @@
 //! Streamable HTTP MCP endpoint (POST /mcp): JSON-RPC 2.0, stateless.
 //!
 //! The protocol layer here is pure (request Value in, response Value out) so it is unit-testable without a
-//! hub; web.rs owns auth and the async tool dispatch, reusing the same session/federation logic as /api/*.
+//! hub; web.rs owns auth and the async tool dispatch, reusing the same session logic as /api/*.
 //! Stateless by design: no Mcp-Session-Id is issued or required (a client that sends one is accepted and
 //! ignored), every POST is self-contained, and there is no server-initiated stream — GET /mcp answers 405,
 //! which the Streamable HTTP spec explicitly allows for servers that do not offer an SSE stream.
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 /// of these, otherwise answer with the newest we support (the client then decides whether to proceed).
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
-const SITE_DESC: &str = "Site key: \"muse\" or \"hark\" (default browser), \"muse@<browser>\" for another local browser/account (e.g. \"muse@helium-this-computer\"), or a federated peer site with the node id as suffix: \"muse@@<nodeId>\" / \"muse@<browser>@<nodeId>\". Call list_tasks/status first to learn the real keys; never guess.";
+const SITE_DESC: &str = "Site key: \"muse\" or \"hark\" (default browser), or \"muse@<browser>\" for another browser/account/machine (e.g. \"muse@helium-this-computer\", \"muse@edge-dell\", \"muse@c\" — the suffix is the paired extension's node name). Call list_tasks/status first to learn the real keys; never guess.";
 const TASK_DESC: &str = "Task (conversation) name exactly as list_tasks reports it, including any \" #2\" suffix for same-name muse chats. \"Main chat\" is the main conversation.";
 
 fn site_schema() -> Value { json!({ "type": "string", "description": SITE_DESC }) }
@@ -33,7 +33,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "list_tasks",
-            "description": "List tasks (conversations) per site, including federated peer sites. Without site, lists every site; with site, only that one (faster). Each entry: {id, name, kind: main|project|side, url?}. Read-only, but listing may read the site's page.",
+            "description": "List tasks (conversations) per site. Without site, lists every site; with site, only that one (faster). Each entry: {id, name, kind: main|project|side, url?}. Read-only, but listing may read the site's page.",
             "inputSchema": { "type": "object", "properties": {
                 "site": site_schema(),
                 "refresh": { "type": "boolean", "description": "Bypass the 60 s task-list cache and re-read the page." }
@@ -57,7 +57,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "status",
-            "description": "Per-site agent state: activity (busy/text/awaiting/blocked quota), authRequired (site needs re-login), lastPing heartbeat, current task, caps, plus federated peer state. Read-only.",
+            "description": "Per-site agent state: activity (busy/text/awaiting/blocked quota), authRequired (site needs re-login), lastPing heartbeat, current task, caps. Read-only.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -121,7 +121,7 @@ pub fn handle_message(msg: &Value) -> Action {
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "agent-bridge", "version": crate::update::CURRENT },
-                "instructions": "Drives the user's logged-in hark.com / muse.ai pages through their local browser. Default to read-only tools (list_tasks, read_transcript, status); ask/send/create_task/decide act as the user and need their explicit request. Site keys: muse/hark, muse@<browser>, muse@@<nodeId> for federated peers — learn real keys from list_tasks/status."
+                "instructions": "Drives the user's logged-in hark.com / muse.ai pages through their local browser. Default to read-only tools (list_tasks, read_transcript, status); ask/send/create_task/decide act as the user and need their explicit request. Site keys: muse/hark, muse@<browser> (suffix = paired extension node name, incl. other machines) — learn real keys from list_tasks/status."
             })))
         }
         "ping" => Action::Reply(result(id, json!({}))),

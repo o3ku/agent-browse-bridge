@@ -7,7 +7,6 @@ mod adapter;
 mod browse;
 mod config;
 mod ext;
-mod federate;
 mod hark;
 mod hub;
 mod mcp;
@@ -18,6 +17,7 @@ mod supervisor;
 mod tray;
 mod types;
 mod update;
+mod util;
 mod web;
 
 use adapter::{AdapterContext, SiteAdapter};
@@ -167,12 +167,6 @@ async fn run() -> Result<()> {
         });
     }
     let sessions = session::Sessions::with_prevent_sleep(hub.clone(), cfg.prevent_sleep.unwrap_or(true));
-    // Federation: this node's id (root/.runtime/node.id); remotes/access keys live in config.yaml.
-    let fed = federate::Federate::load(&root)?;
-    // Directed remote access lives in config.yaml (remotes + remoteAccess.keys), not .runtime.
-    fed.init_remote(&cfg, cfg_path.clone());
-    (log)(format!("federation node {} ({})", fed.node_info().id, fed.node_info().name));
-
     // Heartbeat: every N minutes probe each site and reopen a hung tab (src/index.ts heartbeat).
     {
         let hub = hub.clone(); let bus = bus.clone(); let minutes = cfg.heartbeat_minutes.unwrap_or(10).max(1);
@@ -255,7 +249,7 @@ async fn run() -> Result<()> {
     let host = web.host.clone().unwrap_or_else(|| "127.0.0.1".into());
     let port = std::env::var("AGENT_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).or(web.port).unwrap_or(3220);
     let web_token = web.token.clone().or_else(|| std::env::var("AGENT_BRIDGE_WEB_TOKEN").ok()).unwrap_or_else(|| format!("tk-{}", rand_suffix()));
-    let deps = Arc::new(web::WebDeps { cfg: cfg.clone(), cfg_path: cfg_path.clone(), token: web_token.clone(), hub: hub.clone(), sessions: sessions.clone(), browse: browse.clone(), started_at, public_dir: root.join("public"), sites: sites_out, updater: updater.clone(), fed: fed.clone(), ext: ext.clone(), port: listen_port.clone() });
+    let deps = Arc::new(web::WebDeps { cfg: cfg.clone(), cfg_path: cfg_path.clone(), token: web_token.clone(), hub: hub.clone(), sessions: sessions.clone(), browse: browse.clone(), started_at, public_dir: root.join("public"), sites: sites_out, updater: updater.clone(), ext: ext.clone(), port: listen_port.clone() });
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
     (log)(format!("config: {}", cfg_path.display()));
     (log)(format!("web console: http://127.0.0.1:{port}/#token={web_token}"));

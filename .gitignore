@@ -28,7 +28,7 @@ __pycache__/
 # Rust supervisor binary: built from rs/ (cargo build --release); the Release zip / install.ps1 ships it at the root
 scripts/*.exe
 
-# federation state: node id + pair tokens (secrets)
+# runtime state (may hold secrets)
 .runtime/
 
 # supervisor update bookkeeping

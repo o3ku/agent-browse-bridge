@@ -23,13 +23,13 @@
 ```
 hub (Rust)                                 browser（Edge / Vivaldi）
 ┌────────────────────────────┐            ┌──────────────────────────────────┐
-│ /api/*  控制台 + federation│            │ agent-bridge 扩展（MV3）          │
+│ /api/*  控制台             │            │ agent-bridge 扩展（MV3）          │
 │ /api/ext  WebSocket 服务端 │◄───────────┼─ service worker：WebSocket 客户端 │
 │   扩展令牌鉴权              │  JSON 帧   │   ├ chrome.tabs      清单/claim │
 │ ExtensionDriver             │  req/rsp   │   ├ chrome.scripting eval/观察器 │
 │   = SiteAdapter 的 browse   │  event     │   ├ chrome.debugger  AX/真实输入│
 │ page 事件 → bus.page_event  │◄───────────┼─ content script（MAIN world）    │
-│   → SSE "page" / fed/events │            │   MutationObserver → SW → hub   │
+│   → SSE "page"             │            │   MutationObserver → SW → hub   │
 └────────────────────────────┘            └──────────────────────────────────┘
 ```
 
@@ -49,7 +49,7 @@ hub (Rust)                                 browser（Edge / Vivaldi）
 | `click(selector)` | relay | 与 ref 一样是**可信点击**（selector 先解析为 backendDOMNodeId），DOM click 只作兜底 |
 | `press` / `fill` | relay | `Input.dispatchKeyEvent` / `Input.insertText`（React 受控 composer 友好） |
 | `upload` | relay `upload` | `DOM.setFileInputFiles` + 点附件按钮兜底（同 now） |
-| 页面事件 | 无（轮询） | content script（MAIN world，`registerContentScripts` 跨导航持久）装观察器（复用 `OBSERVER_JS` 的指纹门控 + 节流）→ `chrome.runtime.sendMessage` → SW → WS `event: page` → hub `bus.page_event` → SSE / fed/events（v0.3.65 保留了这套管线） |
+| 页面事件 | 无（轮询） | content script（MAIN world，`registerContentScripts` 跨导航持久）装观察器（复用 `OBSERVER_JS` 的指纹门控 + 节流）→ `chrome.runtime.sendMessage` → SW → WS `event: page` → hub `bus.page_event` → SSE "page" |
 | `download` | 页内 `download.js` | 同一段页内脚本，经 `scripting` 注入 |
 | `status` | relay status | SW 上报 `{browserId, extVersion, tabs, attachedSites}` |
 

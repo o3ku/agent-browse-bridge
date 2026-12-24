@@ -20,17 +20,15 @@ pub struct Config {
     pub default_browser: Option<String>,
     pub tracker: Option<TrackerCfg>,
     pub web: Option<WebCfg>,
-    /// Directed remote access (v0.3.59): keys THIS node issued so other hubs/browsers can drive
-    /// it (one per controller, revocable), and `remotes` this node controls. Both live in
-    /// config.yaml (not .runtime) so a reinstall that keeps config.yaml keeps the relationships.
-    pub remote_access: Option<RemoteAccessCfg>,
-    pub remotes: Option<Vec<RemoteNodeCfg>>,
+    // Directed remote access (`remoteAccess` / `remotes`, v0.3.59) was removed: cross-machine is
+    // single-hub + dedicated extension (`muse@<node>`). Old configs still carrying those sections
+    // parse fine (unknown fields ignored) and earn a dead-key warning; a console save strips them.
     /// Page driver: `browse` (default: the Browse relay + its extension) or `extension` (the dedicated
     /// MV3 extension in extension/ speaking docs/ext-protocol.md over /api/ext). Any other value warns and
     /// behaves as browse.
     pub driver: Option<String>,
     /// Dedicated-extension pairing tokens (issue #4): one per browser, bound to the browser label at first
-    /// hello, revocable from the console. Same masking/round-trip rules as directed-access keys.
+    /// hello, revocable from the console. Masked in GET /api/config like every credential.
     pub extension: Option<ExtensionCfg>,
     pub heartbeat_minutes: Option<u64>,
     /// Page heartbeat interval in seconds (read-only eval per managed tab, keeps the page from being
@@ -72,39 +70,6 @@ pub struct WebCfg {
     /// to the fork so the 6 h check + console update button follow the fork's releases.
     #[serde(rename = "releaseRepo")]
     pub release_repo: Option<String>,
-}
-
-/// Keys this node issued for directed remote access: whoever holds a key may drive this node's
-/// sites (session surface only — never config/restart/key management). One key per controller
-/// (label = which machine), so revoking one controller does not disturb the others.
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RemoteAccessCfg {
-    pub keys: Vec<RemoteKeyCfg>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RemoteKeyCfg {
-    pub id: String,
-    pub label: String,
-    /// >=32 random bytes, hex. Masked in GET /api/config like every other credential.
-    pub key: String,
-    pub created_at: i64,
-}
-
-/// A remote node this hub controls, added by pasting its access link. Directional: listing a
-/// node here grants it nothing on this machine.
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RemoteNodeCfg {
-    pub node: String,
-    pub name: String,
-    pub addr: String,
-    pub key: String,
-    pub added_at: i64,
-    #[serde(skip)]
-    pub last_seen: Option<i64>,
 }
 
 /// Pairing tokens for the dedicated extension (issue #4, docs/ext-protocol.md §2.1/§10). A token is minted
@@ -235,6 +200,8 @@ pub fn dead_key_warnings(text: &str) -> Vec<String> {
         ("notify", "主动通知未移植"),
         ("defaultTask", "IM 新会话默认绑定未移植，仅 /api/status 回显"),
         ("cdp", "CDP 驱动已在 v0.3.65 移除，这一段不再读取"),
+        ("remoteAccess", "有向远程节点已移除，跨机改用单 hub + 专用扩展（muse@<节点名>）"),
+        ("remotes", "有向远程节点已移除，跨机改用单 hub + 专用扩展（muse@<节点名>）"),
     ];
     let Ok(serde_yaml::Value::Mapping(root)) = serde_yaml::from_str::<serde_yaml::Value>(text) else { return Vec::new() };
     let has = |m: &serde_yaml::Mapping, k: &str| m.contains_key(k);
@@ -307,6 +274,8 @@ mod tests {
             "relay: http://127.0.0.1:19988\n\
              tabs:\n  hark: hark\n\
              driver: cdp\ncdp:\n  port: 9333\n\
+             remoteAccess:\n  keys:\n    - { id: k1, label: b, key: aaaa, createdAt: 1 }\n\
+             remotes:\n  - { node: n1, name: c, addr: 192.168.1.5:3220, key: bbbb, addedAt: 2 }\n\
              browsers:\n  helium-this-computer:\n    connect: false\n\
              defaultTask:\n  site: hark\n  name: Main chat\n\
              channels:\n  console:\n    enabled: true\n  feishu:\n    enabled: false\n    appId: cli_xxx\n    appSecret: xxx\n\
@@ -317,8 +286,8 @@ mod tests {
         assert_eq!(c.sites(), vec!["hark".to_string()]);
         assert_eq!(c.web.as_ref().and_then(|w| w.port), Some(3220));
         let w = dead_key_warnings(text);
-        assert_eq!(w.len(), 6, "one warning per dead key: {w:?}");
-        for key in ["browsers", "channels", "notify", "defaultTask", "web.enabled", "cdp"] {
+        assert_eq!(w.len(), 8, "one warning per dead key: {w:?}");
+        for key in ["browsers", "channels", "notify", "defaultTask", "web.enabled", "cdp", "remoteAccess", "remotes"] {
             assert!(w.iter().any(|m| m.contains(key) && m.contains("不生效")), "warning for {key}: {w:?}");
         }
         // `driver:` is live again (browse | extension); the removed CDP value warns separately instead of being dead.

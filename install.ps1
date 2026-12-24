@@ -141,7 +141,7 @@ if ($Driver -eq 'extension') {
   Say "1) unzip: the extension/ folder next to agent-bridge.exe"
   Say "2) Edge/Vivaldi: extensions page -> developer mode -> Load unpacked -> that folder"
   Say "3) config.yaml: driver: extension  (+ defaultBrowser: <product>, e.g. vivaldi)"
-  Say "4) the extension auto-connects and requests pairing: hub console -> Settings -> 远程节点 -> 专用扩展,"
+  Say "4) the extension auto-connects and requests pairing: hub console main view top (or Settings -> 专用扩展),"
   Say "   confirm the pending card (node name defaults to <product>-<COMPUTERNAME lowercase>, e.g. vivaldi-$($env:COMPUTERNAME.ToLower()))"
   $browse = $null
 } else {
@@ -270,7 +270,7 @@ if ($wantOpen -and $NoStart) {
   Say "not opening the console page (-NoStart: the hub is not running yet); open the URL above after starting it"
 } elseif ($wantOpen) {
   $escToken = [Uri]::EscapeDataString([string]$token)
-  $guide = if ($Driver -eq 'extension') { "http://127.0.0.1:$port/#settings=set-peers&token=$escToken" }
+  $guide = if ($Driver -eq 'extension') { "http://127.0.0.1:$port/#settings=set-ext&token=$escToken" }
            else { "http://127.0.0.1:$port/#token=$escToken" }
   try {
     Start-Process $guide

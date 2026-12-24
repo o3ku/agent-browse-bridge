@@ -4,7 +4,9 @@
 //!   agent-bridge.exe --hub        the hub (spawned by the supervisor; also runnable by hand)
 //! - runs the hub as a child (this exe with --hub, or AGENT_BRIDGE_HUB_CMD for a foreign hub such as the Node one),
 //!   stdout/stderr appended to logs/hub-YYYY-MM-DD.log
-//! - restarts the hub when it exits (10 s later, up to 60 s after rapid crashes)
+//! - restarts the hub the moment it exits (child-exit is polled in 100 ms slices, not on the health
+//!   tick): an intentional restart (POST /api/restart, exit code 75; tray/hung kills) relaunches
+//!   immediately, a crash backs off exponentially (1 s doubling to 60 s) while crashes stay rapid
 //! - kills and restarts a hub that fails GET /api/health three times in a row (checked every 30 s), also one it did
 //!   not start itself (a hub that was already running when the supervisor came up)
 //! - Ctrl+C / close takes the hub down with it
@@ -21,6 +23,16 @@ use std::{env, thread};
 
 // 10 s (was 30 s): a hung hub is detected and restarted up to 20 s sooner; the check is one loopback GET.
 const HEALTH_MS: u64 = 10_000;
+/// Exit code the hub uses for an intentional restart (POST /api/restart): the supervisor
+/// relaunches immediately, with no crash backoff. (EX_TEMPFAIL, borrowed from sysexits.)
+pub const RESTART_EXIT_CODE: i32 = 75;
+
+/// Crash restart delay: `rapid` = consecutive exits after <60 s of runtime (0 = the hub ran
+/// a while before dying). 1 s doubling to a 60 s cap, so a crash loop cannot spin but a
+/// one-off crash is back in about a second.
+fn crash_delay_ms(rapid: u32) -> u64 {
+    if rapid == 0 { 1_000 } else { (1_000u64 << rapid.min(6)).min(60_000) }
+}
 const FAILS_BEFORE_KILL: u32 = 3;
 const LOCK_PORT: u16 = 3221;
 
@@ -146,6 +158,8 @@ impl Supervisor {
         let mut started_at = Instant::now();
         let mut crashes: u32 = 0;
         let mut failures: u32 = 0;
+        // The next child exit is one we asked for (tray restart / hung kill): relaunch at once.
+        let mut intentional = false;
 
         // The Browse relay is not ours and nobody else starts it: without it the hub is up but every page call fails
         // ("relay error" in the console's trace pane). Bring it up if :19988 is not listening, now and on every health
@@ -206,39 +220,56 @@ impl Supervisor {
                 if up { TRAY.hub_uptime.store(started_at.elapsed().as_secs(), SeqCst); }
                 TRAY.relay_up.store(TcpStream::connect_timeout(&"127.0.0.1:19988".parse().unwrap(), Duration::from_millis(200)).is_ok(), SeqCst);
                 crate::tray::refresh();
-                // "restart hub" from the tray: kill it; the loop's normal path brings it back.
-                if TRAY.restart.swap(false, SeqCst) { if let Some(c) = child.as_mut() { if !has_exited(c) { self.log("tray: restart hub"); kill_tree(c.id()); } } }
             }
-            // Sleep in short slices so Ctrl+C / shutdown is honoured promptly.
-            let mut slept = 0u64;
-            while slept < HEALTH_MS {
-                if STOPPING.load(Ordering::SeqCst) {
-                    break;
+            // Wait out the health interval in 100 ms slices, breaking the moment something
+            // needs the loop: the child exited (restart now, not at the next tick), a stop
+            // was requested, the tray asked for a restart, or an update landed.
+            let mut exited: Option<std::process::ExitStatus> = None;
+            let wait_until = Instant::now() + Duration::from_millis(HEALTH_MS);
+            while Instant::now() < wait_until {
+                if STOPPING.load(Ordering::SeqCst) { break; }
+                if TRAY.restart.swap(false, Ordering::SeqCst) {
+                    if let Some(c) = child.as_mut() {
+                        if !has_exited(c) { self.log("tray: restart hub"); intentional = true; kill_tree(c.id()); }
+                    }
                 }
-                thread::sleep(Duration::from_millis(200));
-                slept += 200;
+                if let Some(c) = child.as_mut() {
+                    if let Ok(Some(status)) = c.try_wait() { exited = Some(status); break; }
+                }
+                if let Some(exe) = env::current_exe().ok() {
+                    if update::pending_marker(&exe).is_some() { break; } // the loop top applies it
+                }
+                thread::sleep(Duration::from_millis(100));
             }
             if STOPPING.load(Ordering::SeqCst) {
                 continue;
             }
-
-            // Reap a child that exited since the last tick: restart with backoff.
-            if let Some(c) = child.as_mut() {
-                if let Some(status) = c.try_wait().expect("try_wait") {
-                    let secs = started_at.elapsed().as_secs();
-                    self.log(&format!("hub exit code={} after {secs}s", status.code().unwrap_or(-1)));
-                    // A hub that ran for a while and then died (or was killed by hand to load new code) restarts
-                    // after the short delay.
-                    crashes = if secs < 60 { crashes + 1 } else { 0 };
-                    let delay = (10_000u64 * (crashes as u64 + 1)).min(60_000);
-                    self.log(&format!("hub exited; restart in {}s", delay / 1000));
-                    child = None;
-                    if !self.sleep_unless_stopping(delay) {
-                        continue;
-                    }
+            if let Some(status) = exited {
+                let secs = started_at.elapsed().as_secs();
+                let code = status.code().unwrap_or(-1);
+                self.log(&format!("hub exit code={code} after {secs}s"));
+                child = None;
+                failures = 0;
+                if intentional || code == RESTART_EXIT_CODE {
+                    // Asked-for restart: back up immediately, no backoff, crash streak cleared.
+                    intentional = false;
+                    crashes = 0;
+                    self.log("hub restart requested; relaunching now");
                     self.start(&mut child, &mut started_at);
                     continue;
                 }
+                // Crash: back off while crashes stay rapid (<60 s of runtime each).
+                crashes = if secs < 60 { crashes + 1 } else { 0 };
+                let delay = crash_delay_ms(crashes);
+                self.log(&format!("hub crashed; restart in {}ms (rapid streak {crashes})", delay));
+                if !self.sleep_unless_stopping(delay) {
+                    continue;
+                }
+                self.start(&mut child, &mut started_at);
+                continue;
+            }
+            if let Some(exe) = env::current_exe().ok() {
+                if update::pending_marker(&exe).is_some() { continue; } // the loop top applies it
             }
 
             if healthy(self.port) {
@@ -261,9 +292,10 @@ impl Supervisor {
             if alive {
                 if let Some(c) = child.as_ref() {
                     self.log(&format!("hub is hung: killing it (pid {})", c.id()));
+                    intentional = true;
                     kill_tree(c.id());
                 }
-                continue; // the exit branch restarts it
+                continue; // the exit branch restarts it immediately
             }
             // A hub this supervisor did not start: kill whatever holds the port, then start ours.
             for pid in pids_on_port(self.port) {
@@ -281,7 +313,7 @@ impl Supervisor {
             if STOPPING.load(Ordering::SeqCst) {
                 return false;
             }
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(100));
         }
         true
     }
@@ -597,3 +629,17 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn crash_backoff_doubles_to_a_minute() {
+        assert_eq!(crash_delay_ms(0), 1_000); // ran a while, then died: back in ~1 s
+        assert_eq!(crash_delay_ms(1), 2_000);
+        assert_eq!(crash_delay_ms(2), 4_000);
+        assert_eq!(crash_delay_ms(5), 32_000);
+        assert_eq!(crash_delay_ms(6), 60_000);
+        assert_eq!(crash_delay_ms(20), 60_000); // capped, no overflow
+    }
+}

@@ -451,7 +451,7 @@ export class HubConnection {
     this.clearTimer('handshakeTimer');
     if (frame.ok && frame.result?.pending) {
       const name = frame.result.suggestedName || '';
-      this.setState('pairing', `等待 hub 控制台确认配对${name ? `（节点名 ${name}）` : ''}：设置 → 远程节点 → 专用扩展`);
+      this.setState('pairing', `等待 hub 控制台确认配对${name ? `（节点名 ${name}）` : ''}：hub 控制台主界面顶部（或设置 → 专用扩展）`);
       const expires = Number(frame.result.expiresInMs);
       const waitMs = Number.isFinite(expires) && expires > 0 ? expires + 5_000 : 10 * 60_000;
       this.handshakeTimer = this.timers.setTimeout(() => {

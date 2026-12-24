@@ -8,11 +8,11 @@
 - **debugger 不长占**：按需 attach + 空闲 5–10 s 超时 detach（扩展侧计时，hub 在 `welcome.policy` 下发策略；空闲定义见 §6）；一次发送流程（snapshot→click→fill）共用一次 attach。`eval` / `navigate` / 事件观察不走 debugger。
 - **不做广播式自动发现**：不扫端口、不 mDNS。扩展装好自动连默认 `ws://127.0.0.1:3220/api/ext`（或上次配对成功的地址，存 `chrome.storage.local`）；hub 改过端口/在局域网另一台机器时，options 页只改 IP/端口。之后自动连接 + 断线重连。hub 侧靠连接注册表发现浏览器。
 - **配对（自动发现 + 控制台确认）**：未配对扩展连上后发 `pair_request`（浏览器类型/扩展版本/随机请求 ID，无令牌）；hub 控制台出现待确认卡片（可改节点名，默认 `edge-<机器名>`，显示来源 IP），确认后 hub 生成 `rand_hex(32)` 长期密钥经该连接下发，扩展落盘后回 `pair_ack`、再走 `hello` 自动重连（hub 以 `pair_ack` 为送达判据，无 ack 回滚令牌）。**令牌只对配对时的 host:port 有效**：options 页改 hub 地址 = 与旧 hub 断开、清除旧配对、向新地址重新 `pair_request`，旧令牌永不发给新地址。**不做** 6 位一次性码，也不再有配对链接粘贴；确认闸门就是安全边界——待确认请求限流（总数/单 IP/每分钟）+ 10 分钟超时，拒绝后扩展长退避不刷卡片。每浏览器一把独立密钥，可单独吊销；吊销后扩展清除令牌、回到待配对。旧配对链接签发的令牌继续可用。
-- **多浏览器 / 单 hub 跨机**：每浏览器一条 WS 连接，浏览器可以在局域网其它机器上（扩展 options 页填 hub 的局域网 IP/端口，hub 需 `web.host: 0.0.0.0` + 防火墙放行）；hub 按（浏览器, 站点）分配 claim。`@后缀` 是**完整 browserId、原样路由**（配对确认时定的节点名，如 `muse@edge-5`、`muse@c`）；只有裸浏览器产品名（`edge`/`vivaldi`/…，含 `defaultBrowser: edge`）与旧 `name-this-computer` 形式展开为本机 `<产品>-<机器名>`。这样三台机器只跑一个 hub、每台只装扩展，不需要每台 hub + federation。
+- **多浏览器 / 单 hub 跨机**：每浏览器一条 WS 连接，浏览器可以在局域网其它机器上（扩展 options 页填 hub 的局域网 IP/端口，hub 需 `web.host: 0.0.0.0` + 防火墙放行）；hub 按（浏览器, 站点）分配 claim。`@后缀` 是**完整 browserId、原样路由**（配对确认时定的节点名，如 `muse@edge-5`、`muse@c`）；只有裸浏览器产品名（`edge`/`vivaldi`/…，含 `defaultBrowser: edge`）与旧 `name-this-computer` 形式展开为本机 `<产品>-<机器名>`。这样三台机器只跑一个 hub、每台只装扩展（旧 federation/有向远程节点已移除）。
 
 ## 1. 传输与帧格式
 
-- 传输：WebSocket，hub 控制台同端口 `/api/ext`（本机 loopback 或局域网，见 §0 单 hub 跨机；局域网为明文 `ws://`，与远程节点同一取舍，跨网走 Tailscale）。本机不新增任何无鉴权端口；浏览器侧不监听 TCP。hub 校验升级请求 `Origin` 必须是 `chrome-extension://<id>`（http/https/null → 403），防任意本机网页发起升级占握手槽（WebSocket 不受 CORS 约束）。期望 `<id>` 由 manifest 固定 `key` 推导（SHA-256 前 16 字节映射 a–p），hub 按推导值严格比对，不接受任意扩展 origin。
+- 传输：WebSocket，hub 控制台同端口 `/api/ext`（本机 loopback 或局域网，见 §0 单 hub 跨机；局域网为明文 `ws://`，跨网走 Tailscale）。本机不新增任何无鉴权端口；浏览器侧不监听 TCP。hub 校验升级请求 `Origin` 必须是 `chrome-extension://<id>`（http/https/null → 403），防任意本机网页发起升级占握手槽（WebSocket 不受 CORS 约束）。期望 `<id>` 由 manifest 固定 `key` 推导（SHA-256 前 16 字节映射 a–p），hub 按推导值严格比对，不接受任意扩展 origin。
 - 每帧一个 JSON 文本帧，三种形态：
 
 ```jsonc
@@ -240,7 +240,7 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 
 ## 10. 安全
 
-- **扩展独立令牌**：与控制台 token、远程访问密钥三者分离；每浏览器一把，可单独吊销。令牌只在 `pair_result`（下发一次）与 `hello` 首帧出现，不进 URL、不进 HTTP 响应/控制台列表、不进日志；配对时即绑定节点名，旧链接令牌首次 hello 绑定（§2.5）。**令牌只对配对时的 host:port 有效**（扩展存 `pairedHost` 并在连接层校验）：改 hub 地址 = 断开旧 hub、清旧配对、向新地址重新配对，填错 IP / 换机器不会把令牌明文送给另一台主机。局域网为明文 `ws://`（与远程节点同一取舍），跨网段走 Tailscale/SSH 隧道，不要把端口暴露到不可信网络。
+- **扩展独立令牌**：与控制台 token 分离；每浏览器一把，可单独吊销。令牌只在 `pair_result`（下发一次）与 `hello` 首帧出现，不进 URL、不进 HTTP 响应/控制台列表、不进日志；配对时即绑定节点名，旧链接令牌首次 hello 绑定（§2.5）。**令牌只对配对时的 host:port 有效**（扩展存 `pairedHost` 并在连接层校验）：改 hub 地址 = 断开旧 hub、清旧配对、向新地址重新配对，填错 IP / 换机器不会把令牌明文送给另一台主机。局域网为明文 `ws://`，跨网段走 Tailscale/SSH 隧道，不要把端口暴露到不可信网络。
 - **配对确认闸门**：`pair_request` 本身无凭据（Origin 校验只挡网页，本机进程可伪造该头），所以它只能产生一张待确认卡片——令牌的签发必须经控制台确认（控制台 token 鉴权，远程访问密钥够不着 approve/reject 路由）。卡片显示来源 IP 供人核对；待确认限流 + 10 分钟超时防刷屏；拒绝长退避。局域网来源同样只产生卡片，不自动通过。
 - **升级请求校验**：`/api/ext` 升级请求 `Origin` 必须是 `chrome-extension://<id>`，否则 403（§1）；`<id>` 由 manifest 固定 `key` 推导、严格比对，不接受任意扩展 origin。
 - **权限最小化**：`storage`、`tabs`、`scripting`、`debugger`、`tabGroups`、`webNavigation`、`alarms`（`debugger`/`tabGroups` 自首版即声明，避免阶段 3/5 更新新增权限时 load-unpacked 扩展被禁用等用户重新确认）；`host_permissions` 仅 `https://muse.ai/*`、`https://hark.com/*`——协议再通用也开不了别的站点。
