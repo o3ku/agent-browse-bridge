@@ -290,7 +290,16 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>) -> Result<Resp
         if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
         // Tokens with links live only here (console token): /api/status, which a directed remote key may read,
         // gets the token-free status_json (review of PR #6, must-fix 1).
-        if method == Method::GET && path == "/api/ext" { return Ok(jresp(StatusCode::OK, deps.ext.console_json())); }
+        if method == Method::GET && path == "/api/ext" {
+            // The pairing card shows where extension/ lives on THIS machine (next to the exe) so the user can
+            // copy it into the browser's "Load unpacked" dialog; a missing folder is a 0.3.62->0.3.67 jump
+            // (the old updater did not stage it) or a pre-0.3.67 zip.
+            let mut v = deps.ext.console_json();
+            let dir = deps.public_dir.parent().map(|r| r.join("extension")).unwrap_or_else(|| PathBuf::from("extension"));
+            v["extensionDir"] = json!(dir.to_string_lossy());
+            v["extensionPresent"] = json!(dir.join("manifest.json").is_file());
+            return Ok(jresp(StatusCode::OK, v));
+        }
         let body = match read_body(req).await { Ok(b) => serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null), Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
         if method == Method::POST && path == "/api/ext/tokens" {
             let label = body["label"].as_str().unwrap_or("").trim().to_string();
