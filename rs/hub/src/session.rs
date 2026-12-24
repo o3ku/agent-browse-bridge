@@ -803,7 +803,7 @@ mod stress_tests {
     async fn disconnect_mid_switch_errors_then_recovers() {
         let (s, fake, bus) = make();
         fake.st.lock().offline = true;
-        let err = s.open(&r("bbb", "Beta")).await.unwrap_err().to_string();
+        let err = match s.open(&r("bbb", "Beta")).await { Ok(_) => panic!("offline open must fail"), Err(e) => e.to_string() };
         assert!(err.contains("not_connected") || err.contains("没有任务") || err.contains("Beta"), "{err}");
         fake.st.lock().offline = false; // reconnect
         let out = s.open(&r("bbb", "Beta")).await.unwrap();
@@ -822,7 +822,7 @@ mod stress_tests {
         let out = s.open(&r("bbb", "Beta")).await.unwrap();
         assert!(out.showing && out.messages[0].text == "content of bbb");
         s.remove(&r("ccc", "Gamma")).await.unwrap();
-        let err = s.open(&r("ccc", "Gamma")).await.unwrap_err().to_string();
+        let err = match s.open(&r("ccc", "Gamma")).await { Ok(_) => panic!("deleted open must fail"), Err(e) => e.to_string() };
         assert!(err.contains("不存在") || err.contains("not found"), "{err}");
         // Other chats unaffected after the delete.
         let out = s.open(&r("aaa", "Alpha")).await.unwrap();
