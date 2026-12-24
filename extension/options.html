@@ -27,7 +27,7 @@
   <div class="host"><input id="host" type="text" placeholder="127.0.0.1" autocomplete="off" spellcheck="false" aria-label="hub IP 或主机名"></div>
   <div class="port"><input id="port" type="number" placeholder="3220" min="1" max="65535" aria-label="hub 端口"></div>
 </div>
-<div class="hint">默认本机 127.0.0.1:3220；hub 改过端口或在局域网另一台机器上时才需要改。<b>改地址 = 与旧 hub 断开、清除旧配对</b>，向新地址重新请求配对（令牌只对配对时的地址有效，不会发给新地址）。</div>
+<div class="hint">默认本机 127.0.0.1:3220；hub 改过端口或在另一台机器上时才需要改（填能连通 hub 的地址：局域网/虚拟网卡 IP 或主机名）。<b>改地址 = 与旧 hub 断开、清除旧配对</b>，向新地址重新请求配对（令牌只对配对时的地址有效，不会发给新地址）。</div>
 
 <button id="save">保存地址</button>
 <button id="repair" class="secondary">重新配对</button>

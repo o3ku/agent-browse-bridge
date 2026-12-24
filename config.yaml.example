@@ -18,7 +18,7 @@ defaultBrowser: edge
 # （如 muse@edge-5、muse@c），只有裸产品名展开为本机 <产品>-<机器名>。裸产品名白名单：
 # edge/chrome/chromium/vivaldi/helium/brave/opera/arc（含 defaultBrowser）；不在表里的裸名
 # （如 firefox、msedge）按完整节点名原样路由，不再展开。
-# 单 hub 跨机：其它机器只装扩展、options 页填本 hub 局域网 IP（本机需 web.host: 0.0.0.0 + 防火墙），
+# 单 hub 跨机：其它机器只装扩展、options 页填能连通本 hub 的地址（局域网/虚拟网卡 IP 或主机名）（本机需 web.host: 0.0.0.0 + 防火墙），
 # 不必每台跑 hub；跨机上传走分块内容传输，本机浏览器仍走路径直传。
 # driver 不写 = 自动：有已配对扩展时用 extension，没有时用 browse；确认配对会自动补
 # muse@<节点名>/hark@<节点名> 站点（已有站点经 defaultBrowser/后缀展开已覆盖则不重复补）

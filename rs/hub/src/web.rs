@@ -272,8 +272,8 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         if method == Method::POST && path == "/api/ext/pair/approve" {
             let id = body["id"].as_str().unwrap_or("");
             let name = body["name"].as_str().unwrap_or("");
-            let source_ip = body["sourceIp"].as_str().and_then(|x| x.parse::<std::net::IpAddr>().ok());
-            return Ok(match deps.ext.approve_pair_from(id, name, source_ip).await {
+            let request_id = body["requestId"].as_str();
+            return Ok(match deps.ext.approve_pair_from(id, name, request_id).await {
                 Ok(v) => jresp(StatusCode::OK, v),
                 Err((status, msg)) => eresp(status, &msg),
             });

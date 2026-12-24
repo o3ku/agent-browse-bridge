@@ -62,9 +62,10 @@ pub const CLOSE_PAIR_RATE_LIMITED: u16 = 4008;
 /// re-requests after a backoff, so the card comes back rather than the browser staying unpaired forever).
 pub const PAIR_TTL: Duration = Duration::from_secs(600);
 /// Pending-card flood guards: the Origin check stops web pages, but any local process can set that header,
-/// so unauthenticated pair requests are capped in total, per source IP, and per minute per IP.
+/// so unauthenticated pair requests are capped in total and per minute per source IP. There is no
+/// per-IP pending cap: behind a virtual NIC / NAT several hosts share one source IP, and capping by
+/// IP would block legitimate browsers (identity is the persisted requestId, never the source IP).
 pub const MAX_PENDING_PAIRS: usize = 8;
-pub const MAX_PENDING_PAIRS_PER_IP: usize = 4;
 pub const MAX_PAIR_ATTEMPTS_PER_MIN: usize = 12;
 /// Extension id derived from the fixed `key` in `extension/manifest.json` (sha256 of the DER public key,
 /// first 32 hex nibbles mapped 0-9a-f -> a-p). The upgrade request's Origin must be exactly this.
@@ -436,15 +437,15 @@ impl ExtRegistry {
     // ---- auto-pairing (protocol §2.1): pending requests + console decision ----
 
     /// Default node name for the console card: `<kind>-<machine>` for a loopback browser (same machine as
-    /// the hub, matching `browser_id_for`'s `<product>-<COMPUTERNAME>`), `<kind>-<last IP segment>` for a
-    /// LAN browser whose machine name the hub cannot know. Suffixed `-2`, `-3`… when the name is already
-    /// bound to a token, connected, or suggested on another pending card.
+    /// the hub, matching `browser_id_for`'s `<product>-<COMPUTERNAME>`). A remote browser's machine name
+    /// is unknowable and its source IP is NOT an identity (virtual NIC / NAT: the address is a forwarding
+    /// address, may change between reconnects, and may be shared by several hosts), so the suggestion is
+    /// `<kind>-remote` — the user renames it on the card. Suffixed `-2`, `-3`… when already taken.
     fn suggested_pair_name(&self, kind: &str, ip: IpAddr, pending: &[PendingPair]) -> String {
         let base = if ip.is_loopback() {
             format!("{kind}-{}", machine_name())
         } else {
-            let tail = ip.to_string().rsplit(['.', ':']).next().unwrap_or("lan").to_string();
-            format!("{kind}-{tail}")
+            format!("{kind}-remote")
         };
         let taken = |name: &str| {
             self.tokens.lock().iter().any(|t| t.browser.as_deref() == Some(name))
@@ -459,6 +460,31 @@ impl ExtRegistry {
     /// security boundary; these caps only keep the console card list from being flooded.
     fn admit_pair(&self, request_id: &str, kind: &str, ext_version: &str, ip: IpAddr, tx: tokio::sync::mpsc::UnboundedSender<PairDecision>) -> std::result::Result<(String, String, Duration), (&'static str, String, u16)> {
         let now = Instant::now();
+        // Rebind first, before any rate-limit accounting: a known requestId is
+        // the same extension reconnecting (SW recycle / virtual-NIC path or
+        // address change), not a new attempt. Identity is the persisted
+        // requestId alone — the source IP is only the current TCP peer
+        // (display + flood guard); behind a virtual NIC/NAT it may change
+        // between reconnects or be shared by several hosts, so matching on
+        // it minted a fresh card and stranded the console's card as stale.
+        {
+            let mut pending = self.pending_pairs.lock();
+            pending.retain(|p| p.expires_at > now);
+            if let Some(old) = pending.iter_mut().find(|p| p.request_id == request_id) {
+                let ttl = *self.pair_ttl.lock();
+                let old_tx = std::mem::replace(&mut old.tx, tx);
+                old.browser_kind = kind.to_string();
+                old.ext_version = ext_version.to_string();
+                let ip_changed = old.source_ip != ip;
+                old.source_ip = ip;
+                old.expires_at = now + ttl;
+                let out = (old.id.clone(), old.suggested_name.clone(), ttl);
+                drop(pending);
+                let _ = old_tx.send(PairDecision::Superseded);
+                (self.log)(format!("ext: 配对请求重连（{kind}，连接来源 {ip}{}），沿用待确认卡片 {}", if ip_changed { "，来源地址已变" } else { "" }, out.1));
+                return Ok(out);
+            }
+        }
         {
             let mut attempts = self.pair_attempts.lock();
             // Prune every IP, not just this one: the map must not grow without
@@ -476,23 +502,7 @@ impl ExtRegistry {
         }
         let mut pending = self.pending_pairs.lock();
         pending.retain(|p| p.expires_at > now);
-        // Same extension reconnecting (SW recycle / LAN drop) reuses its
-        // persisted requestId: rebind the SAME pending card to the new socket
-        // instead of deleting it on disconnect and minting a new card the
-        // console may not have repainted yet (stale-card approve -> 404).
-        if let Some(old) = pending.iter_mut().find(|p| p.request_id == request_id && p.source_ip == ip) {
-            let ttl = *self.pair_ttl.lock();
-            let old_tx = std::mem::replace(&mut old.tx, tx);
-            old.browser_kind = kind.to_string();
-            old.ext_version = ext_version.to_string();
-            old.expires_at = now + ttl;
-            let out = (old.id.clone(), old.suggested_name.clone(), ttl);
-            drop(pending);
-            let _ = old_tx.send(PairDecision::Superseded);
-            (self.log)(format!("ext: 配对请求重连（{kind}，来源 {ip}），沿用待确认卡片 {}", out.1));
-            return Ok(out);
-        }
-        if pending.len() >= MAX_PENDING_PAIRS || pending.iter().filter(|p| p.source_ip == ip).count() >= MAX_PENDING_PAIRS_PER_IP {
+        if pending.len() >= MAX_PENDING_PAIRS {
             return Err(("pair_rate_limited", "待确认的配对请求过多，请先在 hub 控制台处理".to_string(), CLOSE_PAIR_RATE_LIMITED));
         }
         let suggested = self.suggested_pair_name(kind, ip, &pending);
@@ -530,7 +540,7 @@ impl ExtRegistry {
     /// a token that never reached the extension is rolled back.
     pub async fn approve_pair(&self, id: &str, name: &str) -> std::result::Result<Value, (StatusCode, String)> { self.approve_pair_from(id, name, None).await }
 
-    pub async fn approve_pair_from(&self, id: &str, name: &str, source_ip: Option<IpAddr>) -> std::result::Result<Value, (StatusCode, String)> {
+    pub async fn approve_pair_from(&self, id: &str, name: &str, request_id: Option<&str>) -> std::result::Result<Value, (StatusCode, String)> {
         // Node names are lowercase (suggested names and `browser_id_for` both
         // are): fold case here so `Edge-Dell` binds the name routing expects.
         let name = name.trim().to_ascii_lowercase();
@@ -560,13 +570,13 @@ impl ExtRegistry {
             let pending = {
                 let mut pairs = self.pending_pairs.lock();
                 // Stale card (console tab was backgrounded, request re-created):
-                // if exactly one live pending request matches the card's source
-                // IP, that is unambiguously the browser the user confirmed.
+                // fall back to the extension's persisted requestId — its actual
+                // identity. Never fall back by source IP: behind a virtual
+                // NIC/NAT several hosts share one source address (token could
+                // land on the wrong browser) and one host's address can change.
                 let pos = pairs.iter().position(|p| p.id == id).or_else(|| {
-                    let ip = source_ip?;
-                    let live: Vec<usize> = pairs.iter().enumerate()
-                        .filter(|(_, p)| p.source_ip == ip && !p.tx.is_closed()).map(|(i, _)| i).collect();
-                    if live.len() == 1 { Some(live[0]) } else { None }
+                    let rid = request_id?;
+                    pairs.iter().position(|p| p.request_id == rid)
                 }).ok_or((StatusCode::NOT_FOUND, "配对请求不存在或已过期：等扩展重新请求后刷新控制台再确认".to_string()))?;
                 if self.tokens.lock().iter().any(|t| t.browser.as_deref() == Some(name.as_str())) || self.conns.lock().contains_key(&name) {
                     return Err((StatusCode::CONFLICT, format!("节点名 {name} 已被已配对的浏览器占用：在下方令牌列表吊销它，或换一个名字")));
@@ -1082,7 +1092,7 @@ impl ExtRegistry {
             v["tokens"] = Value::Array(self.tokens.lock().iter().map(|t| json!({ "id": t.id, "label": t.label, "createdAt": t.created_at, "browser": t.browser })).collect());
             let now = Instant::now();
             v["pendingPairs"] = Value::Array(self.pending_pairs.lock().iter().filter(|p| p.expires_at > now).map(|p| json!({
-                "id": p.id, "browserKind": p.browser_kind, "extVersion": p.ext_version, "sourceIp": p.source_ip.to_string(),
+                "id": p.id, "requestId": p.request_id, "browserKind": p.browser_kind, "extVersion": p.ext_version, "sourceIp": p.source_ip.to_string(),
                 "suggestedName": p.suggested_name, "createdAt": p.created_at_ms, "live": !p.tx.is_closed(),
                 "expiresInSec": p.expires_at.duration_since(now).as_secs() })).collect());
         }
@@ -1935,13 +1945,13 @@ mod ws_tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(reg.console_json()["pendingPairs"].as_array().unwrap().len(), 1, "card survives disconnect grace");
         // Reconnect with the persisted requestId: same card id, approve via a
-        // stale id + matching source IP still lands on this browser.
+        // stale id + requestId still lands on this browser.
         let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
         ext.pair_request("edge", "req-rebind").await;
         assert_eq!(ext.recv().await["result"]["pending"], true);
         assert_eq!(reg.console_json()["pendingPairs"][0]["id"], id.as_str(), "same card rebound");
         let approve = tokio::spawn({ let r = reg.clone(); async move {
-            r.approve_pair_from("stale-id", "edge-lan", Some(IpAddr::from([127, 0, 0, 1]))).await } });
+            r.approve_pair_from("stale-id", "edge-lan", Some("req-rebind")).await } });
         let result = ext.recv().await;
         assert_eq!(result["event"], "pair_result");
         ext.pair_ack("req-rebind").await;
@@ -1995,10 +2005,11 @@ mod ws_tests {
         assert_eq!(f["event"], "pair_rejected"); assert_eq!(f["params"]["reason"], "timeout");
         assert_eq!(ext.recv_close().await, CLOSE_PAIR_REJECTED);
         assert_eq!(reg.console_json()["pendingPairs"], json!([]));
-        // Rate limit: per-IP pending cap refuses the next request outright.
+        // Rate limit: total pending cap refuses the next request outright
+        // (no per-IP cap: virtual-NIC/NAT hosts share one source IP).
         *reg.pair_ttl.lock() = Duration::from_secs(600);
         let mut held = Vec::new();
-        for i in 0..MAX_PENDING_PAIRS_PER_IP {
+        for i in 0..MAX_PENDING_PAIRS {
             let (mut e, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
             e.pair_request("edge", &format!("req-flood-{i}")).await;
             assert_eq!(e.recv().await["result"]["pending"], true);
@@ -2171,6 +2182,25 @@ mod ws_tests {
         assert_eq!(mime_for_name("x.unknownext"), "");
         assert_eq!(mime_for_name("photo.JPG"), "image/jpeg");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pair_rebind_survives_source_ip_change() {
+        // Virtual NIC / NAT: the same extension reconnects from a different
+        // source address. Identity is the persisted requestId, so the same
+        // card is rebound (source updated for display), no second card, and
+        // the suggested name carries no IP segment.
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (id1, name, _) = reg.admit_pair("req-vnic", "edge", "0.4.1", IpAddr::from([10, 8, 0, 2]), tx).unwrap();
+        assert_eq!(name, "edge-remote");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (id2, _, _) = reg.admit_pair("req-vnic", "edge", "0.4.1", IpAddr::from([10, 9, 0, 7]), tx).unwrap();
+        assert_eq!(id1, id2, "same card across source-IP change");
+        let pending = reg.console_json()["pendingPairs"].as_array().unwrap().clone();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["sourceIp"], "10.9.0.7", "display shows the actual current peer");
+        assert_eq!(pending[0]["requestId"], "req-vnic");
     }
 
     #[tokio::test]
