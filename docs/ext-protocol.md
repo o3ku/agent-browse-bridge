@@ -6,8 +6,8 @@
 
 - **分发**：不走商店。扩展随 Release zip 分发，load-unpacked 安装；主支持 **Edge + Vivaldi**。manifest 固定 `key`，使扩展 ID 不随解压/安装目录变化——否则换目录重装即换 ID，`storage.local` 里的令牌/地址丢失。
 - **debugger 不长占**：按需 attach + 空闲 5–10 s 超时 detach（扩展侧计时，hub 在 `welcome.policy` 下发策略；空闲定义见 §6）；一次发送流程（snapshot→click→fill）共用一次 attach。`eval` / `navigate` / 事件观察不走 debugger。
-- **不做广播式自动发现**：不扫端口、不 mDNS。扩展默认连 `ws://127.0.0.1:3220/api/ext`；配对链接带实际地址（hub 改过端口也不怕），options 页填一次存 `chrome.storage.local`，之后自动连接 + 断线重连。hub 侧靠连接注册表发现浏览器。
-- **配对**：配对码 = 链接里的 `rand_hex(32)` 长期密钥，**不做** 6 位一次性码（10^6 需限速且多一跳）；链接形如 `http://127.0.0.1:3220/#pair=<key>`，options 页粘贴即存（issue #4 验收 1 的「一次性配对码」按此取舍实现）；配对链接主机只接受 loopback（`127.0.0.1` / `localhost` / `[::1]`），非 loopback 拒绝，防止粘贴远端链接把令牌发往远端。每浏览器一把独立密钥，可单独吊销。
+- **不做广播式自动发现**：不扫端口、不 mDNS。扩展装好自动连默认 `ws://127.0.0.1:3220/api/ext`（或上次配对成功的地址，存 `chrome.storage.local`）；hub 改过端口/在局域网另一台机器时，options 页只改 IP/端口。之后自动连接 + 断线重连。hub 侧靠连接注册表发现浏览器。
+- **配对（自动发现 + 控制台确认）**：未配对扩展连上后发 `pair_request`（浏览器类型/扩展版本/随机请求 ID，无令牌）；hub 控制台出现待确认卡片（可改节点名，默认 `edge-<机器名>`，显示来源 IP），确认后 hub 生成 `rand_hex(32)` 长期密钥经该连接下发，扩展存储后走 `hello` 自动重连。**不做** 6 位一次性码，也不再有配对链接粘贴；确认闸门就是安全边界——待确认请求限流（总数/单 IP/每分钟）+ 10 分钟超时，拒绝后扩展长退避不刷卡片。每浏览器一把独立密钥，可单独吊销；吊销后扩展清除令牌、回到待配对。旧配对链接签发的令牌继续可用。
 - **多浏览器**：每浏览器一条 WS 连接；hub 按（浏览器, 站点）分配 claim，`@后缀` 路由、无后缀走 `defaultBrowser`，与现有 `browser_id_for` 规则一致。单浏览器为主，`@` 路由次要。
 
 ## 1. 传输与帧格式
@@ -22,14 +22,14 @@
 { "event": "page", "params": { … } }                            // 事件（无响应）
 ```
 
-- **双向可发请求**，但扩展 → hub 的请求只有 `hello`（§2）；其余扩展主动信息一律走事件。`id` 命名空间防撞：hub 发起的请求 id 以 `h-` 前缀，扩展发起的以 `x-` 前缀，各自单调递增；响应回原 id。重连是新连接，id 空间随之重置（hello 恒为 `x-0`）。
+- **双向可发请求**，但扩展 → hub 的请求只有首帧的 `hello` / `pair_request`（§2）；其余扩展主动信息一律走事件（配对决定 `pair_result` / `pair_rejected` 是 hub → 扩展事件）。`id` 命名空间防撞：hub 发起的请求 id 以 `h-` 前缀，扩展发起的以 `x-` 前缀，各自单调递增；响应回原 id。重连是新连接，id 空间随之重置（hello 恒为 `x-0`）。
 - **帧大小上限非对称**：hub → 扩展 ≤ 1 MiB（只有表达式/文本）；扩展 → hub ≤ 16 MiB（转录 html，长转录可超 1 MiB）。接收方收到超限帧 → 扩展侧回 `too_large` 错误、hub 侧丢弃该帧并记日志，**不断开连接**；只有握手前的非 hello 帧才断开（§2）。下载内容按 `page/_shared/download.js` 的 256 KiB 切片**在应用层**分块（每片一次 `eval`，结果帧 ≈ 350 KiB），帧层不做分片/重组。
 - **未知 method**：回 `error.code = "unknown_method"`，不静默忽略、不执行。未知 event 忽略并记日志（向前兼容；hub → 扩展方向同理，扩展忽略未知 hub 事件并记日志）。
 - 每标签页的串行化（tab chain）仍在 hub 侧，协议层不做请求排序保证；扩展可并发处理不同 tab 的请求，同一 tab 的请求 hub 保证串行下发。**事件与响应无顺序保证**：`click` 触发的 `page` 事件可能先于 `click` 响应到达；hub 把事件当提示，不当状态。
 
 ## 2. 连接与握手
 
-连接方向恒为扩展 → hub。流程：
+连接方向恒为扩展 → hub。已配对走 `hello`（下述流程）；未配对走 §2.1 自动配对，拿到令牌后同样走 `hello`。
 
 1. service worker 启动（浏览器启动、扩展重载、alarms 唤醒、content script 消息唤醒）后**直接发起 WS 连接**，不做 HTTP 探活——WS 连接失败本身就说明 hub 没起。
 2. 连上后扩展发首帧 `hello`（请求形态，id `x-0`）：
@@ -64,7 +64,39 @@
 6. **同 `browserId` 再连**：**令牌相同 → 替换**（hub 向旧连接发 close(code 4001, "superseded") 后接受新连接，claim 按新连接的 `tabs` 重建）——休眠唤醒/SW 重启后旧 TCP 未及时关闭时合法重连不被拒；**令牌不同**（另一 profile 装了同一标签）→ 拒绝后连（`error.code = "duplicate_browser"`），控制台报错提示改标签，避免 claim 在两个 profile 间跳。
 7. **browserId 不映射任何配置站点**（标签打错等）：接受连接，但 hub 日志 + 控制台提示「浏览器 X 已连接但没有站点使用它」，不静默无用；`welcome.sites` 为空数组即此情形。
 
-**收到首个 `tabs` 事件前，hub 不下发任何请求**（`claim`/`open` 都要先看候选清单）。扩展除 `hello` 外不发任何帧（`tabs` 事件在 hello 成功后发）。握手超时 5 s，超时断开。
+**收到首个 `tabs` 事件前，hub 不下发任何请求**（`claim`/`open` 都要先看候选清单）。扩展除首帧（`hello` / `pair_request`）外不发请求帧（`tabs` 事件在 hello 成功后发）。握手超时 5 s，超时断开（配对等待确认的连接除外，见 §2.1）。
+
+### 2.1 自动配对（未配对扩展）
+
+1. 扩展无令牌（新装、吊销后、选项页「重新配对」）时，连默认地址 `ws://127.0.0.1:3220/api/ext` 或上次成功地址，首帧发 `pair_request`（id `x-0`）：
+
+```jsonc
+{ "id": "x-0", "method": "pair_request", "params": {
+    "browserKind": "edge",            // edge | vivaldi | chrome | chromium | brave | opera | arc | unknown
+    "extVersion": "0.2.0",
+    "protoVersion": 1,
+    "requestId": "…"                  // 随机 ID，决定事件回带，防串话
+} }
+```
+
+2. hub 校验协议版本与请求 ID 形态、过限流（待确认总数 ≤ 8、单来源 IP ≤ 4、单 IP 每分钟 ≤ 12 次，超限回 `error.code = "pair_rate_limited"` 并断开，扩展 60 s 后重试），然后 ack 并把连接挂起：
+
+```jsonc
+{ "id": "x-0", "ok": true, "result": { "pending": true, "requestId": "…",
+    "suggestedName": "edge-dell", "expiresInMs": 600000 } }
+```
+
+   控制台出现待确认卡片：浏览器类型、扩展版本、**来源 IP**、可改的节点名（默认 `<kind>-<机器名>`；非 loopback 来源 hub 不知道对方机器名，默认 `<kind>-<IP 末段>`；重名自动加 `-2` 后缀）。挂起期间 hub 照常发 `ping` 保活 service worker，扩展回 `pong`，不发其它帧。
+3. **确认**：hub 生成令牌并绑定节点名（与已绑定令牌/已连接浏览器重名 → 控制台报错，请求保持待确认可改名重试），落盘后经该连接发事件并断开（close 4006）：
+
+```jsonc
+{ "event": "pair_result", "params": { "requestId": "…", "token": "…", "browserId": "edge-dell" } }
+```
+
+   扩展存储 `token` / `browserId` / 本次 `hubUrl`（上次成功地址），立即重连走 `hello`。令牌只经这条连接下发一次，不进任何 HTTP 响应、控制台列表或日志；下发失败（连接已死）hub 回滚该令牌，不留占名孤儿。
+4. **拒绝 / 超时**：控制台拒绝或 10 分钟无人确认 → hub 发 `{ "event": "pair_rejected", "params": { "requestId": "…", "reason": "rejected" | "timeout" } }` 并断开（close 4007）。拒绝后扩展退避 5 分钟才再请求（选项页「重新配对」可立即再问），超时后 60 s 再请求（卡片会回来，浏览器不会永久未配对）。
+5. **吊销回待配对**：已连接时吊销 → hub close 4003；hub 重启后拿旧令牌 hello → `unauthorized`。两种情况扩展都清除本地令牌并自动发 `pair_request`。选项页「断开配对」则清令牌且暂停自动请求，直到点「重新配对」。
+6. options 页只剩 hub IP/端口（默认 `127.0.0.1:3220`）、状态、断开/重新配对；浏览器标签不再由用户填，节点名由控制台确认时定。
 
 ## 3. 标签页 claim
 
@@ -114,7 +146,7 @@
 - `status`：hub 以连接/attach/tabs 事件维护状态，`status` 只在「诊断」刷新时调用，不随控制台 2 s 轮询。
 - `close_tab` 供控制台「关闭遗留页」用（现 `POST /api/tabs/close`）；只关 muse/hark host 的页，其它 host → `invalid_params`。
 
-扩展 → hub 的请求只有 `hello`（§2）。其余扩展主动信息一律走事件。
+扩展 → hub 的请求只有首帧 `hello` / `pair_request`（§2）。其余扩展主动信息一律走事件。
 
 ### 4.1 outline 文本格式（`snapshot` 结果）
 
@@ -141,7 +173,7 @@
 
 观察器装在 MAIN 世界（复用 OBSERVER_JS 指纹门控 + 节流，另观察 `aria-label`/`disabled` 属性变化），经 `postMessage`/`CustomEvent` 交给 ISOLATED 世界脚本再 `runtime.sendMessage` 到 SW（MAIN 世界没有 `chrome.runtime`，CDP 的 `addBinding` 传输不能复用）；SW 不在线时丢弃不缓存。SW 对 `page` 事件按 tab 限流合并：200 ms 窗口内首个直发、其余合并为一个尾沿事件（kind 优先级 navigated > transcript > activity），页面脚本伪造 postMessage 洪泛不能钉住 SW/hub；hub 收到 `page` 本就是重读状态的提示，合并无损。
 
-hub → 扩展的事件只有 `ping`（§7）；其余 hub 主动动作都走请求，以便拿到确认。
+hub → 扩展的事件有 `ping`（§7）与配对决定 `pair_result` / `pair_rejected`（§2.1，仅配对挂起连接）；其余 hub 主动动作都走请求，以便拿到确认。
 
 ## 6. debugger 挂载策略
 
@@ -178,7 +210,8 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 
 | code | 含义 | hub 处理 | 映射 |
 |---|---|---|---|
-| `unauthorized` | 令牌错误/已吊销/令牌与 browserId 不符 | 断开，控制台提示重新配对 | — |
+| `unauthorized` | 令牌错误/已吊销/令牌与 browserId 不符 | 断开；扩展清令牌回自动配对（§2.1） | — |
+| `pair_rate_limited` | 待确认配对请求超限（总数/单 IP/每分钟，§2.1） | 断开，扩展 60 s 后重试 | — |
 | `proto_mismatch` | 协议版本不兼容 | 断开，message 指明哪边更新 | — |
 | `duplicate_browser` | 同 browserId 已有连接且令牌不同 | 拒绝后连，控制台报错 | — |
 | `unknown_method` | 方法不存在 | 记日志，视为版本错位 | false |
@@ -201,7 +234,8 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 
 ## 10. 安全
 
-- **扩展独立令牌**：与控制台 token、远程访问密钥三者分离；每浏览器一把，复用远程访问密钥的生成/吊销 UX（控制台生成配对链接、options 页粘贴、可单独吊销，见 §0）。令牌只在 `hello` 首帧出现，不进 URL、不进日志；首次 hello 绑定 `browserId`（§2.5）。
+- **扩展独立令牌**：与控制台 token、远程访问密钥三者分离；每浏览器一把，可单独吊销。令牌只在 `pair_result`（下发一次）与 `hello` 首帧出现，不进 URL、不进 HTTP 响应/控制台列表、不进日志；配对时即绑定节点名，旧链接令牌首次 hello 绑定（§2.5）。
+- **配对确认闸门**：`pair_request` 本身无凭据（Origin 校验只挡网页，本机进程可伪造该头），所以它只能产生一张待确认卡片——令牌的签发必须经控制台确认（控制台 token 鉴权，远程访问密钥够不着 approve/reject 路由）。卡片显示来源 IP 供人核对；待确认限流 + 10 分钟超时防刷屏；拒绝长退避。局域网来源同样只产生卡片，不自动通过。
 - **升级请求校验**：`/api/ext` 升级请求 `Origin` 必须是 `chrome-extension://<id>`，否则 403（§1）；`<id>` 由 manifest 固定 `key` 推导、严格比对，不接受任意扩展 origin。
 - **权限最小化**：`storage`、`tabs`、`scripting`、`debugger`、`tabGroups`、`webNavigation`、`alarms`（`debugger`/`tabGroups` 自首版即声明，避免阶段 3/5 更新新增权限时 load-unpacked 扩展被禁用等用户重新确认）；`host_permissions` 仅 `https://muse.ai/*`、`https://hark.com/*`——协议再通用也开不了别的站点。
 - **无新增暴露面**：不开 `--remote-debugging-port`、不建新 profile、本机不新增无鉴权端口；`/api/ext` 与控制台同端口、令牌鉴权。
@@ -212,9 +246,10 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 
 - `protoVersion` 为整数，破坏性变更才 +1；新增可选字段/事件不升版（接收方忽略未知字段）；**新增方法 = 升版**。
 - hub 支持区间 `[max(1, N-1), N]`：兼容旧一版扩展并在控制台提示更新；`welcome.protoVersion` 回显协商版本，hub 只对协商版本 ≥ 引入版本的方法发起调用。扩展遇到更高版 hub 的未知 method 回 `unknown_method`，hub 据此提示升级扩展。
-- 每次升版在本文件末尾追加变更记录，并同步 issue #4。
+- 每次升版在本文件末尾追加变更记录，并同步 issue #4。`pair_request` 是 v1 内的加法（首帧二选一、两个新 hub 事件、一个新错误码）：旧扩展 hello 不受影响，新扩展对旧 hub 发 `pair_request` 只会被拒并退避，已配对的新扩展对旧 hub 仍走 hello，故不升版。
 
 ## 变更记录
 
 - v1（2026-12-23）：首版规格。帧格式、hello/welcome 握手、多浏览器注册表与 claim、方法面/事件面、debugger 按需 attach+空闲 detach、保活/重连参数与验收目标、睡眠两层、错误码、安全模型。
 - v1 修订（2026-12-23，issue #4 评审必修 14 + 建议 15 + nit，协议版本仍为 1）：补 `open`/`close`/`close_tab` 原语；`site` 恒为族名、`page.kind` 枚举；`upload` 传本机路径；`click` selector 也是可信点击；ping 必须回 pong；claim 唯一触发源为 `tabs` 事件、`welcome.claims` 只带最后 URL；同 browserId 同令牌替换；超时为扩展侧上限、eval 120 s；帧上限非对称 1/16 MiB；snapshot 格式 §4.1 + golden 夹具；ref 有效期与 `stale_ref`；错误码映射列与四新码；`abTabs` 标记定义；`navigate` 以 onCommitted 返回。建议项：Origin 校验、令牌绑 browserId、配对码取舍、时延预算、tabs 节流、press/fill 语义与显式 ref|selector、DevTools 已知限制、welcome 回显协商版本、manifest 固定 key、autoDiscardable + restoreWindow、无站点提示、tabs `marked`、非幂等结果未知、status 不轮询、观察器 MAIN→ISOLATED 桥。
+- v1 修订（2026-12-24，自动发现配对，协议版本仍为 1）：删除配对链接粘贴；未配对扩展自动连默认/上次地址发 `pair_request`（浏览器类型/扩展版本/随机请求 ID），hub 控制台待确认卡片（可改节点名默认 `edge-<机器名>`、显示来源 IP）确认后经该连接下发令牌，扩展存储后 hello 重连；待确认限流（8/4/12）+ 10 分钟超时、拒绝长退避；吊销后扩展清令牌回待配对；options 页只剩 IP/端口 + 状态 + 断开/重新配对；旧链接令牌兼容。新增 close 码 4006/4007/4008 与错误码 `pair_rate_limited`。

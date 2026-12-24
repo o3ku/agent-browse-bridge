@@ -5,6 +5,12 @@
 //! the first frame carries the extension token). From then on the hub sends requests (`h-<n>` ids) and the
 //! extension answers plus sends events (`tabs`, `tab`, `page`, `attach`, `pong`).
 //!
+//! Pairing is automatic (protocol §2.1): an unpaired extension connects to the default/last hub address and
+//! sends `pair_request` (browser kind, extension version, random request id, no token); the request waits as
+//! a pending card in the console (source IP shown, rate-limited, expiring), and only a console confirmation
+//! mints a token, delivered over that same connection. There is no pairing link to paste any more; tokens
+//! issued by the old link flow keep working unchanged.
+//!
 //! This module owns the token store (config `extension.tokens`, same shape as directed-access keys), the
 //! connection registry (one per browserId; a same-token reconnect supersedes the old socket with close 4001,
 //! a different token for the same browserId is refused as `duplicate_browser`), claim allocation per
@@ -12,9 +18,9 @@
 //! `browse::Browse` routes the adapters' relay-shaped calls here when `driver: extension`; the adapters
 //! themselves do not change.
 //!
-//! Two shapes of status: [`ExtRegistry::console_json`] carries the pairing tokens (links included) and is served
-//! only on the console-token route `GET /api/ext`; [`ExtRegistry::status_json`] is what `/api/status` exposes —
-//! reachable with a directed remote key — and therefore never carries a token.
+//! Two shapes of status: [`ExtRegistry::console_json`] carries the token list and pending pair requests and
+//! is served only on the console-token route `GET /api/ext`; [`ExtRegistry::status_json`] is what
+//! `/api/status` exposes — reachable with a directed remote key — and therefore carries neither.
 use crate::browse::BrowseError;
 use crate::config::{Config, ExtTokenCfg};
 use crate::federate::{ct_eq, rand_hex};
@@ -26,7 +32,8 @@ use hyper::header::HeaderMap;
 use hyper::{Request, Response, StatusCode};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -46,6 +53,18 @@ pub const CLOSE_UNAUTHORIZED: u16 = 4003;
 pub const CLOSE_PROTO_MISMATCH: u16 = 4004;
 pub const CLOSE_DUPLICATE: u16 = 4005;
 pub const CLOSE_PING_TIMEOUT: u16 = 4000;
+/// Pairing outcomes (§2.1): token delivered, console rejected / request expired, rate-limited.
+pub const CLOSE_PAIRED: u16 = 4006;
+pub const CLOSE_PAIR_REJECTED: u16 = 4007;
+pub const CLOSE_PAIR_RATE_LIMITED: u16 = 4008;
+/// A pending pair request waits this long for the console to confirm, then expires (the extension
+/// re-requests after a backoff, so the card comes back rather than the browser staying unpaired forever).
+pub const PAIR_TTL: Duration = Duration::from_secs(600);
+/// Pending-card flood guards: the Origin check stops web pages, but any local process can set that header,
+/// so unauthenticated pair requests are capped in total, per source IP, and per minute per IP.
+pub const MAX_PENDING_PAIRS: usize = 8;
+pub const MAX_PENDING_PAIRS_PER_IP: usize = 4;
+pub const MAX_PAIR_ATTEMPTS_PER_MIN: usize = 12;
 /// Extension id derived from the fixed `key` in `extension/manifest.json` (sha256 of the DER public key,
 /// first 32 hex nibbles mapped 0-9a-f -> a-p). The upgrade request's Origin must be exactly this.
 pub const EXPECTED_EXT_ID: &str = "oioobjpeceegppmpkkbgbhipgfhcaiip";
@@ -95,7 +114,7 @@ impl ExtError {
     }
     /// Hub-generated: no connection for that browser, the request was never written.
     pub fn not_connected(browser: &str) -> Self {
-        Self::new("not_connected", format!("专用扩展未连接（浏览器 {browser}）：请在浏览器里加载扩展并用控制台的配对链接配对"))
+        Self::new("not_connected", format!("专用扩展未连接（浏览器 {browser}）：请在浏览器里加载扩展，并在 hub 控制台确认配对"))
     }
     /// Hub-generated: the socket went away after the request was written (supersede, revoke, liveness).
     pub fn disconnected(browser: &str) -> Self {
@@ -121,6 +140,28 @@ pub struct SiteBinding {
     pub site: String,
     pub family: String,
     pub browser: String,
+}
+
+/// The console's decision on a pending pair request, delivered to the socket task holding that connection.
+/// `ack` reports whether the `pair_result` frame actually went out; a token the extension never received
+/// is rolled back rather than left bound to a name nobody can use.
+enum PairDecision {
+    Approved { token: String, browser: String, ack: oneshot::Sender<bool> },
+    Rejected { reason: &'static str },
+}
+
+/// One unauthenticated `pair_request` waiting for console confirmation (§2.1). Holds no token: the token is
+/// minted only on approval. `suggested_name` is the console card's editable default (`edge-<machine>`).
+struct PendingPair {
+    id: String,
+    request_id: String,
+    browser_kind: String,
+    ext_version: String,
+    source_ip: IpAddr,
+    suggested_name: String,
+    created_at_ms: i64,
+    expires_at: Instant,
+    tx: tokio::sync::mpsc::UnboundedSender<PairDecision>,
 }
 
 enum Out {
@@ -248,6 +289,9 @@ pub struct ExtRegistry {
     status_cache: Arc<Mutex<Option<(Instant, Value)>>>,
     generation: AtomicU64,
     pub ping_interval: Mutex<Duration>,
+    pending_pairs: Mutex<Vec<PendingPair>>,
+    pair_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    pub pair_ttl: Mutex<Duration>,
 }
 
 impl ExtRegistry {
@@ -258,12 +302,14 @@ impl ExtRegistry {
             register_lock: tokio::sync::Mutex::new(()), persist_lock: parking_lot::Mutex::new(()),
             conns: Mutex::new(HashMap::new()), sites: Mutex::new(Vec::new()), last_urls: Mutex::new(HashMap::new()),
             status_cache: Arc::default(), generation: AtomicU64::new(1), ping_interval: Mutex::new(Duration::from_millis(PING_INTERVAL_MS)),
+            pending_pairs: Mutex::new(Vec::new()), pair_attempts: Mutex::new(HashMap::new()), pair_ttl: Mutex::new(PAIR_TTL),
         })
     }
 
     /// Tokens + site bindings from config (startup, and after a console config save). A site whose browser
     /// cannot be resolved (`defaultBrowser` missing and no `@suffix`) is unbound and shows up nowhere here.
-    /// `port` is the port actually listened on (env override included) so pairing links are right; `driver`
+    /// `port` is the port actually listened on (env override included), reported so the console can show the
+    /// address an unpaired extension should reach; `driver`
     /// is only reported. Two sites of one family in one browser (`muse` and `muse@x` on the same browser) are
     /// one claim: the first binding wins and the other gets a log line.
     pub fn init(&self, cfg: &Config, cfg_path: PathBuf, port: u16, driver: &str) {
@@ -309,7 +355,122 @@ impl ExtRegistry {
         *self.status_cache.lock() = None;
         Ok(true)
     }
-    pub fn pair_link(&self, key: &str) -> String { format!("http://127.0.0.1:{}/#pair={key}", *self.port.lock()) }
+
+    // ---- auto-pairing (protocol §2.1): pending requests + console decision ----
+
+    /// Default node name for the console card: `<kind>-<machine>` for a loopback browser (same machine as
+    /// the hub, matching `browser_id_for`'s `<product>-<COMPUTERNAME>`), `<kind>-<last IP segment>` for a
+    /// LAN browser whose machine name the hub cannot know. Suffixed `-2`, `-3`… when the name is already
+    /// bound to a token, connected, or suggested on another pending card.
+    fn suggested_pair_name(&self, kind: &str, ip: IpAddr, pending: &[PendingPair]) -> String {
+        let base = if ip.is_loopback() {
+            format!("{kind}-{}", machine_name())
+        } else {
+            let tail = ip.to_string().rsplit(['.', ':']).next().unwrap_or("lan").to_string();
+            format!("{kind}-{tail}")
+        };
+        let taken = |name: &str| {
+            self.tokens.lock().iter().any(|t| t.browser.as_deref() == Some(name))
+                || self.conns.lock().contains_key(name)
+                || pending.iter().any(|p| p.suggested_name == name)
+        };
+        if !taken(&base) { return base; }
+        (2..).map(|n| format!("{base}-{n}")).find(|n| !taken(n)).unwrap()
+    }
+
+    /// Register a `pair_request` as pending, or refuse it rate-limited. The confirmation gate is the
+    /// security boundary; these caps only keep the console card list from being flooded.
+    fn admit_pair(&self, request_id: &str, kind: &str, ext_version: &str, ip: IpAddr, tx: tokio::sync::mpsc::UnboundedSender<PairDecision>) -> std::result::Result<(String, String, Duration), (&'static str, String, u16)> {
+        let now = Instant::now();
+        {
+            let mut attempts = self.pair_attempts.lock();
+            let q = attempts.entry(ip).or_default();
+            while q.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) { q.pop_front(); }
+            if q.len() >= MAX_PAIR_ATTEMPTS_PER_MIN {
+                return Err(("pair_rate_limited", "配对请求过于频繁，请稍后再试".to_string(), CLOSE_PAIR_RATE_LIMITED));
+            }
+            q.push_back(now);
+        }
+        let mut pending = self.pending_pairs.lock();
+        pending.retain(|p| p.expires_at > now);
+        if pending.len() >= MAX_PENDING_PAIRS || pending.iter().filter(|p| p.source_ip == ip).count() >= MAX_PENDING_PAIRS_PER_IP {
+            return Err(("pair_rate_limited", "待确认的配对请求过多，请先在 hub 控制台处理".to_string(), CLOSE_PAIR_RATE_LIMITED));
+        }
+        let suggested = self.suggested_pair_name(kind, ip, &pending);
+        let ttl = *self.pair_ttl.lock();
+        let id = rand_hex(8);
+        pending.push(PendingPair {
+            id: id.clone(), request_id: request_id.to_string(), browser_kind: kind.to_string(),
+            ext_version: ext_version.to_string(), source_ip: ip, suggested_name: suggested.clone(),
+            created_at_ms: now_ms(), expires_at: now + ttl, tx,
+        });
+        (self.log)(format!("ext: 收到配对请求（{kind} 扩展 {ext_version}，来源 {ip}，建议节点名 {suggested}），等待控制台确认"));
+        if let Some(bus) = &self.bus { bus.log("info", format!("ext: {kind} 浏览器请求配对（来源 {ip}），在设置 → 远程节点 → 专用扩展确认")); }
+        Ok((id, suggested, ttl))
+    }
+
+    fn remove_pending_pair(&self, id: &str) {
+        self.pending_pairs.lock().retain(|p| p.id != id);
+    }
+
+    /// Console confirms: mint a token bound to the (possibly renamed) node name, persist it, then hand it
+    /// to the waiting connection. Name conflicts keep the request pending so the user can rename and retry;
+    /// a token that never reached the extension is rolled back.
+    pub async fn approve_pair(&self, id: &str, name: &str) -> std::result::Result<Value, (StatusCode, String)> {
+        let name = name.trim().to_string();
+        if !valid_browser_id(&name) {
+            return Err((StatusCode::BAD_REQUEST, "节点名只能含字母、数字、.、_、- 且不超过 64 字符".to_string()));
+        }
+        let (pending, tok) = {
+            let _g = self.register_lock.lock().await;
+            // Find + conflict-check + remove under one pending lock: a concurrent reject/expiry must not
+            // shift the index and hand this token to a different waiting connection.
+            let pending = {
+                let mut pairs = self.pending_pairs.lock();
+                let pos = pairs.iter().position(|p| p.id == id)
+                    .ok_or((StatusCode::NOT_FOUND, "配对请求不存在或已过期".to_string()))?;
+                if self.tokens.lock().iter().any(|t| t.browser.as_deref() == Some(name.as_str())) || self.conns.lock().contains_key(&name) {
+                    return Err((StatusCode::CONFLICT, format!("节点名 {name} 已被已配对的浏览器占用，换一个名字")));
+                }
+                pairs.remove(pos)
+            };
+            let tok = ExtTokenCfg { id: rand_hex(8), label: name.clone(), key: rand_hex(32), created_at: now_ms(), browser: Some(name.clone()) };
+            self.tokens.lock().push(tok.clone());
+            if let Err(e) = self.persist() {
+                self.tokens.lock().retain(|x| x.id != tok.id);
+                self.pending_pairs.lock().push(pending); // still confirmable once the config is writable
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+            (pending, tok)
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let sent = pending.tx.send(PairDecision::Approved { token: tok.key.clone(), browser: name.clone(), ack: ack_tx }).is_ok();
+        let delivered = sent && matches!(tokio::time::timeout(Duration::from_secs(3), ack_rx).await, Ok(Ok(true)));
+        if !delivered {
+            // The extension never got the token (socket died mid-approval): unbind the name again.
+            let _g = self.register_lock.lock().await;
+            self.tokens.lock().retain(|x| x.id != tok.id);
+            if let Err(e) = self.persist() { (self.log)(format!("ext: 配对回滚保存失败：{e}")); }
+            return Err((StatusCode::BAD_GATEWAY, "配对令牌未能送达扩展（连接已断开），请等它重新请求".to_string()));
+        }
+        *self.status_cache.lock() = None;
+        (self.log)(format!("ext: 配对确认，节点 {name}（来源 {}）", pending.source_ip));
+        Ok(json!({ "ok": true, "browser": name }))
+    }
+
+    /// Console rejects: the extension backs off long before re-requesting (§2.1), so this is not a ban —
+    /// 重新配对 on its options page asks again at once.
+    pub fn reject_pair(&self, id: &str) -> bool {
+        let pending = {
+            let mut pairs = self.pending_pairs.lock();
+            let Some(pos) = pairs.iter().position(|p| p.id == id) else { return false };
+            pairs.remove(pos)
+        };
+        let _ = pending.tx.send(PairDecision::Rejected { reason: "rejected" });
+        (self.log)(format!("ext: 配对请求已拒绝（{}，来源 {}）", pending.browser_kind, pending.source_ip));
+        true
+    }
+
     fn find_token(&self, key: &str) -> Option<ExtTokenCfg> { self.tokens.lock().iter().find(|t| ct_eq(&t.key, key)).cloned() }
     /// Bind a token to the browser that first used it (§2.5); later hellos with another browserId fail.
     fn bind_token_in_memory(&self, id: &str, browser: &str) -> bool {
@@ -397,7 +558,7 @@ impl ExtRegistry {
                 return Ok(());
             }
             if t0.elapsed() >= timeout {
-                return Err(anyhow!("专用扩展未连接（{}）：在浏览器里加载 extension/（load-unpacked），打开选项页粘贴控制台生成的配对链接，浏览器标签填 {}", missing.join(", "), self.browsers().join(" 或 ")));
+                return Err(anyhow!("专用扩展未连接（{}）：在浏览器里加载 extension/（load-unpacked）后它会自动请求配对，在 hub 控制台「设置 → 远程节点 → 专用扩展」确认，节点名填 {}", missing.join(", "), self.browsers().join(" 或 ")));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -555,7 +716,15 @@ impl ExtRegistry {
             "browsers": browsers,
         });
         if with_tokens {
-            v["tokens"] = Value::Array(self.tokens.lock().iter().map(|t| json!({ "id": t.id, "label": t.label, "createdAt": t.created_at, "browser": t.browser, "link": self.pair_link(&t.key) })).collect());
+            // No key material here any more: tokens are minted on pair approval and delivered over the
+            // extension's own connection, never shown in the console.
+            v["port"] = json!(*self.port.lock());
+            v["tokens"] = Value::Array(self.tokens.lock().iter().map(|t| json!({ "id": t.id, "label": t.label, "createdAt": t.created_at, "browser": t.browser })).collect());
+            let now = Instant::now();
+            v["pendingPairs"] = Value::Array(self.pending_pairs.lock().iter().filter(|p| p.expires_at > now).map(|p| json!({
+                "id": p.id, "browserKind": p.browser_kind, "extVersion": p.ext_version, "sourceIp": p.source_ip.to_string(),
+                "suggestedName": p.suggested_name, "createdAt": p.created_at_ms,
+                "expiresInSec": p.expires_at.duration_since(now).as_secs() })).collect());
         }
         v
     }
@@ -566,7 +735,7 @@ impl ExtRegistry {
         *self.status_cache.lock() = Some((Instant::now(), v.clone()));
         v
     }
-    /// Console-only (`GET /api/ext`): the status plus the pairing tokens with their links.
+    /// Console-only (`GET /api/ext`): the status plus the token list and pending pair requests.
     pub fn console_json(&self) -> Value { self.status_locked(true) }
 
     /// Tests: bind sites directly (no config file / host name involved) and point persist at a scratch file.
@@ -626,43 +795,54 @@ type Ws = hyper_tungstenite::HyperWebsocketStream;
 /// What `hyper_tungstenite::upgrade` hands back: the stream once the 101 has been written.
 pub type WsFuture = hyper_tungstenite::HyperWebsocket;
 
-/// The hub side of the handshake, after the HTTP 101 (see [`ws_upgrade_response`]): the first frame must be the
-/// `hello` (id `x-0`) with a valid token; a refused hello gets its error frame and a close. Validation, token
-/// binding, the supersede/duplicate decision and registration happen under one lock so two concurrent hellos
-/// cannot both register and a revoked token cannot slip in between. Then one loop: responses to pending `h-`
-/// ids and events in, the hub's own `ping` every `ping_interval` with a 3x liveness check out (§7). The
-/// socket ends when the extension closes, the hub times it out, a same-token reconnect supersedes it (4001)
-/// or its token is revoked (4003).
-pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture) {
+/// The hub side of the handshake, after the HTTP 101 (see [`ws_upgrade_response`]): the first frame is
+/// either the `hello` (id `x-0`, paired extension presenting its token) or a `pair_request` (id `x-0`,
+/// unpaired extension asking the console to confirm, §2.1); anything else is refused. `peer` is the TCP
+/// source, shown on the pending-pair card and used by the pairing rate limits.
+///
+/// Hello: validation, token binding, the supersede/duplicate decision and registration happen under one
+/// lock so two concurrent hellos cannot both register and a revoked token cannot slip in between. Then one
+/// loop: responses to pending `h-` ids and events in, the hub's own `ping` every `ping_interval` with a 3x
+/// liveness check out (§7). The socket ends when the extension closes, the hub times it out, a same-token
+/// reconnect supersedes it (4001) or its token is revoked (4003 — the extension then re-pairs).
+///
+/// Pair request: acked as pending, then the socket is held (pinged, so the service worker stays awake)
+/// until the console approves (token minted + `pair_result` + close 4006; the extension reconnects with
+/// hello), rejects, or the request expires (both `pair_rejected` + close 4007).
+pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: SocketAddr) {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let Ok(Ok(mut ws)) = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ws_future).await else { return };
-    // ---- hello ----
+    // ---- first frame: hello (paired) or pair_request (unpaired, §2.1) ----
     let first = match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ws.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => t.to_string(),
         _ => { let _ = ws.close(None).await; return; }
     };
     if first.len() > 64 * 1024 {
-        let _ = refuse(&mut ws, "invalid_params", "hello frame too large", CLOSE_UNAUTHORIZED).await;
+        let _ = refuse(&mut ws, "invalid_params", "first frame too large", CLOSE_UNAUTHORIZED).await;
         return;
     }
-    let (Some(id), Some(p)) = parse_hello(&first) else {
-        let _ = refuse(&mut ws, "invalid_params", "first frame must be the x-0 hello", CLOSE_UNAUTHORIZED).await;
+    let Some((id, method, p)) = parse_first_frame(&first) else {
+        let _ = refuse(&mut ws, "invalid_params", "first frame must be the x-0 hello or pair_request", CLOSE_UNAUTHORIZED).await;
         return;
     };
-    let browser = p.get("browserId").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let ext_version = sanitize_for_log(p.get("extVersion").and_then(|x| x.as_str()).unwrap_or(""), 64);
     let proto = match p.get("protoVersion") { Some(Value::Number(n)) => n.as_u64().unwrap_or(0), _ => 0 };
-    let token = p.get("token").and_then(|x| x.as_str()).unwrap_or("");
-    if !valid_browser_id(&browser) {
-        let _ = refuse(&mut ws, "invalid_params", "browserId: letters, digits, dot, underscore, dash only (<= 64)", CLOSE_UNAUTHORIZED).await;
-        return;
-    }
     if proto == 0 {
         let _ = refuse(&mut ws, "invalid_params", "protoVersion must be a positive integer", CLOSE_PROTO_MISMATCH).await;
         return;
     }
     if proto > PROTO_VERSION {
         let _ = refuse(&mut ws, "proto_mismatch", "hub 太旧：请升级 hub（或换回旧版扩展）", CLOSE_PROTO_MISMATCH).await;
+        return;
+    }
+    if method == "pair_request" {
+        pair_session(&registry, &mut ws, &id, &p, &ext_version, peer).await;
+        return;
+    }
+    let browser = p.get("browserId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let token = p.get("token").and_then(|x| x.as_str()).unwrap_or("");
+    if !valid_browser_id(&browser) {
+        let _ = refuse(&mut ws, "invalid_params", "browserId: letters, digits, dot, underscore, dash only (<= 64)", CLOSE_UNAUTHORIZED).await;
         return;
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
@@ -741,7 +921,7 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
         Some(t) => t,
         None => {
             (registry.log)(format!("ext: 浏览器 {browser} 的令牌无效，拒绝"));
-            return Err(("unauthorized", "令牌无效或已吊销：请在 hub 控制台重新生成配对链接".to_string(), CLOSE_UNAUTHORIZED));
+            return Err(("unauthorized", "令牌无效或已吊销：扩展将清除令牌并重新请求配对".to_string(), CLOSE_UNAUTHORIZED));
         }
     };
     if let Some(b) = tok.browser.as_deref().filter(|b| *b != browser) {
@@ -757,7 +937,7 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
         }
         Some(_) => {
             (registry.log)(format!("ext: 浏览器 {browser} 已用另一把令牌连接，拒绝（duplicate_browser）"));
-            return Err(("duplicate_browser", "同一浏览器标签已被另一把令牌占用：请改选项页的浏览器标签".to_string(), CLOSE_DUPLICATE));
+            return Err(("duplicate_browser", "同一节点名已被另一把令牌占用：请在控制台吊销旧令牌，或让这个浏览器重新配对取新名".to_string(), CLOSE_DUPLICATE));
         }
         None => {}
     }
@@ -771,12 +951,86 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
     Ok((conn, newly_bound))
 }
 
-/// `(id, params)` of a well-formed first frame: the `hello` request with id `x-0`.
-fn parse_hello(text: &str) -> (Option<String>, Option<Value>) {
-    let Ok(frame) = serde_json::from_str::<Value>(text) else { return (None, None) };
-    let id = frame.get("id").and_then(|x| x.as_str()).filter(|i| *i == "x-0").map(String::from);
-    let is_hello = frame.get("method").and_then(|m| m.as_str()) == Some("hello");
-    (if is_hello { id } else { None }, if is_hello { frame.get("params").cloned() } else { None })
+/// `(id, method, params)` of a well-formed first frame: the `hello` or `pair_request` request, id `x-0`.
+fn parse_first_frame(text: &str) -> Option<(String, &'static str, Value)> {
+    let frame = serde_json::from_str::<Value>(text).ok()?;
+    if frame.get("id").and_then(|x| x.as_str()) != Some("x-0") { return None; }
+    let method = match frame.get("method").and_then(|m| m.as_str()) {
+        Some("hello") => "hello",
+        Some("pair_request") => "pair_request",
+        _ => return None,
+    };
+    Some(("x-0".to_string(), method, frame.get("params").cloned().unwrap_or(Value::Null)))
+}
+
+/// Hold an unpaired extension's connection while its pair request waits on the console (§2.1). The socket
+/// is pinged at the normal interval so the MV3 service worker stays awake for the decision; any frame the
+/// extension sends meanwhile (pong) is read and dropped. Every exit removes the pending card.
+async fn pair_session(registry: &Arc<ExtRegistry>, ws: &mut Ws, id: &str, p: &Value, ext_version: &str, peer: SocketAddr) {
+    let kind_raw = p.get("browserKind").and_then(|x| x.as_str()).unwrap_or("");
+    let kind = match kind_raw { "edge" | "vivaldi" | "chrome" | "chromium" | "brave" | "opera" | "arc" => kind_raw, _ => "unknown" };
+    let request_id = p.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+    if request_id.is_empty() || request_id.len() > 64 || !request_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        let _ = refuse(ws, "invalid_params", "pair_request: requestId must be 1-64 chars of [A-Za-z0-9-]", CLOSE_UNAUTHORIZED).await;
+        return;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PairDecision>();
+    let (pair_id, suggested, ttl) = match registry.admit_pair(request_id, kind, ext_version, peer.ip(), tx) {
+        Ok(v) => v,
+        Err((code, message, close)) => {
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, refuse(ws, code, &message, close)).await;
+            return;
+        }
+    };
+    let ack = json!({ "id": id, "ok": true, "result": {
+        "pending": true, "requestId": request_id, "suggestedName": suggested, "expiresInMs": ttl.as_millis() as u64 } });
+    if ws.send(Message::text(ack.to_string())).await.is_err() {
+        registry.remove_pending_pair(&pair_id);
+        return;
+    }
+    let ping_every = *registry.ping_interval.lock();
+    let expires = tokio::time::Instant::now() + ttl;
+    let mut next_ping = tokio::time::Instant::now() + ping_every;
+    loop {
+        tokio::select! {
+            decision = rx.recv() => {
+                match decision {
+                    Some(PairDecision::Approved { token, browser, ack }) => {
+                        let frame = json!({ "event": "pair_result", "params": { "requestId": request_id, "token": token, "browserId": browser } });
+                        let delivered = ws.send(Message::text(frame.to_string())).await.is_ok();
+                        let _ = ack.send(delivered);
+                        let _ = ws.close(Some(CloseFrame { code: CLOSE_PAIRED.into(), reason: "paired".into() })).await;
+                    }
+                    Some(PairDecision::Rejected { reason }) => {
+                        let frame = json!({ "event": "pair_rejected", "params": { "requestId": request_id, "reason": reason } });
+                        let _ = ws.send(Message::text(frame.to_string())).await;
+                        let _ = ws.close(Some(CloseFrame { code: CLOSE_PAIR_REJECTED.into(), reason: "pair rejected".into() })).await;
+                    }
+                    None => {}
+                }
+                break;
+            }
+            frame = ws.next() => {
+                match frame {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {} // pong and anything else: no requests exist before pairing
+                }
+            }
+            _ = tokio::time::sleep_until(next_ping.min(expires)) => {
+                if tokio::time::Instant::now() >= expires {
+                    registry.remove_pending_pair(&pair_id);
+                    let frame = json!({ "event": "pair_rejected", "params": { "requestId": request_id, "reason": "timeout" } });
+                    let _ = ws.send(Message::text(frame.to_string())).await;
+                    let _ = ws.close(Some(CloseFrame { code: CLOSE_PAIR_REJECTED.into(), reason: "pair request expired".into() })).await;
+                    (registry.log)(format!("ext: 配对请求过期未确认（{kind}，来源 {}）", peer.ip()));
+                    break;
+                }
+                if ws.send(Message::text(json!({ "event": "ping", "params": {} }).to_string())).await.is_err() { break; }
+                next_ping = tokio::time::Instant::now() + ping_every;
+            }
+        }
+    }
+    registry.remove_pending_pair(&pair_id);
 }
 
 async fn refuse(ws: &mut Ws, code: &str, message: &str, close: u16) -> Result<(), tokio_tungstenite::tungstenite::Error> {
@@ -821,6 +1075,15 @@ fn on_frame(registry: &Arc<ExtRegistry>, conn: &Conn, text: &str) {
         return;
     }
     (registry.log)(format!("ext: 来自 {} 的无法识别的帧已忽略", conn.browser_id));
+}
+
+/// This machine's name for the default pair name, sanitized to browserId characters. Same source as
+/// `config::browser_id_for` (COMPUTERNAME, else HOSTNAME) so `edge-<machine>` matches the config label.
+fn machine_name() -> String {
+    let raw = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default().to_lowercase();
+    let clean: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
+    let clean = clean.trim_matches('-').to_string();
+    if clean.is_empty() { "pc".to_string() } else { clean.chars().take(48).collect() }
 }
 
 fn valid_browser_id(id: &str) -> bool {
@@ -934,7 +1197,7 @@ mod ws_tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
+                let Ok((stream, peer)) = listener.accept().await else { break };
                 let r = registry.clone();
                 tokio::spawn(async move {
                     let svc = service_fn(move |mut req: Request<hyper::body::Incoming>| {
@@ -942,7 +1205,7 @@ mod ws_tests {
                         async move {
                             if req.uri().path() != "/api/ext" { return Ok::<_, Infallible>(Response::builder().status(StatusCode::NOT_FOUND).body(http_body_util::Full::new(bytes::Bytes::new()).boxed()).unwrap()); }
                             Ok(match ws_upgrade_response(&mut req) {
-                                Ok((resp, fut)) => { tokio::spawn(session(r, fut)); resp.map(|b| b.boxed()) }
+                                Ok((resp, fut)) => { tokio::spawn(session(r, fut, peer)); resp.map(|b| b.boxed()) }
                                 Err((status, msg)) => Response::builder().status(status).header("content-type", "application/json").body(http_body_util::Full::new(bytes::Bytes::from(format!("{{\"error\":\"{msg}\"}}"))).boxed()).unwrap(),
                             })
                         }
@@ -967,6 +1230,9 @@ mod ws_tests {
             Ok((Self { ws, browser: browser.to_string() }, resp))
         }
         async fn send(&mut self, v: Value) { self.ws.send(Message::text(v.to_string())).await.unwrap(); }
+        async fn pair_request(&mut self, kind: &str, request_id: &str) {
+            self.send(json!({ "id": "x-0", "method": "pair_request", "params": { "browserKind": kind, "extVersion": "0.2.0-test", "protoVersion": 1, "requestId": request_id } })).await;
+        }
         async fn hello(&mut self, token: &str, proto: Value) {
             self.send(json!({ "id": "x-0", "method": "hello", "params": { "browserId": self.browser, "extVersion": "0.1.0-test", "protoVersion": proto, "token": token } })).await;
         }
@@ -1099,11 +1365,118 @@ mod ws_tests {
         let (reg, _g) = registry(Duration::from_secs(3600));
         let tok = reg.create_token("secret-label").unwrap();
         let status = reg.status_json().to_string();
-        assert!(!status.contains(&tok.key) && !status.contains("tokens"), "/api/status shape never carries a token: {status}");
+        assert!(!status.contains(&tok.key) && !status.contains("tokens") && !status.contains("pendingPairs"),
+            "/api/status shape never carries tokens or pending pairs: {status}");
         let console = reg.console_json();
-        assert!(console["tokens"][0].get("key").is_none(), "links carry the key, not a key field");
-        assert!(console.to_string().contains(&tok.key), "console shape carries the pairing link");
+        assert!(console["tokens"][0].get("key").is_none() && console["tokens"][0].get("link").is_none(),
+            "console lists tokens without key material (no pairing link any more)");
+        assert!(!console.to_string().contains(&tok.key), "the key itself never reaches the console");
+        assert_eq!(console["pendingPairs"], json!([]));
         assert_eq!(console["driver"], "browse"); // test_setup leaves driver at its default; init() sets it
+    }
+
+    #[tokio::test]
+    async fn auto_pair_approve_delivers_token_then_hello_works() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let addr = spawn_hub(reg.clone()).await;
+        // Unpaired extension: pair_request, acked pending with a suggested name.
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("edge", "req-1").await;
+        let ack = ext.recv().await;
+        assert_eq!(ack["ok"], true); assert_eq!(ack["result"]["pending"], true);
+        let suggested = ack["result"]["suggestedName"].as_str().unwrap().to_string();
+        assert!(suggested.starts_with("edge-"), "default name is edge-<machine>: {suggested}");
+        // The pending card is console-only and shows kind/version/source IP, no token.
+        let console = reg.console_json();
+        let pending = &console["pendingPairs"][0];
+        assert_eq!(pending["browserKind"], "edge");
+        assert_eq!(pending["extVersion"], "0.2.0-test");
+        assert_eq!(pending["sourceIp"], "127.0.0.1");
+        assert_eq!(pending["suggestedName"], suggested.as_str());
+        assert!(!reg.status_json().to_string().contains("pendingPairs"));
+        // Approve under a renamed node: token arrives over the same connection, then close 4006.
+        let id = pending["id"].as_str().unwrap().to_string();
+        let approved = reg.approve_pair(&id, "edge-x").await.unwrap();
+        assert_eq!(approved["browser"], "edge-x");
+        let result = ext.recv().await;
+        assert_eq!(result["event"], "pair_result");
+        assert_eq!(result["params"]["requestId"], "req-1");
+        assert_eq!(result["params"]["browserId"], "edge-x");
+        let token = result["params"]["token"].as_str().unwrap().to_string();
+        assert_eq!(token.len(), 64);
+        assert_eq!(ext.recv_close().await, CLOSE_PAIRED);
+        assert_eq!(reg.console_json()["pendingPairs"], json!([]), "card consumed by approval");
+        assert_eq!(reg.tokens()[0].browser.as_deref(), Some("edge-x"), "token bound at mint time");
+        // The extension reconnects with hello and is a normal paired browser.
+        let (mut ext, _) = Ext::connect(addr, "edge-x", &token, Some(ORIGIN)).await.unwrap();
+        ext.hello(&token, json!(1)).await;
+        assert_eq!(ext.recv().await["ok"], true);
+        assert!(reg.connected());
+        // Revoke closes it (4003); the extension side then re-pairs (mock-hub covers that half).
+        let tok_id = reg.tokens()[0].id.clone();
+        assert!(reg.revoke_token(&tok_id).await.unwrap());
+        assert_eq!(ext.recv_close().await, CLOSE_UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn auto_pair_reject_expire_conflict_and_rate_limit() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let addr = spawn_hub(reg.clone()).await;
+        // Reject: pair_rejected + close 4007, card gone, no token minted.
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("vivaldi", "req-r").await;
+        assert_eq!(ext.recv().await["result"]["pending"], true);
+        let id = reg.console_json()["pendingPairs"][0]["id"].as_str().unwrap().to_string();
+        assert!(reg.reject_pair(&id));
+        let f = ext.recv().await;
+        assert_eq!(f["event"], "pair_rejected"); assert_eq!(f["params"]["reason"], "rejected");
+        assert_eq!(ext.recv_close().await, CLOSE_PAIR_REJECTED);
+        assert!(reg.tokens().is_empty() && reg.console_json()["pendingPairs"] == json!([]));
+        assert!(!reg.reject_pair(&id), "already decided");
+        // Name conflict keeps the request pending for a rename; invalid name too.
+        let bound = reg.create_token("old").unwrap();
+        reg.bind_token_in_memory(&bound.id, "edge-taken");
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("edge", "req-c").await;
+        assert_eq!(ext.recv().await["result"]["pending"], true);
+        let id = reg.console_json()["pendingPairs"][0]["id"].as_str().unwrap().to_string();
+        let (status, _) = reg.approve_pair(&id, "edge-taken").await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = reg.approve_pair(&id, "bad name!").await.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reg.console_json()["pendingPairs"].as_array().unwrap().len(), 1, "still pending after refused approvals");
+        reg.approve_pair(&id, "edge-free").await.unwrap();
+        assert_eq!(ext.recv().await["params"]["browserId"], "edge-free");
+        assert_eq!(ext.recv_close().await, CLOSE_PAIRED);
+        // Expiry: short TTL -> pair_rejected(timeout), card removed.
+        *reg.pair_ttl.lock() = Duration::from_millis(200);
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("chrome", "req-t").await;
+        assert_eq!(ext.recv().await["result"]["pending"], true);
+        let f = ext.recv().await;
+        assert_eq!(f["event"], "pair_rejected"); assert_eq!(f["params"]["reason"], "timeout");
+        assert_eq!(ext.recv_close().await, CLOSE_PAIR_REJECTED);
+        assert_eq!(reg.console_json()["pendingPairs"], json!([]));
+        // Rate limit: per-IP pending cap refuses the next request outright.
+        *reg.pair_ttl.lock() = Duration::from_secs(600);
+        let mut held = Vec::new();
+        for i in 0..MAX_PENDING_PAIRS_PER_IP {
+            let (mut e, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+            e.pair_request("edge", &format!("req-flood-{i}")).await;
+            assert_eq!(e.recv().await["result"]["pending"], true);
+            held.push(e);
+        }
+        let (mut ext, _) = Ext::connect(addr, "", "", Some(ORIGIN)).await.unwrap();
+        ext.pair_request("edge", "req-flood-over").await;
+        let f = ext.recv().await;
+        assert_eq!(f["ok"], false); assert_eq!(f["error"]["code"], "pair_rate_limited");
+        assert_eq!(ext.recv_close().await, CLOSE_PAIR_RATE_LIMITED);
+        // Suggested names do not collide across pending cards.
+        let names: Vec<String> = reg.console_json()["pendingPairs"].as_array().unwrap()
+            .iter().map(|p| p["suggestedName"].as_str().unwrap().to_string()).collect();
+        let mut dedup = names.clone(); dedup.sort(); dedup.dedup();
+        assert_eq!(names.len(), dedup.len(), "unique suggestions: {names:?}");
+        drop(held);
     }
 
     #[tokio::test]
@@ -1238,7 +1611,7 @@ mod ws_tests {
     async fn wait_connected_and_unbound_configs() {
         let (reg, _g) = registry(Duration::from_secs(3600));
         let e = reg.wait_connected(Duration::from_millis(300)).await.err().unwrap();
-        assert!(e.to_string().contains("edge-x") && e.to_string().contains("配对链接"), "{e}");
+        assert!(e.to_string().contains("edge-x") && e.to_string().contains("确认配对"), "{e}");
         assert!(!reg.connected(), "a bound browser that is not connected is not 'connected'");
         // No binding at all: a config problem, said so, not "connected".
         let dir = std::env::temp_dir().join(format!("ab-ext-test-unbound-{}", std::process::id()));

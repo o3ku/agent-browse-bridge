@@ -16,17 +16,24 @@ import {
 } from './protocol.js';
 
 const HANDSHAKE_TIMEOUT_MS = 5_000;
-// unauthorized / proto_mismatch / duplicate_browser: stop fast retry and
-// fall back to the alarms cadence (protocol §2.5).
+// proto_mismatch / duplicate_browser: stop fast retry and fall back to the
+// alarms cadence (protocol §2.5). unauthorized instead clears the token and
+// returns to the pairing flow (§2.1).
 const SLOW_RETRY_MS = 60_000;
-const SLOW_RETRY_CODES = new Set(['unauthorized', 'proto_mismatch', 'duplicate_browser']);
+const SLOW_RETRY_CODES = new Set(['proto_mismatch', 'duplicate_browser']);
+// Pairing refused/expired/rate-limited: do not spam the hub console with a new
+// pending card right away; explicit rejection waits longest (protocol §2.1).
+const PAIR_REJECTED_RETRY_MS = 5 * 60_000;
+const PAIR_RETRY_MS = 60_000;
 // A superseded connection stays silent so it does not fight its replacement,
 // but if that replacement later vanishes, alarms may retry after this long.
 const SUPERSEDED_RETRY_MS = 5 * 60_000;
 
 export class HubConnection {
   // opts:
-  //   getConfig: async () => ({ hubUrl, token, browserId } | null)
+  //   getConfig: async () => ({ hubUrl, token?, browserId?, browserKind?, paused? })
+  //   savePairing: async ({ token, browserId, hubUrl }) => void  // pair_result landed
+  //   clearPairing: async () => void  // token revoked/invalid: back to pairing
   //   createSocket: (url) => WebSocket-like { send, close, onopen, onmessage, onclose, onerror }
   //   handlers: { method: async (params) => result }
   //   onConnected: (welcome) => void   // after hello succeeds
@@ -37,6 +44,9 @@ export class HubConnection {
   //   now: () => ms epoch (injectable for tests)
   constructor(opts) {
     this.getConfig = opts.getConfig;
+    this.savePairing = opts.savePairing || (async () => {});
+    this.clearPairing = opts.clearPairing || (async () => {});
+    this.randomId = opts.randomId || (() => globalThis.crypto?.randomUUID?.() || `r-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`);
     this.createSocket = opts.createSocket;
     this.handlers = opts.handlers || {};
     this.onConnected = opts.onConnected || (() => {});
@@ -47,7 +57,7 @@ export class HubConnection {
     this.now = opts.now || Date.now;
     this.supersededAt = null;
 
-    this.state = 'idle'; // idle|connecting|handshaking|connected|waiting|unauthorized|superseded|unpaired
+    this.state = 'idle'; // idle|connecting|handshaking|pairing|connected|waiting|superseded|unpaired
     this.detail = '';
     this.welcome = null;
     this.socket = null;
@@ -73,7 +83,7 @@ export class HubConnection {
   // Idempotent: safe to call from SW start, alarms, options changes.
   async ensureConnected() {
     if (this.stopped) return;
-    if (this.state === 'connecting' || this.state === 'handshaking' || this.state === 'connected') return;
+    if (this.state === 'connecting' || this.state === 'handshaking' || this.state === 'pairing' || this.state === 'connected') return;
     if (this.state === 'superseded') {
       // Another connection owns this browserId; only retry once it has had
       // ample time to disappear (alarms wake us every minute).
@@ -92,6 +102,8 @@ export class HubConnection {
     this.generation += 1;
     this.attempt = 0;
     this.slowRetry = false;
+    this.pairRetryMs = null;
+    this.reconnectNow = false;
     this.supersededAt = null;
     this.clearTimer('reconnectTimer');
     this.clearTimer('handshakeTimer');
@@ -122,14 +134,16 @@ export class HubConnection {
   async connect() {
     const config = await this.getConfig();
     if (this.stopped) return;
-    if (!config || !config.token) {
-      this.setState('unpaired', '尚未配对：在选项页粘贴 hub 控制台生成的配对链接');
+    if (!config || config.paused) {
+      this.setState('unpaired', '已断开配对：在选项页点「重新配对」');
       return;
     }
-    if (!validBrowserId(config.browserId)) {
-      this.setState('unpaired', '浏览器标签非法：只能含字母、数字、.、_、- 且不超过 64 字符，请在选项页修改');
-      return;
-    }
+    // Paired (stored token + hub-assigned browserId) -> hello; otherwise the
+    // auto-pair flow: pair_request and wait for the console to confirm (§2.1).
+    // A token without a usable browserId is a leftover of the old link flow:
+    // drop it and pair afresh so the hub assigns the name.
+    this.pairing = !(config.token && validBrowserId(config.browserId));
+    if (this.pairing && config.token) await this.clearPairing();
     const gen = ++this.generation;
     this.setState('connecting', config.hubUrl);
     let socket;
@@ -144,19 +158,33 @@ export class HubConnection {
     socket.onopen = () => {
       if (gen !== this.generation) return;
       this.setState('handshaking');
-      this.sendRaw({
-        id: 'x-0',
-        method: 'hello',
-        params: {
-          browserId: config.browserId,
-          extVersion: EXT_VERSION,
-          protoVersion: PROTO_VERSION,
-          token: config.token,
-        },
-      });
+      if (this.pairing) {
+        this.pairRequestId = this.randomId();
+        this.sendRaw({
+          id: 'x-0',
+          method: 'pair_request',
+          params: {
+            browserKind: config.browserKind || 'unknown',
+            extVersion: EXT_VERSION,
+            protoVersion: PROTO_VERSION,
+            requestId: this.pairRequestId,
+          },
+        });
+      } else {
+        this.sendRaw({
+          id: 'x-0',
+          method: 'hello',
+          params: {
+            browserId: config.browserId,
+            extVersion: EXT_VERSION,
+            protoVersion: PROTO_VERSION,
+            token: config.token,
+          },
+        });
+      }
       this.handshakeTimer = this.timers.setTimeout(() => {
         if (gen !== this.generation) return;
-        this.log('hello 超时，断开重连');
+        this.log('握手超时，断开重连');
         try { socket.close(1000, 'handshake timeout'); } catch { /* ignore */ }
       }, HANDSHAKE_TIMEOUT_MS);
     };
@@ -185,6 +213,39 @@ export class HubConnection {
         this.setState('superseded', '已被同一浏览器的新连接取代');
         return;
       }
+      if (this.reconnectNow) {
+        // pair_result saved (or token cleared after revoke): reconnect at once
+        // so the hello / fresh pair_request goes out without a backoff wait.
+        // The hub closes right after pair_result, possibly before the storage
+        // write lands: wait for it, or getConfig would re-read the old state.
+        this.reconnectNow = false;
+        this.attempt = 0;
+        const write = this.pairingWrite;
+        this.pairingWrite = null;
+        const go = () => { if (!this.stopped) { this.setState('idle'); this.ensureConnected(); } };
+        if (write) write.catch(() => {}).finally(go);
+        else go();
+        return;
+      }
+      if (event && event.code === 4003 && !this.pairing) {
+        // Token revoked while connected: drop it and fall back to pairing.
+        this.log('令牌已被 hub 吊销，清除后重新配对');
+        this.clearPairing().catch(() => {}).finally(() => {
+          if (this.stopped) return;
+          this.attempt = 0;
+          this.setState('idle');
+          this.ensureConnected();
+        });
+        return;
+      }
+      if (this.pairRetryMs) {
+        const detail = this.detail;
+        const delay = this.pairRetryMs;
+        this.pairRetryMs = null;
+        this.setState('waiting', detail);
+        this.scheduleReconnect(detail, delay);
+        return;
+      }
       if (this.slowRetry) {
         const detail = this.detail;
         this.setState(this.slowState || 'waiting', detail);
@@ -199,11 +260,11 @@ export class HubConnection {
     if (this.stopped) return;
     const delay = delayMs ?? backoffMs(this.attempt, this.random);
     this.attempt += 1;
-    if (this.state !== 'unauthorized') this.setState('waiting', detail);
+    this.setState('waiting', detail);
     this.clearTimer('reconnectTimer');
     this.reconnectTimer = this.timers.setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.state === 'waiting' || this.state === 'unauthorized') this.setState('idle');
+      if (this.state === 'waiting') this.setState('idle');
       this.ensureConnected();
     }, delay);
   }
@@ -276,12 +337,17 @@ export class HubConnection {
     }
     if (!frame || typeof frame !== 'object') return;
 
-    // Response to our hello (the only extension-initiated request).
+    // Response to our hello / pair_request (the only extension-initiated requests).
     if (frame.id === 'x-0' && frame.ok !== undefined) {
-      this.onHelloResponse(frame, gen);
+      if (this.pairing) this.onPairResponse(frame, gen);
+      else this.onHelloResponse(frame, gen);
       return;
     }
     if (typeof frame.event === 'string') {
+      if (frame.event === 'pair_result' || frame.event === 'pair_rejected') {
+        this.onPairEvent(frame, gen);
+        return;
+      }
       if (frame.event === 'ping') {
         this.sendRaw({ event: 'pong', params: {} });
         if (this.state === 'connected') this.armWatchdog(gen);
@@ -330,15 +396,85 @@ export class HubConnection {
     const code = frame.error?.code || 'internal';
     const message = truncateMessage(frame.error?.message || code);
     this.log(`hello 被拒绝：${code} ${message}`);
-    if (SLOW_RETRY_CODES.has(code)) {
+    if (code === 'unauthorized') {
+      // Token invalid/revoked/bound elsewhere: clear it and go back to the
+      // pairing flow; the console confirms the new token (§2.1).
+      this.reconnectNow = true;
+      this.setState('waiting', '令牌无效，正在重新配对…');
+      this.pairingWrite = this.clearPairing().catch(() => {});
+    } else if (SLOW_RETRY_CODES.has(code)) {
       this.slowRetry = true;
-      this.slowState = code === 'unauthorized' ? 'unauthorized' : 'waiting';
-      this.setState(this.slowState, code === 'unauthorized' ? '令牌无效，请重新配对' : message);
+      this.slowState = 'waiting';
+      this.setState('waiting', message);
     }
     // Hub disconnects after a refused hello; onclose schedules the retry.
     // If it does not, close ourselves so the retry path still runs.
     if (this.socket) {
       try { this.socket.close(1000, 'hello refused'); } catch { /* ignore */ }
+    }
+  }
+
+  // pair_request ack/refusal. Ack = pending on the hub console; the decision
+  // arrives later as a pair_result / pair_rejected event on this connection.
+  onPairResponse(frame, gen) {
+    this.clearTimer('handshakeTimer');
+    if (frame.ok && frame.result?.pending) {
+      const name = frame.result.suggestedName || '';
+      this.setState('pairing', `等待 hub 控制台确认配对${name ? `（节点名 ${name}）` : ''}：设置 → 远程节点 → 专用扩展`);
+      const expires = Number(frame.result.expiresInMs);
+      const waitMs = Number.isFinite(expires) && expires > 0 ? expires + 5_000 : 10 * 60_000;
+      this.handshakeTimer = this.timers.setTimeout(() => {
+        if (gen !== this.generation) return;
+        this.log('配对确认超时，断开后重新请求');
+        this.pairRetryMs = PAIR_RETRY_MS;
+        if (this.socket) {
+          try { this.socket.close(1000, 'pair timeout'); } catch { /* ignore */ }
+        }
+      }, waitMs);
+      return;
+    }
+    const code = frame.error?.code || 'internal';
+    const message = truncateMessage(frame.error?.message || code);
+    this.log(`pair_request 被拒绝：${code} ${message}`);
+    this.pairRetryMs = code === 'proto_mismatch' ? SLOW_RETRY_MS : PAIR_RETRY_MS;
+    this.setState('waiting', code === 'pair_rate_limited' ? '配对请求过于频繁，稍后自动重试' : message);
+    if (this.socket) {
+      try { this.socket.close(1000, 'pair refused'); } catch { /* ignore */ }
+    }
+  }
+
+  async onPairEvent(frame, gen) {
+    if (!this.pairing) return;
+    const params = frame.params || {};
+    if (params.requestId && this.pairRequestId && params.requestId !== this.pairRequestId) return;
+    this.clearTimer('handshakeTimer');
+    if (frame.event === 'pair_result') {
+      const { token, browserId } = params;
+      if (!token || !validBrowserId(browserId)) {
+        this.log('pair_result 缺少有效 token/browserId，忽略');
+        return;
+      }
+      // Flag before any await: the hub closes right after pair_result and
+      // that close must take the immediate-reconnect path, not backoff.
+      this.reconnectNow = true;
+      this.setState('waiting', `已配对为 ${browserId}，连接中…`);
+      this.pairingWrite = (async () => {
+        const config = await this.getConfig().catch(() => null);
+        await this.savePairing({ token, browserId, hubUrl: config?.hubUrl });
+      })();
+      await this.pairingWrite.catch(() => {});
+      if (gen !== this.generation) return;
+      this.log(`配对成功：节点 ${browserId}，重连 hello`);
+    } else {
+      const reason = params.reason || 'rejected';
+      this.log(`配对未通过：${reason}`);
+      this.pairRetryMs = reason === 'rejected' ? PAIR_REJECTED_RETRY_MS : PAIR_RETRY_MS;
+      this.setState('waiting', reason === 'rejected' ? 'hub 控制台拒绝了配对，稍后自动重试（或在选项页点「重新配对」）' : '配对请求已过期，稍后自动重试');
+    }
+    // The hub closes after the decision; close ourselves too so the retry /
+    // hello path runs even if its close frame is lost.
+    if (this.socket) {
+      try { this.socket.close(1000, 'pair decided'); } catch { /* ignore */ }
     }
   }
 

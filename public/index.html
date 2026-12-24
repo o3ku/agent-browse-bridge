@@ -984,9 +984,9 @@
       <div class="frow wrap"><input id="accessLabel" type="text" placeholder="主控端标签，如 b" autocomplete="off" aria-label="主控端标签"><input id="accessHost" type="text" placeholder="本机局域网地址" autocomplete="off" spellcheck="false" aria-label="链接中的本机地址"><button class="primary" id="accessGenBtn">生成链接</button></div>
       <div id="accessKeys"></div>
       <h3>专用扩展（本机浏览器驱动，issue #4）</h3>
-      <p class="hint">在浏览器里「加载已解压的扩展」选 Release 里的 <code>extension/</code>，然后为每个浏览器生成一条配对链接，粘贴到扩展选项页；选项页的<b>浏览器标签</b>必须等于 hub 给这台机器的标签（下表「期望标签」），<code>config.yaml</code> 里 <code>driver: extension</code> 后页面调用才走扩展。每把令牌绑定首次使用它的浏览器，可单独吊销。</p>
+      <p class="hint">在浏览器里「加载已解压的扩展」选 Release 里的 <code>extension/</code> 即可：扩展会自动连本机 hub 并请求配对，在下方确认（可改节点名，须与 <code>config.yaml</code> 里这台机器的浏览器标签一致，如 <code>edge-&lt;机器名&gt;</code>），令牌由 hub 直接下发到扩展，不用粘贴任何链接。<code>config.yaml</code> 里 <code>driver: extension</code> 后页面调用才走扩展。每把令牌绑定一个浏览器，可单独吊销；吊销后扩展会自动重新请求配对。</p>
+      <div id="extPending"></div>
       <div id="extBrowsers"></div>
-      <div class="frow wrap"><input id="extLabel" type="text" placeholder="浏览器标签，如 vivaldi" autocomplete="off" aria-label="扩展配对标签"><button class="primary" id="extGenBtn">生成配对链接</button></div>
       <div id="extTokens"></div>
       <p class="hint">旧 PIN 配对已在 v0.3.61 删除：只靠 PIN 配对的节点升级后互通断开，需在被控端生成访问链接、主控端粘贴重新添加（<code>.runtime/peers.json</code> 不再读取，文件保留不动）。</p>
     </div>
@@ -2329,49 +2329,59 @@
     $('#accessKeys').querySelectorAll('[data-revokekey]').forEach((b) => b.onclick = () => revokeKey(b.dataset.revokekey));
     $('#accessKeys').querySelectorAll('[data-rotatekey]').forEach((b) => b.onclick = () => rotateKey(b.dataset.rotatekey));
   }
-  // ---- dedicated extension (issue #4): browsers connected over /api/ext + pairing tokens ----
-  function expectedBrowserLabels() {
-    // hub: <product>-<hostname lowercase> from config defaultBrowser / site@browser suffix; the page only
-    // knows the suffixes it was handed, so show the hub's own list when it is available.
-    return (status?.relay?.browsers || []).map((b) => (typeof b === 'string' ? b : b.id)).filter(Boolean);
-  }
-  // Pairing links carry the token: the DOM shows a mask, the full link is only ever copied.
-  function maskLink(link) { return link.length > 36 ? link.slice(0, link.indexOf('#pair=') + 8) + '…' + link.slice(-4) : link; }
+  // ---- dedicated extension (issue #4): auto-pairing cards + browsers + tokens ----
+  let extPendingSeen = new Set();
   function renderExt() {
     const box = $('#extBrowsers'); if (!box) return;
+    // Pending pair requests: the confirmation gate. The name input is editable;
+    // setHtml only rewrites on change, so polling never wipes a half-typed name
+    // (expiresInSec is deliberately not rendered — it would change every poll).
+    const pending = extInfo?.pendingPairs || [];
+    setHtml($('#extPending'), pending.map((p) => `<div class="linkrow"><span class="dot err"></span><b>${esc(p.browserKind || 'unknown')} 浏览器请求配对</b><span class="hint">扩展 ${esc(p.extVersion || '?')} · 来源 ${esc(p.sourceIp || '?')} · ${p.createdAt ? hm(p.createdAt) : ''}</span><input type="text" value="${esc(p.suggestedName || '')}" data-pairname="${esc(p.id)}" aria-label="节点名" autocomplete="off" spellcheck="false" style="flex:0 1 200px"><button class="primary sm" data-approvepair="${esc(p.id)}">确认配对</button><button class="ghost sm" data-rejectpair="${esc(p.id)}">拒绝</button></div>`).join(''));
+    $('#extPending').querySelectorAll('[data-approvepair]').forEach((b) => b.onclick = () => approvePair(b.dataset.approvepair, b));
+    $('#extPending').querySelectorAll('[data-rejectpair]').forEach((b) => b.onclick = () => rejectPair(b.dataset.rejectpair, b));
     const browsers = extInfo?.browsers || [];
     const rows = browsers.length ? browsers.map((b) => `<div class="linkrow"><span class="dot ${b.connected ? 'ok' : 'err'}"></span><b class="mono">${esc(b.id)}</b><span class="hint">${b.connected ? `扩展 ${esc(b.extVersion || '?')} · 协议 ${esc(String(b.protoVersion ?? '?'))} · ${ago(b.sinceSec || 0)}` : '未连接'} · 站点 ${esc((b.sites || []).join(', ') || '-')}${b.connected ? ` · ${Object.keys(b.claims || {}).length} 个 claim` : ''}</span></div>`).join('') : '<p class="hint">还没有配置站点使用扩展（<code>tabs:</code> 里的站点需要 <code>defaultBrowser</code> 或 <code>@浏览器</code> 后缀）</p>';
     const dir = extInfo?.extensionDir || '';
-    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '在浏览器的「加载已解压的扩展」里选它' : '<span style="color:var(--err)">这个安装里没有 extension/ ——从 Release zip 复制过来，或重跑 install.ps1 -Driver extension'}</span></span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button></div>` : '';
+    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '在浏览器的「加载已解压的扩展」里选它，装好后自动请求配对' : '<span style="color:var(--err)">这个安装里没有 extension/ ——从 Release zip 复制过来，或重跑 install.ps1 -Driver extension'}</span></span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button></div>` : '';
     setHtml(box, dirRow + rows + `<p class="hint">期望 Origin <code>${esc(extInfo?.expectedOrigin || '')}</code>${status?.relay?.driver === 'extension' ? '' : ' · 当前 <code>driver:</code> 不是 extension，页面调用仍走 Browse relay'}</p>`);
     const cb = $('#extCopyDir'); if (cb) cb.onclick = async () => { const ok = await copyText(dir); toast(ok ? '路径已复制' : '复制失败', ok ? undefined : 'error'); };
     const toks = extInfo?.tokens || [];
-    setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser ? '已绑定 ' + esc(k.browser) : '未使用'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><code title="链接含配对密钥，点「复制链接」取完整内容">${esc(maskLink(k.link))}</code><button class="ghost sm" data-copyext="${esc(k.id)}">复制链接</button><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">还没有配对令牌</p>');
-    $('#extTokens').querySelectorAll('[data-copyext]').forEach((b) => b.onclick = async () => { const k = toks.find((x) => x.id === b.dataset.copyext); const ok = k && await copyText(k.link); toast(ok ? '配对链接已复制，到扩展选项页粘贴' : '复制失败', ok ? undefined : 'error'); });
+    setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser ? '已绑定 ' + esc(k.browser) : '未使用（旧配对链接令牌）'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">还没有已配对的浏览器</p>');
     $('#extTokens').querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
   }
   async function loadExt() {
     if (REMOTE_MODE) return;
-    try { extInfo = await api('GET', '/api/ext'); } catch (e) { extInfo = { browsers: [], tokens: [] }; }
+    try { extInfo = await api('GET', '/api/ext'); } catch (e) { extInfo = { browsers: [], tokens: [], pendingPairs: [] }; }
+    // A fresh pending card is worth one toast even if settings is closed.
+    const fresh = (extInfo.pendingPairs || []).filter((p) => !extPendingSeen.has(p.id));
+    extPendingSeen = new Set((extInfo.pendingPairs || []).map((p) => p.id));
+    if (fresh.length) toast(`${fresh[0].browserKind || ''} 浏览器请求配对，在设置 → 远程节点 → 专用扩展确认`);
     renderExt();
   }
-  $('#extGenBtn').onclick = async () => {
-    const label = $('#extLabel').value.trim(); if (!label) { $('#extLabel').focus(); toast('先填浏览器标签（如 vivaldi）', 'error'); return; }
-    const b = $('#extGenBtn'); b.disabled = true;
+  async function approvePair(id, btn) {
+    const input = document.querySelector(`[data-pairname="${CSS.escape(id)}"]`);
+    const name = input?.value.trim() || '';
+    if (!name) { input?.focus(); toast('先填节点名', 'error'); return; }
+    btn.disabled = true;
     try {
-      const r = await api('POST', '/api/ext/tokens', { label });
-      $('#extLabel').value = '';
+      const r = await api('POST', '/api/ext/pair/approve', { id, name });
+      toast('已配对：' + r.browser);
       await loadExt();
-      const ok = await copyText(r.link);
-      toast(ok ? '配对链接已生成并复制，到扩展选项页粘贴；浏览器标签填 ' + expectedBrowserLabels().join(' 或 ') : '链接已生成，点「复制链接」取走');
-    } catch (e) { toast('生成失败：' + e.message, 'error'); }
-    finally { b.disabled = false; }
-  };
+    } catch (e) { toast('配对失败：' + e.message, 'error'); btn.disabled = false; }
+  }
+  async function rejectPair(id, btn) {
+    btn.disabled = true;
+    try { await api('POST', '/api/ext/pair/reject', { id }); toast('已拒绝'); await loadExt(); }
+    catch (e) { toast('拒绝失败：' + e.message, 'error'); btn.disabled = false; }
+  }
   async function revokeExtToken(id) {
     const k = (extInfo?.tokens || []).find((x) => x.id === id);
-    if (!k || !confirm('吊销 ' + (k.label || id) + ' 的配对令牌？正在用它的浏览器会立即断开。')) return;
+    if (!k || !confirm('吊销 ' + (k.label || id) + ' 的配对令牌？正在用它的浏览器会立即断开，并自动重新请求配对。')) return;
     try { await api('POST', '/api/ext/tokens/revoke', { id }); toast('已吊销'); await loadExt(); } catch (e) { toast('吊销失败：' + e.message, 'error'); }
   }
+  // Pending cards must appear without reopening settings: poll while visible.
+  setInterval(() => { if (document.visibilityState === 'visible' && !DENIED && !REMOTE_MODE) loadExt(); }, 5000);
   async function loadPeers() {
     if (REMOTE_MODE) {
       try { const r = await api('GET', '/api/fed/info'); fedInfo = { node: r.node, peers: [] }; } catch { fedInfo = { peers: [] }; }

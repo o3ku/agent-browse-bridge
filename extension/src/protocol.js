@@ -68,34 +68,44 @@ export function validBrowserId(id) {
   return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id);
 }
 
-// Parse a pairing link pasted into the options page:
-//   http://127.0.0.1:3220/#pair=<key>
-// Returns { hubUrl, token } where hubUrl is the /api/ext WebSocket URL on the
-// same host/port, so a hub on a non-default port still pairs. A ws(s) URL
-// with a #pair= fragment is accepted too. Throws ExtError('invalid_params').
-export function parsePairLink(input) {
-  const text = String(input ?? '').trim();
-  let url;
+// Auto-pairing (protocol §2.1): an unpaired extension connects to the default
+// hub address (or the last one that worked) and sends a pair_request; the hub
+// console confirms and issues the token over that connection. The only address
+// the user can edit is host/port on the options page — no pairing link.
+export function hubUrlFromHostPort(host, port) {
+  const h = String(host ?? '').trim();
+  const p = Number(port);
+  if (!/^[A-Za-z0-9._-]+$/.test(h) && !/^\[[0-9A-Fa-f:]+\]$/.test(h)) {
+    throw new ExtError('invalid_params', 'hub 地址只能是 IP 或主机名');
+  }
+  if (!Number.isInteger(p) || p < 1 || p > 65535) {
+    throw new ExtError('invalid_params', 'hub 端口须为 1–65535');
+  }
+  return `ws://${h}:${p}/api/ext`;
+}
+
+// Split a stored hubUrl back into the options page's host/port fields.
+export function parseHubUrl(hubUrl) {
   try {
-    url = new URL(text);
+    const url = new URL(hubUrl || DEFAULT_HUB_URL);
+    return { host: url.hostname, port: Number(url.port) || 3220 };
   } catch {
-    throw new ExtError('invalid_params', '不是有效的配对链接');
+    return { host: '127.0.0.1', port: 3220 };
   }
-  const frag = new URLSearchParams(url.hash.replace(/^#/, ''));
-  const token = frag.get('pair') || '';
-  if (!/^[A-Za-z0-9_-]{16,256}$/.test(token)) {
-    throw new ExtError('invalid_params', '配对链接里没有有效的 #pair= 密钥');
-  }
-  if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) {
-    throw new ExtError('invalid_params', '配对链接协议不支持');
-  }
-  // Loopback only (protocol §1/§10): a pasted remote link would send the
-  // token off-machine and hand a remote host control of local tabs.
-  if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(url.hostname)) {
-    throw new ExtError('invalid_params', '配对链接主机必须是本机 loopback（127.0.0.1 / localhost / [::1]）');
-  }
-  const scheme = url.protocol === 'https:' || url.protocol === 'wss:' ? 'wss:' : 'ws:';
-  return { hubUrl: `${scheme}//${url.host}/api/ext`, token };
+}
+
+// Browser family for the pair_request / the hub's default node name
+// (`edge-<machine>`). Brands first (Edge/Vivaldi identify there), UA fallback.
+export function detectBrowserKind(userAgent = '', brands = []) {
+  const names = (brands || []).map((b) => String(b?.brand || b || '').toLowerCase());
+  const ua = String(userAgent || '');
+  if (names.some((n) => n.includes('vivaldi')) || /Vivaldi\//.test(ua)) return 'vivaldi';
+  if (names.some((n) => n.includes('microsoft edge')) || /Edg\//.test(ua)) return 'edge';
+  if (names.some((n) => n.includes('brave')) || /Brave\//.test(ua)) return 'brave';
+  if (/OPR\//.test(ua)) return 'opera';
+  if (names.some((n) => n.includes('chromium'))) return 'chromium';
+  if (names.some((n) => n.includes('google chrome')) || /Chrome\//.test(ua)) return 'chrome';
+  return 'unknown';
 }
 
 // Exponential backoff with jitter (protocol §7): 1s doubling, 10s cap.

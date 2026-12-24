@@ -18,7 +18,7 @@ import vm from 'node:vm';
 import { HubConnection } from '../src/connection.js';
 import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tabs.js';
 import { createChromeAdapter } from '../src/chrome-adapter.js';
-import { METHOD_TIMEOUTS_MS, backoffMs, parsePairLink, validBrowserId } from '../src/protocol.js';
+import { METHOD_TIMEOUTS_MS, backoffMs, detectBrowserKind, hubUrlFromHostPort, parseHubUrl, validBrowserId } from '../src/protocol.js';
 import { axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
 
 const flush = async () => {
@@ -104,6 +104,8 @@ class MockHub {
     this.connections = new Map(); // browserId -> {socket, token}
     this.events = [];
     this.pending = new Map(); // id -> {resolve, reject}
+    this.pendingPairs = []; // {socket, requestId, browserKind, extVersion}
+    this.pairSeq = 0;
     this.seq = 0;
     this.connectCount = 0;
   }
@@ -124,6 +126,7 @@ class MockHub {
   receive(socket, text) {
     const frame = JSON.parse(text);
     if (frame.method === 'hello') return this.onHello(socket, frame);
+    if (frame.method === 'pair_request') return this.onPairRequest(socket, frame);
     if (frame.event) {
       this.events.push(frame);
       return;
@@ -168,6 +171,40 @@ class MockHub {
         policy: this.policy,
       },
     }));
+  }
+
+  // Auto-pairing (§2.1): ack as pending, decide later like the console does.
+  onPairRequest(socket, frame) {
+    const { browserKind, extVersion, protoVersion, requestId } = frame.params;
+    if (protoVersion !== this.expectedProto) {
+      socket.deliver(JSON.stringify({ id: frame.id, ok: false, error: { code: 'proto_mismatch', message: 'hub speaks another proto' } }));
+      queueMicrotask(() => socket.serverClose(1000, 'proto_mismatch'));
+      return;
+    }
+    const suggestedName = `${browserKind}-testhost`;
+    this.pendingPairs.push({ socket, requestId, browserKind, extVersion, suggestedName });
+    socket.deliver(JSON.stringify({
+      id: frame.id, ok: true,
+      result: { pending: true, requestId, suggestedName, expiresInMs: 600_000 },
+    }));
+  }
+
+  approvePair(name) {
+    const p = this.pendingPairs.shift();
+    assert.ok(p, 'no pending pair to approve');
+    const browserId = name || p.suggestedName;
+    const token = `pair-token-${++this.pairSeq}`.padEnd(64, 'x');
+    this.tokens.set(token, browserId);
+    p.socket.deliver(JSON.stringify({ event: 'pair_result', params: { requestId: p.requestId, token, browserId } }));
+    queueMicrotask(() => p.socket.serverClose(1000, 'paired'));
+    return { token, browserId };
+  }
+
+  rejectPair(reason = 'rejected') {
+    const p = this.pendingPairs.shift();
+    assert.ok(p, 'no pending pair to reject');
+    p.socket.deliver(JSON.stringify({ event: 'pair_rejected', params: { requestId: p.requestId, reason } }));
+    queueMicrotask(() => p.socket.serverClose(1000, 'pair rejected'));
   }
 
   request(browserId, method, params = {}) {
@@ -405,6 +442,16 @@ function makeExtension({ hub, adapter, config, timers, now, logs }) {
   });
   const connection = new HubConnection({
     getConfig: async () => config,
+    savePairing: async ({ token, browserId, hubUrl }) => {
+      config.token = token;
+      config.browserId = browserId;
+      if (hubUrl) config.hubUrl = hubUrl;
+    },
+    clearPairing: async () => {
+      config.token = null;
+      config.browserId = null;
+    },
+    randomId: () => 'req-test-1',
     createSocket: hub.createSocket,
     handlers: tabs.handlers(),
     timers,
@@ -423,21 +470,20 @@ async function test(name, fn) {
   console.log(`ok ${passed} - ${name}`);
 }
 
-await test('pure helpers: pair link, browserId, backoff, eval serialization', async () => {
-  const key = 'a'.repeat(64);
-  assert.deepEqual(parsePairLink(`http://127.0.0.1:3220/#pair=${key}`), {
-    hubUrl: 'ws://127.0.0.1:3220/api/ext',
-    token: key,
-  });
-  assert.equal(parsePairLink(`http://127.0.0.1:4000/#pair=${key}`).hubUrl, 'ws://127.0.0.1:4000/api/ext');
-  assert.throws(() => parsePairLink('http://127.0.0.1:3220/'), /pair/);
-  assert.equal(parsePairLink(`http://localhost:3220/#pair=${key}`).hubUrl, 'ws://localhost:3220/api/ext');
-  assert.equal(parsePairLink(`http://[::1]:3220/#pair=${key}`).hubUrl, 'ws://[::1]:3220/api/ext');
-  assert.throws(
-    () => parsePairLink(`https://evil.example/#pair=${key}`),
-    (e) => e.code === 'invalid_params' && /loopback/.test(e.message),
-  );
-  assert.throws(() => parsePairLink(`http://192.168.1.5:3220/#pair=${key}`), /loopback/);
+await test('pure helpers: hub address, browser kind, browserId, backoff, eval serialization', async () => {
+  assert.equal(hubUrlFromHostPort('127.0.0.1', 3220), 'ws://127.0.0.1:3220/api/ext');
+  assert.equal(hubUrlFromHostPort('192.168.1.5', '4000'), 'ws://192.168.1.5:4000/api/ext');
+  assert.equal(hubUrlFromHostPort('[::1]', 3220), 'ws://[::1]:3220/api/ext');
+  assert.throws(() => hubUrlFromHostPort('evil.example/x', 3220), /IP/);
+  assert.throws(() => hubUrlFromHostPort('127.0.0.1', 0), /端口/);
+  assert.throws(() => hubUrlFromHostPort('127.0.0.1', 70000), /端口/);
+  assert.deepEqual(parseHubUrl('ws://127.0.0.1:3220/api/ext'), { host: '127.0.0.1', port: 3220 });
+  assert.deepEqual(parseHubUrl(undefined), { host: '127.0.0.1', port: 3220 });
+  assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36 Edg/131.0'), 'edge');
+  assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36 Vivaldi/7.0'), 'vivaldi');
+  assert.equal(detectBrowserKind('', [{ brand: 'Microsoft Edge' }, { brand: 'Chromium' }]), 'edge');
+  assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36'), 'chrome');
+  assert.equal(detectBrowserKind(''), 'unknown');
   assert.ok(validBrowserId('vivaldi-dell'));
   assert.ok(!validBrowserId('bad id!'));
   assert.equal(backoffMs(0, () => 0.5), 1000);
@@ -576,22 +622,21 @@ await test('drop -> exponential backoff reconnect', async () => {
   connection.stop();
 });
 
-await test('unauthorized -> slow retry only', async () => {
+await test('unauthorized hello -> token cleared, back to pairing (no fast loop)', async () => {
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['e'.repeat(64)]: null } });
-  const { connection } = makeExtension({
-    hub, adapter: new FakeAdapter(), timers,
-    config: { hubUrl: 'ws://x/api/ext', token: 'f'.repeat(64), browserId: 'vivaldi-dell' },
-  });
+  const config = { hubUrl: 'ws://x/api/ext', token: 'f'.repeat(64), browserId: 'vivaldi-dell', browserKind: 'vivaldi' };
+  const { connection } = makeExtension({ hub, adapter: new FakeAdapter(), timers, config });
   await connection.ensureConnected();
   await flush();
-  assert.equal(connection.state, 'unauthorized');
-  await timers.advance(10_000);
-  assert.equal(hub.connectCount, 1);
-  await timers.advance(50_000);
-  await flush();
+  // Bad token: cleared, one pair_request pending on the console, then it
+  // waits there — no reconnect churn while pending.
+  assert.equal(config.token, null);
+  assert.equal(connection.state, 'pairing');
+  assert.equal(hub.pendingPairs.length, 1);
+  assert.equal(hub.connectCount, 2, 'hello attempt + pair_request');
+  await timers.advance(60_000);
   assert.equal(hub.connectCount, 2);
-  assert.equal(connection.state, 'unauthorized');
   connection.stop();
 });
 
@@ -970,14 +1015,19 @@ await test('welcome validation, handshake drop, label hint, superseded release',
   assert.ok(logs.some((m) => /握手未完成/.test(m)));
   ext3.connection.stop();
 
-  // Invalid browserId gets its own hint, distinct from unpaired.
+  // A token with an unusable browserId (old link flow leftover) is dropped
+  // and the extension falls back to auto-pairing instead of getting stuck.
+  const hub4 = new MockHub({ tokens: {} });
+  const config4 = { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'bad id!', browserKind: 'edge' };
   const ext4 = makeExtension({
-    hub: new MockHub({ tokens: {} }), adapter: new FakeAdapter(), timers: new FakeTimers(),
-    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'bad id!' },
+    hub: hub4, adapter: new FakeAdapter(), timers: new FakeTimers(), config: config4,
   });
   await ext4.connection.ensureConnected();
-  assert.equal(ext4.connection.state, 'unpaired');
-  assert.match(ext4.connection.detail, /标签非法/);
+  await flush();
+  assert.equal(config4.token, null, 'stale token cleared');
+  assert.equal(ext4.connection.state, 'pairing');
+  assert.equal(hub4.pendingPairs.length, 1);
+  ext4.connection.stop();
 
   // Superseded side may retry once after ~5 minutes (alarms cadence).
   const timers5 = new FakeTimers();
@@ -1001,6 +1051,82 @@ await test('welcome validation, handshake drop, label hint, superseded release',
   assert.equal(second.connection.state, 'superseded');
   first.connection.stop();
   second.connection.stop();
+});
+
+
+await test('auto-pairing: request, console approve, hello; reject backs off; revoke re-pairs', async () => {
+  // Unpaired: pair_request with kind/version/requestId, waits in `pairing`.
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: {} });
+  const config = { hubUrl: 'ws://127.0.0.1:3220/api/ext', token: null, browserId: null, browserKind: 'edge' };
+  const ext = makeExtension({ hub, adapter: new FakeAdapter(), timers, config });
+  await ext.connection.ensureConnected();
+  await flush();
+  assert.equal(ext.connection.state, 'pairing');
+  assert.equal(hub.pendingPairs.length, 1);
+  assert.equal(hub.pendingPairs[0].browserKind, 'edge');
+  assert.equal(hub.pendingPairs[0].requestId, 'req-test-1');
+  assert.ok(hub.pendingPairs[0].extVersion);
+  assert.match(ext.connection.detail, /edge-testhost/);
+  // Console approves (renamed): token+browserId stored, immediate hello.
+  const { token } = hub.approvePair('edge-dell');
+  await flush();
+  assert.equal(config.token, token);
+  assert.equal(config.browserId, 'edge-dell');
+  assert.equal(ext.connection.state, 'connected');
+  assert.equal(hub.connectCount, 2, 'pair connection + hello connection');
+  // Revoked while connected (hub closes 4003): token cleared, back to pairing.
+  hub.connections.get('edge-dell').socket.serverClose(4003, 'token revoked');
+  hub.tokens.delete(token);
+  await flush();
+  assert.equal(config.token, null);
+  assert.equal(ext.connection.state, 'pairing');
+  assert.equal(hub.pendingPairs.length, 1);
+  ext.connection.stop();
+
+  // Explicit rejection: no immediate re-request (console spam guard), retry
+  // only after the long pair backoff.
+  const timers2 = new FakeTimers();
+  const hub2 = new MockHub({ tokens: {} });
+  const config2 = { hubUrl: 'ws://x/api/ext', token: null, browserId: null, browserKind: 'vivaldi' };
+  const ext2 = makeExtension({ hub: hub2, adapter: new FakeAdapter(), timers: timers2, config: config2 });
+  await ext2.connection.ensureConnected();
+  await flush();
+  hub2.rejectPair();
+  await flush();
+  assert.equal(ext2.connection.state, 'waiting');
+  await timers2.advance(60_000);
+  assert.equal(hub2.connectCount, 1, 'rejected pairing does not re-request within a minute');
+  await timers2.advance(4 * 60_000);
+  await flush();
+  assert.equal(hub2.connectCount, 2);
+  assert.equal(ext2.connection.state, 'pairing');
+  ext2.connection.stop();
+
+  // Paused (options 断开配对): never connects until re-pair clears it.
+  const hub3 = new MockHub({ tokens: {} });
+  const ext3 = makeExtension({
+    hub: hub3, adapter: new FakeAdapter(), timers: new FakeTimers(),
+    config: { hubUrl: 'ws://x/api/ext', token: null, browserId: null, browserKind: 'edge', paused: true },
+  });
+  await ext3.connection.ensureConnected();
+  await flush();
+  assert.equal(ext3.connection.state, 'unpaired');
+  assert.equal(hub3.connectCount, 0);
+  ext3.connection.stop();
+
+  // Hello with a revoked token (hub restarted after revoke): unauthorized
+  // clears the token and goes straight back to pairing, no slow-retry stall.
+  const timers4 = new FakeTimers();
+  const hub4 = new MockHub({ tokens: {} });
+  const config4 = { hubUrl: 'ws://x/api/ext', token: 'b'.repeat(64), browserId: 'edge-dell', browserKind: 'edge' };
+  const ext4 = makeExtension({ hub: hub4, adapter: new FakeAdapter(), timers: timers4, config: config4 });
+  await ext4.connection.ensureConnected();
+  await flush();
+  assert.equal(config4.token, null);
+  assert.equal(ext4.connection.state, 'pairing');
+  assert.equal(hub4.pendingPairs.length, 1);
+  ext4.connection.stop();
 });
 
 

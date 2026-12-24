@@ -20,7 +20,7 @@ param(
   [string]$Version = '',
   [string]$Repo = $(if ($env:AGENT_BRIDGE_REPO) { $env:AGENT_BRIDGE_REPO } else { 'o3ku/agent-browse-bridge' }),
   # browse (default) = Browse relay + the Chrome Web Store extension; extension = the hub's own MV3 extension
-  # (extension/ in the zip, load-unpacked; pairing link from the console). With `extension`, steps 2-3 are skipped.
+  # (extension/ in the zip, load-unpacked; it auto-requests pairing, confirmed in the console). With `extension`, steps 2-3 are skipped.
   [ValidateSet('browse','extension')][string]$Driver = 'browse',
   [switch]$Uninstall,
   [switch]$NoStart,
@@ -126,8 +126,8 @@ if ($Driver -eq 'extension') {
   Say "1) unzip: the extension/ folder next to agent-bridge.exe"
   Say "2) Edge/Vivaldi: extensions page -> developer mode -> Load unpacked -> that folder"
   Say "3) config.yaml: driver: extension  (+ defaultBrowser: <product>, e.g. vivaldi)"
-  Say "4) hub console -> Settings -> 专用扩展: generate a pairing link, paste it in the extension's options page;"
-  Say "   browser label = <product>-<COMPUTERNAME lowercase>, e.g. vivaldi-$($env:COMPUTERNAME.ToLower())"
+  Say "4) the extension auto-connects and requests pairing: hub console -> Settings -> 远程节点 -> 专用扩展,"
+  Say "   confirm the pending card (node name defaults to <product>-<COMPUTERNAME lowercase>, e.g. vivaldi-$($env:COMPUTERNAME.ToLower()))"
   $browse = $null
 } else {
 # ---------------------------------------------------------------- 2. browse.exe

@@ -4,17 +4,22 @@
 import { HubConnection } from './connection.js';
 import { TabManager } from './tabs.js';
 import { createChromeAdapter } from './chrome-adapter.js';
-import { DEFAULT_HUB_URL, EXT_VERSION } from './protocol.js';
+import { DEFAULT_HUB_URL, EXT_VERSION, detectBrowserKind } from './protocol.js';
 
 const log = (msg) => console.log(`[agent-bridge] ${msg}`);
 
+// Auto-pairing (protocol §2.1): no token yet is a normal state — the
+// connection sends pair_request to the stored hub address (default
+// ws://127.0.0.1:3220/api/ext, or the last address that paired) and the hub
+// console confirms. `paused` is the options page's explicit 断开.
 async function getConfig() {
-  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId']);
-  if (!stored.token || !stored.browserId) return null;
+  const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId', 'paused']);
   return {
     hubUrl: stored.hubUrl || DEFAULT_HUB_URL,
-    token: stored.token,
-    browserId: stored.browserId,
+    token: stored.token || null,
+    browserId: stored.browserId || null,
+    paused: !!stored.paused,
+    browserKind: detectBrowserKind(navigator.userAgent, navigator.userAgentData?.brands),
   };
 }
 
@@ -36,6 +41,12 @@ handlers.status = async () => {
 
 const connection = new HubConnection({
   getConfig,
+  savePairing: async ({ token, browserId, hubUrl }) => {
+    await chrome.storage.local.set({ token, browserId, ...(hubUrl ? { hubUrl } : {}) });
+  },
+  clearPairing: async () => {
+    await chrome.storage.local.remove(['token', 'browserId']);
+  },
   createSocket: (url) => new WebSocket(url),
   handlers,
   log,
@@ -99,7 +110,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.hubUrl || changes.token || changes.browserId) {
+  if (changes.hubUrl || changes.token || changes.browserId || changes.paused) {
     connection.restart().catch((e) => log(e.message));
   }
 });

@@ -107,9 +107,9 @@ pub struct RemoteNodeCfg {
     pub last_seen: Option<i64>,
 }
 
-/// Pairing tokens for the dedicated extension (issue #4, docs/ext-protocol.md §10). The console generates a
-/// token and shows a `#pair=<key>` link; the extension's options page stores it. The key never leaves
-/// config.yaml in plaintext through GET /api/config (masked like every credential).
+/// Pairing tokens for the dedicated extension (issue #4, docs/ext-protocol.md §2.1/§10). A token is minted
+/// when the console confirms an auto-pair request and delivered over the extension's own connection; the key
+/// never appears in any HTTP response and is masked in GET /api/config like every credential.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ExtensionCfg {
@@ -124,8 +124,8 @@ pub struct ExtTokenCfg {
     /// 32 random bytes, hex. Masked in GET /api/config like every other credential.
     pub key: String,
     pub created_at: i64,
-    /// The browser label (options page 标签, e.g. `vivaldi-dell`) that first used this token; set by the hub
-    /// on first hello and enforced from then on (protocol §2.5).
+    /// The node name (e.g. `vivaldi-dell`) this token is bound to: set at pair approval (or on first hello
+    /// for tokens from the old pairing-link flow) and enforced from then on (protocol §2.5).
     pub browser: Option<String>,
 }
 
