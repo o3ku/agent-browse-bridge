@@ -1566,7 +1566,7 @@
 
   // ---- transcript ----
   const convEl = $('#conv');
-  const txKey = (t) => `agent_bridge_tx11_${t.site}_${t.name}`; // v11: messages carry reactions/replyTo and kind 'widget'; v10 caches lack them and would render those messages plain until refreshed. v10: kind/title (document cards). v9: 64-bit id hashes (v8 was 32-bit), older caches never overlap -> the merge would double every message
+  const txKey = (t) => `agent_bridge_tx12_${t.site}_${t.name}`; // v11: messages carry reactions/replyTo and kind 'widget'; v10 caches lack them and would render those messages plain until refreshed. v10: kind/title (document cards). v9: 64-bit id hashes (v8 was 32-bit), older caches never overlap -> the merge would double every message
   let tx = { messages: [], hasMoreOlder: true, showing: true, loading: false, stick: true };
   // Last message id seen per chat (persisted): returning to a chat draws an unread divider after it.
   const seenMap = (() => { try { const v = JSON.parse(localStorage.getItem('agent_bridge_seen') || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } })();
@@ -1596,7 +1596,7 @@
   const cachePut = (t) => localStorage.setItem(txKey(t), JSON.stringify({ messages: tx.messages.slice(-300), hasMoreOlder: tx.hasMoreOlder, at: Date.now() }));
   const cacheGet = (t) => { try { return JSON.parse(localStorage.getItem(txKey(t)) || 'null'); } catch { return null; } };
   // One-time: forget transcripts cached under an older id scheme (see txKey).
-  if (!localStorage.getItem('agent_bridge_tx11_purged')) { Object.keys(localStorage).filter((k) => /^agent_bridge_tx(?:[0-9]|10)_/.test(k)).forEach((k) => localStorage.removeItem(k)); localStorage.setItem('agent_bridge_tx11_purged', '1'); }
+  if (!localStorage.getItem('agent_bridge_tx12_purged')) { Object.keys(localStorage).filter((k) => /^agent_bridge_tx(?:[0-9]|1[01])_/.test(k)).forEach((k) => localStorage.removeItem(k)); localStorage.setItem('agent_bridge_tx12_purged', '1'); }
   function renderTx() {
     if (!selected) return;
     const t = selected;
@@ -1911,7 +1911,9 @@
       // The open response already carries the transcript: no second read needed unless a reply is awaited.
       // No messages held for this task yet (new cache): the hub must not answer "unchanged" with an empty list.
       const r = await api('POST', '/api/session/open', { ...t, full: !myTx.messages.length });
-      if (selected === me && tx === myTx && r && !r.superseded && r.showing && Array.isArray(r.messages) && !r.unchanged) {
+      const idOf = (u) => (String(u || '').match(/\/(?:thread|project)\/([\w-]+)/) || [])[1] || '';
+      if (r && idOf(t.url) && idOf(r.url) && idOf(t.url) !== idOf(r.url)) { if (selected === me) toast('页面打开的会话与选中不一致，已拒绝显示，请重试', 'error'); }
+      else if (selected === me && tx === myTx && r && !r.superseded && r.showing && Array.isArray(r.messages) && !r.unchanged) {
         mergeTx(r.messages); myTx.showing = true; myTx.url = r.url || myTx.url; myTx.activity = r.activity || null; myTx.hasMoreOlder = r.hasMoreOlder; cachePut(me);
       }
     } catch (e) { if (selected === me) toast(e.message); }
@@ -1931,6 +1933,8 @@
     try {
       const r = await api('POST', '/api/session/read', { ...me, full: !myTx.messages.length });
       if (selected !== me || tx !== myTx) return;
+      const idOf = (u) => (String(u || '').match(/\/(?:thread|project)\/([\w-]+)/) || [])[1] || '';
+      if (idOf(me.url) && idOf(r.url) && idOf(me.url) !== idOf(r.url)) { toast('页面会话与选中不一致，已拒绝显示，请重新打开', 'error'); return; }
       tx.showing = r.showing; tx.url = r.url || tx.url;
       tx.activity = r.showing ? r.activity || null : null;
       if (r.unchanged) { clearAwaited(me, myTx); renderTx(); renderAgentBar(); return; }

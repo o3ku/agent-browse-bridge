@@ -30,9 +30,7 @@ defaultBrowser: edge
 #     - { id: <id>, label: vivaldi, key: <64位hex>, createdAt: <ms>, browser: vivaldi-dell }
 #   autoTabs: [muse@vivaldi-dell, hark@vivaldi-dell]   # 配对自动补的站点（回滚/吊销时只删这些）
 #   autoDriver: true                                  # driver 是配对自动写入的
-tabs:
-  hark: hark                         # 键 = 站点名（可带 @浏览器后缀，如 muse@helium-this-computer）；值目前不使用，relay 标签 id 是键的 slug
-  muse: muse
+tabs: {}                             # 留空即可：配对扩展时自动补 muse@<节点名>/hark@<节点名>。手写键 = 站点名（可带 @浏览器后缀）；裸 muse/hark + defaultBrowser 会展开为本机浏览器站点，未配对时是幽灵站点
 tracker:
   pollMs: 1000                       # 等待回复轮询间隔（1s 一轮 + quietPolls=2，完成判定约 2s 静默；eval 为本机 JS，不耗 agent 额度）
   quietPolls: 2                      # 连续 N 次"长度不变且未在生成"判定完成
