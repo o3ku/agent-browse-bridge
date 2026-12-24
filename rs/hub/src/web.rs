@@ -515,7 +515,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
     if method == Method::POST && path == "/api/ask" {
         let body = match read_body(req).await { Ok(b) => b, Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let r = TaskRef { site: v["site"].as_str().unwrap_or("").into(), name: v["task"].as_str().unwrap_or("").into(), url: v["url"].as_str().map(String::from), full: None };
+        let r = TaskRef { site: v["site"].as_str().unwrap_or("").into(), name: v["task"].as_str().unwrap_or("").into(), id: v["id"].as_str().map(String::from), url: v["url"].as_str().map(String::from), full: None };
         let text = v["text"].as_str().unwrap_or("");
         let timeout = v["timeoutMs"].as_u64();
         let _ = timeout;
@@ -523,7 +523,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         return Ok(match deps.sessions.ask(&r.into(), text, vec![], timeout).await { Ok(v) => jresp(StatusCode::OK, v), Err(e) => eresp(StatusCode::BAD_REQUEST, &e.to_string()) });
     }
     if method == Method::GET && path == "/api/attachment" {
-        let r = TaskRef { site: q.get("site").cloned().unwrap_or_default(), name: q.get("name").cloned().unwrap_or_default(), url: q.get("url").cloned(), full: None };
+        let r = TaskRef { site: q.get("site").cloned().unwrap_or_default(), name: q.get("name").cloned().unwrap_or_default(), id: q.get("id").cloned(), url: q.get("url").cloned(), full: None };
         let file = q.get("file").cloned().unwrap_or_default();
         if r.site.is_empty() || r.name.is_empty() || file.is_empty() { return Ok(eresp(StatusCode::BAD_REQUEST, "site, name, file are required")); }
         return Ok(match deps.sessions.download(&r, &file).await {
@@ -579,6 +579,7 @@ fn mcp_ref(args: &Value) -> TaskRef {
     TaskRef {
         site: args["site"].as_str().unwrap_or("").into(),
         name: args["task"].as_str().unwrap_or("").into(),
+        id: args["id"].as_str().map(String::from),
         url: args["url"].as_str().map(String::from),
         full: Some(true),
     }

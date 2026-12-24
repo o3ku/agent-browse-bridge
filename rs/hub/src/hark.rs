@@ -235,7 +235,7 @@ impl SiteAdapter for HarkAdapter {
                 Some(i) => { self.projects.lock().insert(i.clone(), name.clone()); Some(i.clone()) }
                 None => self.projects.lock().iter().find(|(_, n)| **n == name).map(|(i, _)| i.clone()),
             };
-            tasks.push(Task { id: name.clone(), name, kind: TaskKind::Project, url: hit.map(|h| format!("https://hark.com/project/{h}")) });
+            tasks.push(Task { id: hit.clone().unwrap_or_else(|| name.clone()), name, kind: TaskKind::Project, url: hit.map(|h| format!("https://hark.com/project/{h}")) });
         }
         Ok(tasks)
     }

@@ -477,7 +477,8 @@ impl SiteAdapter for MuseAdapter {
             if let Some(h) = &href { self.thread_urls.lock().insert(name.clone(), h.clone()); }
             // (one lock acquisition: parking_lot mutexes are not re-entrant)
             let url = href.or_else(|| { let tu = self.thread_urls.lock(); tu.get(&name).cloned().or_else(|| if idx == 0 { tu.get(n).cloned() } else { None }) });
-            let t = Task { id: name.clone(), name: name.clone(), kind: TaskKind::Side, url };
+            let id = url.as_deref().and_then(url_identity).unwrap_or_else(|| name.clone());
+            let t = Task { id, name: name.clone(), kind: TaskKind::Side, url };
             tasks.push(t.clone());
             entries.push((n.clone(), idx, t));
         }

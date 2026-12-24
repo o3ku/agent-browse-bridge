@@ -1109,6 +1109,10 @@
     const cid = urlIdOf(c.url), tid = urlIdOf(task.url);
     if (cid && tid) return cid === tid;
     return !!c.name && c.name === task.name; };
+  // Chat identity is the thread/project id; name is display only and can
+  // change. Keys/comparisons use id when known, name only as fallback.
+  const idOfTask = (t) => urlIdOf(t?.url) || (t?.id && t.id !== t.name ? t.id : '') || '';
+  const sameTask = (a, b) => !!a && !!b && a.site === b.site && ((idOfTask(a) && idOfTask(b)) ? idOfTask(a) === idOfTask(b) : a.name === b.name);
   // ---- tasks (site-centric navigation) ----
   let taskLists = {}; // actual sites only (from /api/tasks + status.sites); never invent hark/muse
   let restoreTask = (() => { try { const v = JSON.parse(localStorage.getItem(LS.chat) || 'null'); return v && v.site && v.name && v.site.split('@').length <= 2 ? v : null; } catch { return null; } })(); // { site, name }
@@ -1238,8 +1242,8 @@
   // Pin (📌 in the list / on the tab) only protects a tab from LRU eviction past TAB_MAX.
   // Legacy storage (agent_bridge_tabs from the pin-only era) migrates: old entries count as pinned.
   const TAB_MAX = 8;
-  const tabKeyOf = (t) => t.site + '\n' + t.name;
-  let pinnedTabs = (() => { try { const v = JSON.parse(localStorage.getItem('agent_bridge_tabs') || '[]'); return Array.isArray(v) ? v.filter((t) => t && t.site && t.name && t.site.split('@').length <= 2).slice(0, TAB_MAX).map((t) => ({ site: t.site, name: t.name, url: t.url || '', pinned: t.pinned !== false, usedAt: t.usedAt || 0 })) : []; } catch { return []; } })();
+  const tabKeyOf = (t) => t.site + '\n' + (idOfTask(t) || t.name);
+  let pinnedTabs = (() => { try { const v = JSON.parse(localStorage.getItem('agent_bridge_tabs') || '[]'); return Array.isArray(v) ? v.filter((t) => t && t.site && t.name && t.site.split('@').length <= 2).slice(0, TAB_MAX).map((t) => ({ site: t.site, name: t.name, id: t.id || '', url: t.url || '', pinned: t.pinned !== false, usedAt: t.usedAt || 0 })) : []; } catch { return []; } })();
   const tabUnread = new Set(); // tabKeys with a reply finished while the tab was inactive
   const saveTabs = () => localStorage.setItem('agent_bridge_tabs', JSON.stringify(pinnedTabs));
   const isPinned = (t) => pinnedTabs.some((x) => tabKeyOf(x) === tabKeyOf(t) && x.pinned);
@@ -1254,9 +1258,9 @@
   }
   function ensureTab(t) {
     const ex = pinnedTabs.find((x) => tabKeyOf(x) === tabKeyOf(t));
-    if (ex) { ex.usedAt = Date.now(); if (t.url) ex.url = t.url; saveTabs(); return ex; }
+    if (ex) { ex.usedAt = Date.now(); if (t.url) ex.url = t.url; if (idOfTask(t)) ex.id = idOfTask(t); ex.name = t.name; saveTabs(); return ex; }
     if (pinnedTabs.length >= TAB_MAX && !evictTab()) { toast('tab 已满（' + TAB_MAX + ' 个且都已钉住），先关掉或取消钉住一个', 'error'); return null; }
-    const tab = { site: t.site, name: t.name, url: t.url || '', pinned: false, usedAt: Date.now() };
+    const tab = { site: t.site, name: t.name, id: idOfTask(t), url: t.url || '', pinned: false, usedAt: Date.now() };
     pinnedTabs.push(tab); saveTabs(); return tab;
   }
   function togglePin(t) {
@@ -1286,7 +1290,7 @@
     bar.hidden = !pinnedTabs.length;
     if (!pinnedTabs.length) { bar.replaceChildren(); return; }
     bar.replaceChildren(...pinnedTabs.map((t) => {
-      const active = !!selected && selected.site === t.site && selected.name === t.name;
+      const active = sameTask(selected, t);
       // Activity belongs to the task the page currently shows; only that tab gets the live state dot.
       const live = isPageCurrent(t.site, t);
       const ag = live ? agentStateOf(t.site) : { kind: 'offline', label: '页面当前显示该站点的其他会话' };
@@ -1354,7 +1358,16 @@
         $('#tasksAt').textContent = waiting ? '正在更新 ' + waiting + ' 个站点…' :
           failed ? failed + ' 个站点读取失败' : '';
         $('#tasksAt').title = '更新于 ' + hm(Date.now());
-        renderTasks();
+        // Rename sync: id is identity, name is display — tabs/selection
+        // follow the list's current name for the same id.
+        for (const [site, g] of Object.entries(taskLists)) {
+          for (const task of g.tasks || []) {
+            const tid = idOfTask(task); if (!tid) continue;
+            for (const tab of pinnedTabs) if (tab.site === site && idOfTask(tab) === tid && tab.name !== task.name) { tab.name = task.name; saveTabs(); }
+            if (selected && selected.site === site && idOfTask(selected) === tid && selected.name !== task.name) selected = { ...selected, name: task.name };
+          }
+        }
+        renderTasks(); renderChatTabs();
         // A saved deep link can point at a thread no longer listed, with no composer.
         // Restore only after this site's results arrive. A user's click always takes precedence.
         if (restoreTask && groups.length && !waiting && !taskLists[restoreTask.site]) { restoreTask = null; localStorage.removeItem(LS.chat); }
@@ -1413,7 +1426,7 @@
       button.innerHTML = '<span class="adot ' + dotCls + '"></span>' +
         '<span class="provider ' + familyOf(site) + '" aria-hidden="true">' + esc(familyOf(site)[0]?.toUpperCase()) + '</span>' +
         '<b>' + esc(task.name) + '</b><small>' + esc(siteName(site)) + ' · ' + esc(label) + '</small>';
-      button.onclick = () => selectTask({ site, name:task.name, url:task.url });
+      button.onclick = () => selectTask({ site, name:task.name, id:task.id || '', url:task.url });
       buttons.push(button);
     }
     quick.removeAttribute('aria-busy');
@@ -1447,7 +1460,7 @@
       }
       for (const task of shownTasks) {
         const cur = isPageCurrent(site, task);
-        const d = document.createElement('div'); d.className = 'taskitem' + (task.kind === 'main' ? ' main' : '') + (selected && selected.site === site && selected.name === task.name ? ' sel' : '') + (cur ? ' cur' : '');
+        const d = document.createElement('div'); d.className = 'taskitem' + (task.kind === 'main' ? ' main' : '') + (sameTask(selected, { site, ...task }) ? ' sel' : '') + (cur ? ' cur' : '');
         const act = cur ? ((status?.activity || {})[site] || null) : null;
         const state = !act ? 'idle' : act.blocked ? 'off' : act.awaiting ? 'await' : act.busy ? 'busy' : 'idle';
         const stateTitle = { idle: '页面正在显示这个任务（空闲）', busy: act?.text || '正在回复', await: act?.awaiting === 'choice' ? '等待你的选择' : '请求授权', off: '无法发送：' + (act?.blocked || '') }[state];
@@ -1457,7 +1470,7 @@
         const ord = /^(.*) #(\d+)$/.exec(task.name);
         const shown = ord ? `${ord[1]} (${ord[2]})` : task.name;
         d.innerHTML = `<span class="st ${state}"></span><span class="n" title="${esc(task.name)}">${esc(shown)}</span>` + (cur ? '<span class="curmark" title="浏览器页面当前显示这个会话" aria-label="页面当前">▶</span>' : '');
-        d.onclick = () => selectTask({ site, name: task.name, url: task.url });
+        d.onclick = () => selectTask({ site, name: task.name, id: task.id || '', url: task.url });
         d.tabIndex = 0;
         d.onkeydown = (e) => { if (e.target === d && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); d.click(); } };
         { const pin = document.createElement('button'); const pinned = isPinned({ site, name: task.name });
@@ -1572,7 +1585,7 @@
 
   // ---- transcript ----
   const convEl = $('#conv');
-  const txKey = (t) => `agent_bridge_tx13_${t.site}_${t.name}`; // tx13: tx12 could hold Main chat messages cached under a side chat (empty-url tab resolved as Main) // v11: messages carry reactions/replyTo and kind 'widget'; v10 caches lack them and would render those messages plain until refreshed. v10: kind/title (document cards). v9: 64-bit id hashes (v8 was 32-bit), older caches never overlap -> the merge would double every message
+  const txKey = (t) => `agent_bridge_tx13_${t.site}_${idOfTask(t) || t.name}`; // tx13: tx12 could hold Main chat messages cached under a side chat (empty-url tab resolved as Main) // v11: messages carry reactions/replyTo and kind 'widget'; v10 caches lack them and would render those messages plain until refreshed. v10: kind/title (document cards). v9: 64-bit id hashes (v8 was 32-bit), older caches never overlap -> the merge would double every message
   let tx = { messages: [], hasMoreOlder: true, showing: true, loading: false, stick: true };
   // Last message id seen per chat (persisted): returning to a chat draws an unread divider after it.
   const seenMap = (() => { try { const v = JSON.parse(localStorage.getItem('agent_bridge_seen') || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } })();
@@ -1920,14 +1933,14 @@
     // on the hub, so the remote page never switched. Enrich from the task
     // list when possible, else omit url and let the hub resolve by name.
     if (!t.url || (t.name !== 'Main chat' && !urlIdOf(t.url))) {
-      const known = (taskLists[t.site]?.tasks || []).find((x) => x.name === t.name && x.url);
-      t = { ...t, url: known?.url || undefined };
+      const known = (taskLists[t.site]?.tasks || []).find((x) => (idOfTask(t) && idOfTask(x) === idOfTask(t)) || x.name === t.name);
+      t = { ...t, name: known?.name || t.name, id: idOfTask(t) || idOfTask(known || {}), url: known?.url || undefined };
     }
     // Re-clicking the tab already showing: just refresh, no reopen round trip.
-    if (!healed && selected && selected.site === t.site && selected.name === t.name && tx.showing && !tx.opening) { readTx(); return; }
+    if (!healed && sameTask(selected, t) && tx.showing && !tx.opening) { readTx(); return; }
     const mySeq = ++selectSeq;
     restoreTask = null;
-    if (selected && (selected.site !== t.site || selected.name !== t.name)) markSeen();
+    if (selected && !sameTask(selected, t)) markSeen();
     $('.col.tx').classList.remove('home');
     selected = t; localStorage.setItem(LS.chat, JSON.stringify(t)); document.body.classList.add('show-tx'); tabUnread.delete(tabKeyOf(t)); ensureTab(t); renderAgentBar(); renderChatTabs(); renderTasks();
     // Cached transcript renders immediately; the open round trip only refreshes it.
@@ -2244,7 +2257,7 @@
 
   // ---- command palette (Ctrl/⌘+K) + tab shortcuts + Esc layering ----
   function openPinned(t) {
-    void selectTask({ site: t.site, name: t.name, url: t.url });
+    void selectTask({ site: t.site, name: t.name, id: t.id || '', url: t.url });
   }
   let paletteEl = null;
   function closePalette() { paletteEl?.remove(); paletteEl = null; }

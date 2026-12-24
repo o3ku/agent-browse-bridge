@@ -361,7 +361,9 @@ pub fn page_task_matches(task: &Task, page: &Task) -> bool {
     let task_id = task.url.as_deref().and_then(url_identity);
     let page_id = page.url.as_deref().and_then(url_identity);
     match (task_id, page_id) {
-        (Some(a), Some(b)) => a == b && name_ok,
+        // Identity is authoritative; name is display only and may have been
+        // renamed since the caller learned it.
+        (Some(a), Some(b)) => a == b,
         (Some(_), None) => false,
         (None, _) => {
             if ordinal { return false; }
@@ -395,7 +397,7 @@ mod identity_tests {
         assert!(page_task_matches(&a, &page_a));
         // Stale mapping: A name carrying B's URL, page really is B.
         let stale = task("Fix Word doc", Some("https://muse.ai/thread/bbb"));
-        assert!(!page_task_matches(&stale, &page_b), "identity matches mapping but name exposes B");
+        assert!(page_task_matches(&stale, &page_b), "identity is authoritative; a renamed chat still matches by id");
         let a_url = task("Fix Word doc", Some("https://muse.ai/thread/aaa?x=1"));
         assert!(page_task_matches(&a_url, &page_a));
         assert!(!page_task_matches(&a_url, &page_b));

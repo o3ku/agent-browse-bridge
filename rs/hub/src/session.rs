@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub struct TaskRef {
     pub site: SiteId,
     pub name: String,
+    /// Thread/project id — the primary key; name is display only.
+    #[serde(default)] pub id: Option<String>,
     #[serde(default)] pub url: Option<String>,
     /// Read the transcript even when the page signature is unchanged.
     #[serde(default)] pub full: Option<bool>,
@@ -181,6 +183,20 @@ impl Sessions {
 
     async fn resolve(&self, r: &TaskRef) -> Result<(Task, Arc<dyn SiteAdapter>)> {
         let adapter = self.hub.adapter(&r.site)?;
+        // Id is the primary key: construct the canonical URL and navigate
+        // the remote tab in place; name only labels it (renames sync via list).
+        if let Some(id) = r.id.as_deref().map(str::trim).filter(|i| !i.is_empty() && *i != r.name && *i != "main") {
+            let url = usable_task_url(&r.site, &r.name, r.url.as_deref())
+                .filter(|u| url_identity(u).as_deref() == Some(id))
+                .unwrap_or_else(|| if family_of(&r.site) == "hark" { format!("https://hark.com/project/{id}") } else { format!("https://muse.ai/thread/{id}") });
+            let cached = self.task_cache.lock().get(&r.site)
+                .and_then(|(_, t)| t.iter().find(|t| t.url.as_deref().and_then(url_identity).as_deref() == Some(id)).cloned());
+            let task = match cached {
+                Some(c) => c,
+                None => Task { id: id.to_string(), name: r.name.clone(), kind: if family_of(&r.site) == "hark" { TaskKind::Project } else { TaskKind::Side }, url: Some(url) },
+            };
+            return Ok((task, adapter));
+        }
         // A ref that carries its URL needs no task listing (listing opens the site's drawer / side panel).
         // Empty/home URLs are not identity (see usable_task_url): fall through to name resolution.
         if let Some(url) = &usable_task_url(&r.site, &r.name, r.url.as_deref()) {
@@ -260,8 +276,8 @@ impl Sessions {
                 let by_url = rid.as_ref().and_then(|id| tasks.iter().find(|t| t.url.as_deref().and_then(url_identity).as_ref() == Some(id)));
                 let by_name = tasks.iter().find(|t| t.name == r.name);
                 let healed = match (by_url, by_name) {
-                    (Some(t), _) if t.name != r.name => Some(TaskRef { site: r.site.clone(), name: t.name.clone(), url: t.url.clone(), full: r.full }),
-                    (_, Some(t)) if t.url.is_some() && t.url != r.url => Some(TaskRef { site: r.site.clone(), name: r.name.clone(), url: t.url.clone(), full: r.full }),
+                    (Some(t), _) if t.name != r.name => Some(TaskRef { site: r.site.clone(), name: t.name.clone(), id: None, url: t.url.clone(), full: r.full }),
+                    (_, Some(t)) if t.url.is_some() && t.url != r.url => Some(TaskRef { site: r.site.clone(), name: r.name.clone(), id: None, url: t.url.clone(), full: r.full }),
                     _ => None,
                 };
                 match healed {
@@ -313,7 +329,7 @@ impl Sessions {
         self.sig.lock().remove(&sig_key(&r.site, &task));
         // Read with the verified landed URL bound, so identity checks in
         // read() compare thread ids, not just names.
-        let r2 = TaskRef { site: r.site.clone(), name: r.name.clone(), url: bound_url.clone().or_else(|| r.url.clone()), full: r.full };
+        let r2 = TaskRef { site: r.site.clone(), name: r.name.clone(), id: r.id.clone(), url: bound_url.clone().or_else(|| r.url.clone()), full: r.full };
         let out = self.read(&r2).await?;
         if !out.showing {
             bail!("[{}] 打开「{}」后页面仍未显示该会话（页面在 {}），拒绝显示其它会话内容", r.site, task.name, out.url);
