@@ -155,9 +155,16 @@ impl MuseAdapter {
     /// toggle, collapsed sidebar): Chats / side-chats / sidebar toggle by label, else an
     /// aria-expanded="false" button whose label mentions chat/sidebar/menu. Returns its label.
     async fn eval_expand_sidebar(&self) -> String {
+        // Visibility via rects/computed style, not offsetParent: the collapsed
+        // sidebar toggle is position:fixed, whose offsetParent is null, which
+        // filtered out the very button this exists to click (live label:
+        // "ChatsOpen chat and side chats" on muse.ai home, sidebar closed).
         let js = r#"(() => { const label = (b) => (b.getAttribute('aria-label') || b.getAttribute('title') || b.textContent || '').replace(/\s+/g, ' ').trim();
-          const els = [...document.querySelectorAll('button, [role="button"], a')].filter((b) => !b.disabled && b.offsetParent !== null);
+          const visible = (b) => { const r = b.getBoundingClientRect(); const s = getComputedStyle(b);
+            return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+          const els = [...document.querySelectorAll('button, [role="button"], a')].filter((b) => !b.disabled && visible(b));
           const hit = els.find((b) => /^(chats|side chats|open chats|show chats)$/i.test(label(b)))
+            || els.find((b) => /^chats\b|open chat and side chats/i.test(label(b)))
             || els.find((b) => /(toggle|open|show|expand).*(sidebar|chats)|sidebar/i.test(label(b)))
             || els.find((b) => b.getAttribute('aria-expanded') === 'false' && /chat|sidebar|menu/i.test(label(b)));
           if (!hit) return '';
@@ -181,19 +188,24 @@ impl MuseAdapter {
                 return Ok(outline);
             }
             // Collapsed sidebar: trusted click on the snapshot ref first, eval-found toggle second.
-            let mut clicked = false;
-            if let Some(r) = ref_of_re(&outline, "button", &CHATS_BTN).or_else(|| ref_of(&outline, "link", "Chat")) {
-                clicked = self.ctx.browse.click(&self.ctx.tab_id, &r).await.is_ok();
-            }
-            if !clicked {
-                let label = self.eval_expand_sidebar().await;
-                clicked = !label.is_empty();
-                if clicked { (self.ctx.log)(format!("muse panel: expanded sidebar via eval click on \"{label}\"")); }
-            }
-            if clicked {
+            // Two rounds: a click can land before the toggle is wired, or the panel can
+            // render slower than the row wait; the second round re-snapshots first.
+            for round in 0..2 {
+                let mut clicked = false;
+                if let Some(r) = ref_of_re(&outline, "button", &CHATS_BTN).or_else(|| ref_of(&outline, "link", "Chat")) {
+                    clicked = self.ctx.browse.click(&self.ctx.tab_id, &r).await.is_ok();
+                }
+                if !clicked {
+                    let label = self.eval_expand_sidebar().await;
+                    clicked = !label.is_empty();
+                    if clicked { (self.ctx.log)(format!("muse panel: expanded sidebar via eval click on \"{label}\"")); }
+                }
+                if !clicked { break; }
                 // Give the panel a moment to render rows, then re-snapshot for refs.
                 let _ = self.base().wait_for(|| async { Ok(self.panel_state().await["rows"].as_u64().unwrap_or(0) > 0) }, 3_000, true).await;
                 outline = self.ctx.browse.snapshot(&self.ctx.tab_id).await.unwrap_or(outline);
+                if OPEN.is_match(&outline) || self.panel_state().await["rows"].as_u64().unwrap_or(0) > 0 { break; }
+                if round == 0 { (self.ctx.log)("muse panel: expand click did not surface rows; retrying once".into()); }
             }
             if !OPEN.is_match(&outline) {
                 let st = self.panel_state().await;
