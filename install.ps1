@@ -35,6 +35,14 @@ $ErrorActionPreference = 'Stop'
 function Say($msg) { Write-Host "  $msg" }
 function Step($n, $title) { Write-Host ""; Write-Host "[$n] $title" -ForegroundColor Cyan }
 function Fail($msg) { Write-Host ""; Write-Host "  $msg" -ForegroundColor Red; exit 1 }
+# Delete a file/tree by literal path via .NET, never the PowerShell provider: Remove-Item
+# mis-resolves 8.3 short names in %TEMP% (e.g. C:\Users\ATOM~1.DEL\... for atom.DELL) and
+# dies with "An object at the specified path C:\Users\ATOM~1.DEL does not exist", and -Path
+# also treats []/*/? in a path as wildcards. [IO.*] takes the path literally, short names included.
+function Remove-Tree($path) {
+  if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path, $true) }
+  elseif ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+}
 
 # ---------------------------------------------------------------- locate the files we ship
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
@@ -53,7 +61,7 @@ if ($Uninstall) {
   Step 1 'Removing the logon autostart'
   $startup = [Environment]::GetFolderPath('Startup')
   foreach ($f in 'AgentBridge.vbs','agent-bridge-root.txt','helium-exe.txt','hub-cmd.txt') {
-    $p = Join-Path $startup $f; if (Test-Path $p) { Remove-Item $p -Force; Say "removed $p" }
+    $p = Join-Path $startup $f; if (Test-Path -LiteralPath $p) { Remove-Tree $p; Say "removed $p" }
   }
   Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'agent-bridge.exe' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Write-Host ""; Write-Host "  Uninstalled. Files in $Dir were left in place (delete by hand if you want)." -ForegroundColor Yellow
@@ -94,9 +102,11 @@ if (-not $src) {
   $zip = Join-Path $env:TEMP "agent-bridge-$Version-windows-x86_64.zip"
   $url = "https://github.com/$Repo/releases/download/v$Version/agent-bridge-$Version-windows-x86_64.zip"
   Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
-  $src = Join-Path $env:TEMP "agent-bridge-$Version"
-  if (Test-Path $src) { Remove-Item $src -Recurse -Force }
-  New-Item -ItemType Directory -Path $src | Out-Null
+  # Unique staging dir per run: nothing pre-existing to delete (deleting a fixed
+  # %TEMP%\agent-bridge-<ver> is what broke on 8.3 short-name TEMP paths), and a
+  # leftover from a crashed run can never poison this one.
+  $src = Join-Path $env:TEMP ("agent-bridge-$Version-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+  [IO.Directory]::CreateDirectory($src) | Out-Null
   # Not Expand-Archive -Force: that calls ZipFile.ExtractToDirectory(src, dst, overwrite), a 3-arg
   # overload missing from .NET Framework (Windows PowerShell 5.1) -> "Cannot find an overload ...
   # argument count: 3". $src was just recreated empty, so the 2-arg overload (everywhere) suffices.
@@ -104,9 +114,11 @@ if (-not $src) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
     [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $src)
   } catch {
-    if (Test-Path $src) { Remove-Item $src -Recurse -Force }
-    New-Item -ItemType Directory -Path $src | Out-Null
-    Expand-Archive -Path $zip -DestinationPath $src
+    # Fresh unique dir for the fallback too; best-effort cleanup of the failed one.
+    try { Remove-Tree $src } catch { }
+    $src = Join-Path $env:TEMP ("agent-bridge-$Version-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    [IO.Directory]::CreateDirectory($src) | Out-Null
+    Expand-Archive -LiteralPath $zip -DestinationPath $src
   }
   Say "unzipped to $src"
 }
@@ -124,9 +136,9 @@ if ($src -ne $Dir) {
     # <existing dir><dir> and leaves the old files in place — that is how page/ and public/ never got updated.
     if (Test-Path $from -PathType Container) {
       New-Item -ItemType Directory -Path $to -Force | Out-Null
-      Get-ChildItem $from -Force | ForEach-Object { Copy-Item $_.FullName $to -Recurse -Force }
-      foreach ($nest in 'page','public','extension') { $n = Join-Path $to $nest; if (Test-Path $n) { Remove-Item $n -Recurse -Force } }   # leftovers from older runs
-    } else { Copy-Item $from $to -Force }
+      Get-ChildItem -LiteralPath $from -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $to -Recurse -Force }
+      foreach ($nest in 'page','public','extension') { $n = Join-Path $to $nest; if (Test-Path -LiteralPath $n) { Remove-Tree $n } }   # leftovers from older runs
+    } else { Copy-Item -LiteralPath $from -Destination $to -Force }
   }
   $tpl = Template-In $src
   if (-not $tpl) { Fail "missing config.yaml.example next to install.ps1 (not a complete Release zip?)" }
