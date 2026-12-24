@@ -984,7 +984,7 @@
       <h3>专用扩展</h3>
       <p class="hint">浏览器「加载已解压的扩展」选 <code>extension/</code> 后自动请求配对，下方确认（节点名可改，如 <code>edge-&lt;机器名&gt;</code>；跨机引用用 <code>muse@&lt;节点名&gt;</code>）；确认后自动补站点并切 <code>driver: extension</code>，重启生效（显式 <code>driver: browse</code> 除外）。</p>
       <div id="extGuide"></div>
-      <div id="extPending"></div>
+      <div id="extPending"></div><div id="extPairMsg"></div>
       <div id="extBrowsers"></div>
       <div id="extTokens"></div>
     </div>
@@ -2329,6 +2329,12 @@
   }
   // ---- dedicated extension (issue #4): auto-pairing cards + browsers + tokens ----
   let extPendingSeen = new Set();
+  let extPairMsg = null; // {text, err, at} — pairing status/errors inline in settings, not only toast
+  function setPairMsg(text, err) { extPairMsg = { text, err: !!err, at: Date.now() }; renderPairMsg(); }
+  function renderPairMsg() {
+    const el = $('#extPairMsg'); if (!el) return;
+    el.innerHTML = extPairMsg ? `<p class="hint" style="${extPairMsg.err ? 'color:var(--err)' : ''}">${esc(extPairMsg.text)} <span>${hm(extPairMsg.at)}</span></p>` : '';
+  }
   function renderExt() {
     const box = $('#extBrowsers'); if (!box) return;
     // Pending pair requests: the confirmation gate. The name input is editable;
@@ -2341,7 +2347,7 @@
     const typed = new Map([...document.querySelectorAll('[data-pairname]')].map((i) => [i.dataset.pairname, i.value]));
     const activePair = document.activeElement?.dataset?.pairname;
     const caret = activePair ? document.activeElement.selectionStart : null;
-    const rewrote = setHtml($('#extPending'), pending.map((p) => `<div class="linkrow"><span class="dot err"></span><b>${esc(p.browserKind || 'unknown')} 浏览器请求配对</b><span class="hint">扩展 ${esc(p.extVersion || '?')} · 来源 ${esc(p.sourceIp || '?')} · ${p.createdAt ? hm(p.createdAt) : ''}</span><input type="text" value="${esc(p.suggestedName || '')}" data-pairname="${esc(p.id)}" aria-label="节点名" autocomplete="off" spellcheck="false" style="flex:0 1 200px"><button class="primary sm" data-approvepair="${esc(p.id)}" data-pairip="${esc(p.sourceIp || '')}">确认配对</button><button class="ghost sm" data-rejectpair="${esc(p.id)}">拒绝</button></div>`).join(''));
+    const rewrote = setHtml($('#extPending'), pending.map((p) => `<div class="linkrow"><span class="dot err"></span><b>${esc(p.browserKind || 'unknown')} 浏览器请求配对</b><span class="hint">扩展 ${esc(p.extVersion || '?')} · 来源 ${esc(p.sourceIp || '?')} · ${p.createdAt ? hm(p.createdAt) : ''} · ${p.live === false ? '连接已断，等扩展重连（确认会等它回来）' : '已连接，等待确认'}</span><input type="text" value="${esc(p.suggestedName || '')}" data-pairname="${esc(p.id)}" aria-label="节点名" autocomplete="off" spellcheck="false" style="flex:0 1 200px"><button class="primary sm" data-approvepair="${esc(p.id)}" data-pairip="${esc(p.sourceIp || '')}">确认配对</button><button class="ghost sm" data-rejectpair="${esc(p.id)}">拒绝</button></div>`).join(''));
     if (rewrote) {
       document.querySelectorAll('[data-pairname]').forEach((i) => { if (typed.has(i.dataset.pairname)) i.value = typed.get(i.dataset.pairname); });
       if (activePair) {
@@ -2349,6 +2355,7 @@
         if (i) { i.focus(); try { i.setSelectionRange(caret, caret); } catch { /* caret is best-effort */ } }
       }
     }
+    renderPairMsg();
     $('#extPending').querySelectorAll('[data-approvepair]').forEach((b) => b.onclick = () => approvePair(b.dataset.approvepair, b, b.dataset.pairip));
     $('#extPending').querySelectorAll('[data-rejectpair]').forEach((b) => b.onclick = () => rejectPair(b.dataset.rejectpair, b));
     const browsers = extInfo?.browsers || [];
@@ -2436,24 +2443,24 @@
     const input = document.querySelector(`[data-pairname="${CSS.escape(id)}"]`);
     const name = input?.value.trim() || '';
     if (!name) { input?.focus(); toast('先填节点名', 'error'); return; }
-    btn.disabled = true;
+    btn.disabled = true; setPairMsg('正在确认配对：下发令牌并等扩展确认落盘（跨机/休眠时可能等重连，最长约 1 分钟）…');
     try {
       const r = await api('POST', '/api/ext/pair/approve', { id, name, sourceIp });
       await loadExt();
       if (r.explicitDriver) {
-        toast('已配对：' + r.browser + '，但 driver: ' + r.explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在设置「连接」改 driver 为 extension（或清空）并重启后生效', 'error');
+        setPairMsg('已配对：' + r.browser + '，但 driver 是显式设置，未自动生成站点', true); toast('已配对：' + r.browser + '，但 driver: ' + r.explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在设置「连接」改 driver 为 extension（或清空）并重启后生效', 'error');
       } else if (r.restartNeeded) {
-        toast('已配对：' + r.browser + '，站点已写入配置');
+        setPairMsg('已配对：' + r.browser + '，站点已写入配置'); toast('已配对：' + r.browser + '，站点已写入配置');
         await confirmRestart('配对站点已写入配置，重启 hub 后绑定生效并出现在顶栏。');
       } else {
-        toast('已配对：' + r.browser + '，站点已绑定，无需重启');
+        setPairMsg('已配对：' + r.browser + '，站点已绑定，无需重启'); toast('已配对：' + r.browser + '，站点已绑定，无需重启');
       }
-    } catch (e) { toast('配对失败：' + e.message, 'error'); btn.disabled = false; await loadExt(); }
+    } catch (e) { setPairMsg('配对失败：' + e.message, true); toast('配对失败：' + e.message, 'error'); btn.disabled = false; await loadExt(); }
   }
   async function rejectPair(id, btn) {
     btn.disabled = true;
-    try { await api('POST', '/api/ext/pair/reject', { id }); toast('已拒绝'); await loadExt(); }
-    catch (e) { toast('拒绝失败：' + e.message, 'error'); btn.disabled = false; }
+    try { await api('POST', '/api/ext/pair/reject', { id }); setPairMsg('已拒绝该配对请求'); toast('已拒绝'); await loadExt(); }
+    catch (e) { setPairMsg('拒绝失败：' + e.message, true); toast('拒绝失败：' + e.message, 'error'); btn.disabled = false; }
   }
   async function revokeExtToken(id) {
     const k = (extInfo?.tokens || []).find((x) => x.id === id);

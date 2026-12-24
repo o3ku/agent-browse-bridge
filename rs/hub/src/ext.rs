@@ -1083,7 +1083,7 @@ impl ExtRegistry {
             let now = Instant::now();
             v["pendingPairs"] = Value::Array(self.pending_pairs.lock().iter().filter(|p| p.expires_at > now).map(|p| json!({
                 "id": p.id, "browserKind": p.browser_kind, "extVersion": p.ext_version, "sourceIp": p.source_ip.to_string(),
-                "suggestedName": p.suggested_name, "createdAt": p.created_at_ms,
+                "suggestedName": p.suggested_name, "createdAt": p.created_at_ms, "live": !p.tx.is_closed(),
                 "expiresInSec": p.expires_at.duration_since(now).as_secs() })).collect());
         }
         v
