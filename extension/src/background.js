@@ -5,8 +5,42 @@ import { HubConnection } from './connection.js';
 import { TabManager } from './tabs.js';
 import { createChromeAdapter } from './chrome-adapter.js';
 import { DEFAULT_HUB_URL, EXT_VERSION, detectBrowserKind, hostOfHubUrl } from './protocol.js';
+import { LOG_STORAGE_KEY, LogBook } from './logbook.js';
 
-const log = (msg) => console.log(`[agent-bridge] ${msg}`);
+// Diagnostic log panel (options page): always recording into a redacted
+// 200-entry ring; the options toggle only shows/hides it, so opening the
+// panel after a failure still shows the failure. Persisted in
+// storage.session — survives SW recycling, gone when the browser closes
+// (storage.local fallback for engines without session storage).
+const logbook = new LogBook();
+const logArea = chrome.storage.session || chrome.storage.local;
+let logPersistDirty = false;
+let logPersistChain = Promise.resolve();
+function persistLog() {
+  if (logPersistDirty) return; // the queued write snapshots at run time
+  logPersistDirty = true;
+  logPersistChain = logPersistChain.then(async () => {
+    logPersistDirty = false;
+    await logArea.set({ [LOG_STORAGE_KEY]: logbook.list() });
+  }).catch(() => { /* diagnostics must never break the bridge */ });
+}
+// Entries recorded before the async restore lands are kept: restore()
+// merges the persisted (older) entries underneath them.
+const logReady = (async () => {
+  try {
+    const stored = await logArea.get([LOG_STORAGE_KEY]);
+    logbook.restore(stored[LOG_STORAGE_KEY]);
+  } catch { /* start empty */ }
+  persistLog();
+})();
+
+function logEvent(level, category, msg) {
+  const line = `[agent-bridge] [${category}] ${msg}`;
+  if (level === 'info') console.log(line); else console.warn(line);
+  logbook.add(level, category, msg);
+  persistLog();
+}
+const log = (msg) => logEvent('warn', 'sw', msg);
 
 // Auto-pairing (protocol §2.1): no token yet is a normal state — the
 // connection sends pair_request to the stored hub address (default
@@ -27,7 +61,8 @@ async function getConfig() {
 
 const tabs = new TabManager(createChromeAdapter(), {
   sendEvent: (event, params) => connection.sendEvent(event, params),
-  log,
+  log: (msg) => logEvent('warn', 'tabs', msg),
+  logEvent,
 });
 
 const handlers = tabs.handlers();
@@ -82,7 +117,8 @@ const connection = new HubConnection({
   onDisconnected: () => { tabs.abortAllUploads().catch((e) => log(e.message)); },
   createSocket: (url) => new WebSocket(url),
   handlers,
-  log,
+  log: (msg) => logEvent('warn', 'connection', msg),
+  logEvent,
   onConnected: (welcome) => {
     tabs.setPolicy(welcome?.policy);
     // hello succeeded: the first tabs event triggers hub claim allocation.
@@ -174,6 +210,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse(connection.status());
     return false;
   }
+  if (message?.type === 'getLog') {
+    // Await the restore so a panel opened right after an SW recycle does
+    // not flash an empty log that then fills in.
+    logReady.then(() => sendResponse({ entries: logbook.list() }));
+    return true;
+  }
+  if (message?.type === 'clearLog') {
+    // Through the SW, not storage directly: the in-memory ring is the
+    // source of truth and would re-persist a storage-only clear.
+    logReady.then(async () => {
+      logbook.clear();
+      persistLog();
+      await logPersistChain.catch(() => {});
+      sendResponse({ entries: [] });
+    });
+    return true;
+  }
   if (message?.type === 'reconnect') {
     connection.restart().then(() => sendResponse(connection.status()));
     return true;
@@ -193,5 +246,6 @@ chrome.runtime.onStartup.addListener(() => connection.ensureConnected());
 // SW (re)start: a Chrome-side debugger attach may have survived SW
 // recycling while our session table did not; detach leftovers on
 // muse/hark pages so the first stage 3 call attaches cleanly.
+logEvent('info', 'sw', `service worker 启动（扩展 ${EXT_VERSION}）`);
 tabs.reconcileDebugger().catch((e) => log(e.message));
 connection.ensureConnected();

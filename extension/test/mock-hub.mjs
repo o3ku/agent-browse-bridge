@@ -20,6 +20,7 @@ import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tab
 import { createChromeAdapter } from '../src/chrome-adapter.js';
 import { METHOD_TIMEOUTS_MS, PROTO_VERSION, backoffMs, detectBrowserKind, hostOfHubUrl, hubUrlFromHostPort, parseHubUrl, validBrowserId } from '../src/protocol.js';
 import { axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
+import { LogBook, redactSecrets } from '../src/logbook.js';
 
 const flush = async () => {
   for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r));
@@ -448,7 +449,7 @@ function defaultAxNodes() {
   ];
 }
 
-function makeExtension({ hub, adapter, config, timers, now, logs, retryStore = {} }) {
+function makeExtension({ hub, adapter, config, timers, now, logs, logEvents, retryStore = {} }) {
   // A config with a token simulates a completed pairing, which stores
   // pairedHost (§10); pass pairedHost: null explicitly for the legacy case.
   if (config.token && config.pairedHost === undefined) config.pairedHost = hostOfHubUrl(config.hubUrl);
@@ -457,6 +458,7 @@ function makeExtension({ hub, adapter, config, timers, now, logs, retryStore = {
     timers,
     now: now || (() => timers.now),
     log: (m) => logs?.push(m),
+    logEvent: logEvents ? (level, category, m) => logEvents.push({ level, category, message: m }) : undefined,
   });
   const connection = new HubConnection({
     getConfig: async () => config,
@@ -484,6 +486,7 @@ function makeExtension({ hub, adapter, config, timers, now, logs, retryStore = {
     random: () => 0.5, // jitter factor exactly 1.0
     now: now || (() => timers.now),
     log: (m) => logs?.push(m),
+    logEvent: logEvents ? (level, category, m) => logEvents.push({ level, category, message: m }) : undefined,
     onConnected: (welcome) => { tabs.setPolicy(welcome?.policy); tabs.sendTabs(true); },
   });
   return { tabs, connection, retryStore };
@@ -3006,6 +3009,129 @@ await test('audit tabs: serialize DAG, recentNav dedupe keeps invalidate + clean
   obs.mutate();
   await timers3.advance(200);
   assert.deepEqual(obs.kinds(), ['transcript'], 'matching-generation stop stops the observer');
+});
+
+// ---- diagnostic log panel (src/logbook.js) ----
+
+await test('logbook: redaction, ring cap, merge counting, restore, format', async () => {
+  const hex = '0123456789abcdef'.repeat(4);
+  assert.equal(redactSecrets(`Authorization: Bearer ${hex}`), 'Authorization: Bearer ***');
+  assert.ok(!redactSecrets(`token=${hex}`).includes(hex));
+  assert.ok(!redactSecrets(`{"token":"${hex}","browserId":"vivaldi-dell"}`).includes(hex));
+  assert.ok(!redactSecrets(`hello 失败 ${hex}`).includes(hex));
+  assert.ok(!redactSecrets('requestId 123e4567-e89b-12d3-a456-426614174000').includes('426614174000'));
+  assert.ok(!redactSecrets(`secret: ${'Ab1_'.repeat(12)}`).includes('Ab1_Ab1_'));
+  // Ordinary diagnostics survive untouched.
+  assert.equal(
+    redactSecrets('状态 connected：hub 0.3.75 ws://127.0.0.1:3220/api/ext 节点 vivaldi-dell'),
+    '状态 connected：hub 0.3.75 ws://127.0.0.1:3220/api/ext 节点 vivaldi-dell',
+  );
+
+  let t = 1_000_000;
+  const book = new LogBook({ now: () => t });
+  book.add('error', 'dispatch', 'eval 失败 [internal] boom');
+  t += 1_000;
+  book.add('info', 'connection', '状态 waiting：与 hub 的连接已断开');
+  t += 1_000;
+  book.add('error', 'dispatch', 'eval 失败 [internal] boom'); // interleaved repeat merges
+  t += 1_000;
+  const merged = book.add('error', 'dispatch', 'eval 失败 [internal] boom');
+  assert.equal(book.list().length, 2);
+  assert.equal(merged.count, 3);
+  assert.equal(merged.ts, 1_000_000);
+  assert.equal(merged.lastTs, t);
+  // After a quiet minute the same error is a fresh entry, not a merge.
+  t += 61_000;
+  book.add('error', 'dispatch', 'eval 失败 [internal] boom');
+  assert.equal(book.list().filter((e) => e.category === 'dispatch').length, 2);
+
+  // Ring cap: oldest evicted, newest kept.
+  const ring = new LogBook({ capacity: 200, now: () => t });
+  for (let i = 0; i < 250; i += 1) ring.add('info', 'sw', `entry ${i}`);
+  assert.equal(ring.list().length, 200);
+  assert.equal(ring.list()[0].message, 'entry 50');
+  assert.equal(ring.list().at(-1).message, 'entry 249');
+
+  // Restore merges persisted entries under fresh ones, re-redacts, and
+  // drops malformed rows.
+  const restored = new LogBook({ now: () => t });
+  restored.add('info', 'sw', 'service worker 启动');
+  restored.restore([
+    { ts: t - 5_000, lastTs: t - 5_000, level: 'warn', category: 'pair', message: `旧令牌 ${hex}`, count: 2 },
+    { ts: 'junk', message: 'bad' },
+    null,
+    { ts: t - 4_000, level: 'bogus', category: 'connection', message: '状态 connected' },
+  ]);
+  const entries = restored.list();
+  assert.equal(entries.length, 3);
+  assert.ok(!entries[0].message.includes(hex), 'restored entry re-redacted');
+  assert.equal(entries[0].count, 2);
+  assert.equal(entries[1].level, 'info'); // unknown level coerced
+  assert.equal(entries.at(-1).message, 'service worker 启动');
+  assert.match(LogBook.format(entries), /×2/);
+  restored.clear();
+  assert.deepEqual(restored.list(), []);
+});
+
+await test('log panel collection: connection state, dispatch errors, attach/detach', async () => {
+  const timers = new FakeTimers();
+  const hub = new MockHub({
+    tokens: { ['a'.repeat(64)]: null },
+    pingIntervalMs: 3_600_000,
+    policy: { debuggerIdleDetachMs: 5000, heartbeatMs: 60000 },
+  });
+  const adapter = new FakeAdapter([{ id: 11, url: 'https://muse.ai/thread/1', title: 'Muse' }]);
+  const logEvents = [];
+  const { connection } = makeExtension({
+    hub, adapter, timers, logEvents,
+    config: { hubUrl: 'ws://127.0.0.1:3220/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' },
+  });
+  await connection.ensureConnected();
+  await flush();
+  assert.equal(connection.state, 'connected');
+  const states = logEvents.filter((e) => e.category === 'connection').map((e) => e.message);
+  assert.ok(states.some((m) => m.includes('connecting')), states.join(' | '));
+  assert.ok(states.some((m) => m.includes('connected')), states.join(' | '));
+  // Re-asserting the same state does not log again.
+  const before = logEvents.length;
+  connection.setState('connected', connection.detail);
+  assert.equal(logEvents.length, before);
+
+  // Unknown method + handler refusal both land as dispatch entries.
+  await assert.rejects(hub.request('vivaldi-dell', 'no_such_method', {}),
+    (e) => e.code === 'unknown_method');
+  await assert.rejects(hub.request('vivaldi-dell', 'eval', { site: 'hark', expression: '1' }));
+  const dispatch = logEvents.filter((e) => e.category === 'dispatch');
+  assert.ok(dispatch.some((e) => e.message.includes('未知方法 no_such_method')), JSON.stringify(dispatch));
+  assert.ok(dispatch.some((e) => e.message.startsWith('eval 失败')), JSON.stringify(dispatch));
+
+  // Attach on first debugger use, detach on release.
+  await hub.request('vivaldi-dell', 'claim', { site: 'muse', tabId: 11 });
+  await hub.request('vivaldi-dell', 'snapshot', { site: 'muse' });
+  await hub.request('vivaldi-dell', 'release', { site: 'muse' });
+  await flush();
+  const dbg = logEvents.filter((e) => e.category === 'debugger').map((e) => e.message);
+  assert.ok(dbg.some((m) => m.includes('attach muse tab 11')), dbg.join(' | '));
+  assert.ok(dbg.some((m) => m.includes('detach muse tab 11')), dbg.join(' | '));
+  connection.stop();
+
+  // Pairing timeline: pending -> approved, with no token in any entry.
+  const timers2 = new FakeTimers();
+  const hub2 = new MockHub({ tokens: {} });
+  const pairEvents = [];
+  const ext2 = makeExtension({
+    hub: hub2, adapter: new FakeAdapter(), timers: timers2, logEvents: pairEvents,
+    config: { hubUrl: 'ws://127.0.0.1:3220/api/ext', token: null, browserId: null, browserKind: 'edge' },
+  });
+  await ext2.connection.ensureConnected();
+  await flush();
+  const { token } = hub2.approvePair('edge-dell');
+  await flush();
+  const pair = pairEvents.filter((e) => e.category === 'pair').map((e) => e.message);
+  assert.ok(pair.some((m) => m.includes('等待 hub 控制台确认')), pair.join(' | '));
+  assert.ok(pair.some((m) => m.includes('配对成功：节点 edge-dell')), pair.join(' | '));
+  assert.ok(!JSON.stringify(pairEvents).includes(token), 'token never reaches the log');
+  ext2.connection.stop();
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

@@ -15,6 +15,11 @@ hark.com 标签页。通信合同见 [docs/ext-protocol.md](../docs/ext-protocol
    断开、清除旧配对，向新地址重新请求配对（令牌只对配对地址有效）。
 3. 建议把 muse.ai / hark.com 加入浏览器睡眠例外并 pin 住标签页。
 
+选项页有「显示诊断日志」开关（默认关）：打开后显示最近 200 条
+连接/配对/请求错误/debugger attach-detach 事件（同类错误合并计数、
+令牌脱敏、storage.session 持久化，浏览器关闭后清空），可复制/清空；
+日志一直在后台记录，开关只控制显示。
+
 扩展 ID 由 manifest 固定 `key` 决定（`oioobjpeceegppmpkkbgbhipgfhcaiip`），
 换目录重装不丢配对；hub 按该 ID 严校验升级请求的 Origin。令牌被吊销后
 扩展会自动重新请求配对；选项页可断开/重新配对。

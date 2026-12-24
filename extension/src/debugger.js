@@ -29,6 +29,11 @@ export class DebuggerSessions {
     this.adapter = adapter;
     this.sendEvent = opts.sendEvent || (() => false);
     this.log = opts.log || (() => {});
+    // Diagnostic log panel (src/logbook.js): attach/detach only, and only
+    // when wired — the hub already gets the attach event, and idle-detach
+    // cycles would spam a plain console. The logbook merges the repeated
+    // attach/detach pair into counted entries.
+    this.logEvent = opts.logEvent || null;
     this.timers = opts.timers || { setTimeout: (...a) => globalThis.setTimeout(...a), clearTimeout: (id) => globalThis.clearTimeout(id) };
     this.idleDetachMs = DEFAULT_IDLE_DETACH_MS;
     this.sessions = new Map(); // site -> session (attached or attaching)
@@ -323,9 +328,14 @@ export class DebuggerSessions {
           const ownedByOther = [...this.sessions.values()].some((s) => s.tabId === tabId);
           if (!ownedByOther) await this.detachTab(tabId).catch(() => {});
         }
+        if (!(e instanceof ExtError)) {
+          this.logEvent?.('warn', 'debugger',
+            `debugger attach 失败 ${site} tab ${tabId}：${e?.message || e}`);
+        }
         if (e instanceof ExtError) throw e;
         throw wasAttached ? classifyDebuggerFailure(e) : classifyAttachFailure(e);
       }
+      this.logEvent?.('info', 'debugger', `debugger attach ${site} tab ${tabId}`);
       this.sendEvent('attach', { site, attached: true });
     })();
     this.registerTabWork(this.attachingTabs, tabId, session.attaching);
@@ -375,6 +385,8 @@ export class DebuggerSessions {
         // clear either way, and the event below is what the hub needs.
       }
       if (wasCurrent) {
+        this.logEvent?.('info', 'debugger',
+          `debugger detach ${session.site} tab ${session.tabId}（${reason}）`);
         this.sendEvent('attach', { site: session.site, attached: false, reason });
       }
     })();
@@ -450,6 +462,8 @@ export class DebuggerSessions {
       session.refs.clear();
       session.attached = false;
       if (wasAttached) {
+        this.logEvent?.('warn', 'debugger',
+          `debugger 外部 detach ${session.site} tab ${tabId}（${reason}）`);
         this.sendEvent('attach', { site: session.site, attached: false, reason });
       }
     }

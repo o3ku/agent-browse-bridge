@@ -56,6 +56,9 @@ export class HubConnection {
   //   onConnected: (welcome) => void   // after hello succeeds
   //   onState: (state) => void         // options-page status
   //   log: (msg) => void
+  //   logEvent: (level, category, msg) => void  // diagnostic log panel
+  //     (src/logbook.js); state changes are reported only through it,
+  //     pair/dispatch failures fall back to log when it is absent
   //   timers: { setTimeout, clearTimeout } (injectable for tests)
   //   random: () => [0,1)
   //   now: () => ms epoch (injectable for tests)
@@ -73,6 +76,8 @@ export class HubConnection {
     this.onDisconnected = opts.onDisconnected || (() => {});
     this.onState = opts.onState || (() => {});
     this.log = opts.log || (() => {});
+    this.logEvent = opts.logEvent || null;
+    this.lastLoggedState = null;
     this.timers = opts.timers || { setTimeout: (...a) => globalThis.setTimeout(...a), clearTimeout: (id) => globalThis.clearTimeout(id) };
     this.random = opts.random || Math.random;
     this.now = opts.now || Date.now;
@@ -110,6 +115,25 @@ export class HubConnection {
     this.state = state;
     this.detail = detail;
     this.onState(this.status());
+    // Diagnostic log: one entry per distinct state+detail. ensureConnected
+    // re-asserts the retry-wait state on every alarm wake; without the
+    // dedupe that alone would fill the ring. (The logbook also merges
+    // repeats, but a state that never changed is not an event at all.)
+    const key = `${state}|${detail}`;
+    if (this.logEvent && key !== this.lastLoggedState) {
+      this.lastLoggedState = key;
+      const level = state === 'connected' || state === 'connecting'
+        || state === 'handshaking' || state === 'pairing' || state === 'idle'
+        ? 'info' : 'warn';
+      this.logEvent(level, 'connection', `状态 ${state}${detail ? `：${detail}` : ''}`);
+    }
+  }
+
+  // Pair/dispatch diagnostics: structured when the log panel is wired,
+  // plain log otherwise (they were console-only before the panel).
+  emitLog(level, category, message) {
+    if (this.logEvent) this.logEvent(level, category, message);
+    else this.log(message);
   }
 
   // Retry waits persist (storage.local via background glue) so neither the
@@ -422,7 +446,7 @@ export class HubConnection {
         // Token revoked while connected: drop it and fall back to pairing.
         // ensureConnected stays out while the clear is in flight, or it
         // would hello the revoked token again.
-        this.log('令牌已被 hub 吊销，清除后重新配对');
+        this.emitLog('warn', 'pair', '令牌已被 hub 吊销，清除后重新配对');
         const clearing = this.clearPairing().catch(() => {}).finally(() => {
           if (this.clearingPairing === clearing) this.clearingPairing = null;
           if (this.stopped || gen !== this.generation) return;
@@ -669,7 +693,7 @@ export class HubConnection {
     }
     const code = frame.error?.code || 'internal';
     const message = truncateMessage(frame.error?.message || code);
-    this.log(`hello 被拒绝：${code} ${message}`);
+    this.emitLog('warn', 'connection', `hello 被拒绝：${code} ${message}`);
     if (code === 'unauthorized') {
       // Token invalid/revoked/bound elsewhere: clear it and go back to the
       // pairing flow; the console confirms the new token (§2.1). Wait for
@@ -692,6 +716,7 @@ export class HubConnection {
     this.clearTimer('handshakeTimer');
     if (frame.ok && frame.result?.pending) {
       const name = frame.result.suggestedName || '';
+      this.emitLog('info', 'pair', `pair_request 已送达，等待 hub 控制台确认${name ? `（建议节点名 ${name}）` : ''}`);
       this.setState('pairing', `等待 hub 控制台确认配对${name ? `（节点名 ${name}）` : ''}：hub 控制台主界面顶部（或设置 → 专用扩展）`);
       const expires = Number(frame.result.expiresInMs);
       const waitMs = Number.isFinite(expires) && expires > 0 ? expires + 5_000 : 10 * 60_000;
@@ -704,7 +729,7 @@ export class HubConnection {
     }
     const code = frame.error?.code || 'internal';
     const message = truncateMessage(frame.error?.message || code);
-    this.log(`pair_request 被拒绝：${code} ${message}`);
+    this.emitLog('warn', 'pair', `pair_request 被拒绝：${code} ${message}`);
     const delay = code === 'proto_mismatch' ? SLOW_RETRY_MS : PAIR_RETRY_MS;
     const detail = code === 'pair_rate_limited' ? '配对请求过于频繁，稍后自动重试' : message;
     this.failConnection(gen, socket, detail, delay);
@@ -718,7 +743,7 @@ export class HubConnection {
     if (frame.event === 'pair_result') {
       const { token, browserId } = params;
       if (!token || !validBrowserId(browserId)) {
-        this.log('pair_result 缺少有效 token/browserId，忽略');
+        this.emitLog('warn', 'pair', 'pair_result 缺少有效 token/browserId，忽略');
         return;
       }
       // Flag before any await: the hub closes right after pair_result and
@@ -746,17 +771,17 @@ export class HubConnection {
           { event: 'pair_ack', params: { requestId: params.requestId || this.pairRequestId } },
           { socket, gen },
         );
-        this.log(`配对成功：节点 ${browserId}，重连 hello`);
+        this.emitLog('info', 'pair', `配对成功：节点 ${browserId}，重连 hello`);
         try { socket.close(1000, 'pair decided'); } catch { /* ignore */ }
         this.armCloseGrace(gen, socket);
       } else {
-        this.log('pair_result 落盘失败，不回 pair_ack（hub 将回滚令牌）');
+        this.emitLog('error', 'pair', 'pair_result 落盘失败，不回 pair_ack（hub 将回滚令牌）');
         this.reconnectNow = false;
         this.failConnection(gen, socket, '配对结果保存失败，稍后自动重试', PAIR_RETRY_MS);
       }
     } else {
       const reason = params.reason || 'rejected';
-      this.log(`配对未通过：${reason}`);
+      this.emitLog('warn', 'pair', `配对未通过：${reason}`);
       const delay = reason === 'rejected' ? PAIR_REJECTED_RETRY_MS : PAIR_RETRY_MS;
       const detail = reason === 'rejected'
         ? 'hub 控制台拒绝了配对，稍后自动重试（或在选项页点「重新配对」）'
@@ -780,6 +805,7 @@ export class HubConnection {
     const params = frame.params && typeof frame.params === 'object' ? frame.params : {};
     const handler = this.handlers[method];
     if (!handler) {
+      this.emitLog('warn', 'dispatch', `未知方法 ${method}（扩展 ${EXT_VERSION}，请升级扩展）`);
       this.sendRaw({
         id,
         ok: false,
@@ -807,6 +833,7 @@ export class HubConnection {
         resolve();
       };
       const timer = this.timers.setTimeout(() => {
+        this.emitLog('error', 'dispatch', `${method} 超时（${timeoutMs} ms）`);
         state.abandoned = true;
         try { controller?.abort(); } catch { /* ignore */ }
         finish({
@@ -825,6 +852,10 @@ export class HubConnection {
           (e) => {
             if (state.abandoned) { finish(null); return; }
             const code = e instanceof ExtError ? e.code : 'internal';
+            // Routine protocol refusals (not_actionable / stale_ref / ...)
+            // are warn; an unexpected internal throw is the error case.
+            this.emitLog(e instanceof ExtError ? 'warn' : 'error', 'dispatch',
+              `${method} 失败 [${code}] ${truncateMessage(e?.message || String(e))}`);
             finish({
               id,
               ok: false,

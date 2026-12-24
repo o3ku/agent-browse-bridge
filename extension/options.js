@@ -1,4 +1,5 @@
 import { hostOfHubUrl, hubUrlFromHostPort, parseHubUrl } from './src/protocol.js';
+import { LOG_PANEL_KEY, LOG_STORAGE_KEY, LogBook } from './src/logbook.js';
 
 const hostInput = document.getElementById('host');
 const portInput = document.getElementById('port');
@@ -91,5 +92,110 @@ document.getElementById('unpair').addEventListener('click', async () => {
   setTimeout(refreshStatus, 600);
 });
 
+// ---- diagnostic log panel (default hidden; toggle shows/hides only,
+// recording is always on in the SW — see src/logbook.js) ----
+const logToggle = document.getElementById('log-enabled');
+const logPanel = document.getElementById('log-panel');
+const logBox = document.getElementById('log-box');
+const logFeedback = document.getElementById('log-feedback');
+let logEntries = [];
+
+function renderLog() {
+  // Stick to the bottom only if the reader already is there; yanking the
+  // scroll position on every live entry makes the panel unreadable
+  // exactly while errors are streaming in.
+  const nearBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 40;
+  logBox.replaceChildren();
+  if (!logEntries.length) {
+    const span = document.createElement('span');
+    span.className = 'empty';
+    span.textContent = '（暂无日志）';
+    logBox.append(span);
+    return;
+  }
+  for (const e of logEntries) {
+    const line = document.createElement('div');
+    if (e.level === 'warn' || e.level === 'error') line.className = e.level;
+    const time = new Date(e.ts).toLocaleTimeString('zh-CN', { hour12: false });
+    const repeat = e.count > 1 ? ` ×${e.count}` : '';
+    // textContent only: log lines carry hub/page-derived strings.
+    line.textContent = `${time} [${e.level}] [${e.category}] ${e.message}${repeat}`;
+    logBox.append(line);
+  }
+  if (nearBottom) logBox.scrollTop = logBox.scrollHeight;
+}
+
+async function refreshLog() {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'getLog' });
+    logEntries = Array.isArray(res?.entries) ? res.entries : [];
+  } catch {
+    logEntries = [];
+  }
+  renderLog();
+}
+
+async function setLogPanelVisible(visible) {
+  logPanel.hidden = !visible;
+  if (visible) {
+    await refreshLog();
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+}
+
+logToggle.addEventListener('change', async () => {
+  await chrome.storage.local.set({ [LOG_PANEL_KEY]: logToggle.checked });
+  await setLogPanelVisible(logToggle.checked);
+});
+
+// Live updates while the panel is open: the SW persists every entry to
+// storage.session (local fallback), so onChanged is the push channel.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (logPanel.hidden) return;
+  if ((area === 'session' || area === 'local') && changes[LOG_STORAGE_KEY]) {
+    logEntries = Array.isArray(changes[LOG_STORAGE_KEY].newValue)
+      ? changes[LOG_STORAGE_KEY].newValue : [];
+    renderLog();
+  }
+});
+
+document.getElementById('log-clear').addEventListener('click', async () => {
+  logFeedback.textContent = '';
+  try {
+    await chrome.runtime.sendMessage({ type: 'clearLog' });
+    logEntries = [];
+    renderLog();
+    logFeedback.textContent = '已清空';
+  } catch {
+    logFeedback.textContent = '清空失败（service worker 未响应）';
+  }
+});
+
+document.getElementById('log-copy').addEventListener('click', async () => {
+  logFeedback.textContent = '';
+  const text = LogBook.format(logEntries);
+  try {
+    await navigator.clipboard.writeText(text);
+    logFeedback.textContent = `已复制 ${logEntries.length} 条`;
+  } catch {
+    // Clipboard API needs focus/permission in some engines; fall back to
+    // a temporary textarea + execCommand.
+    const area = document.createElement('textarea');
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    logFeedback.textContent = ok ? `已复制 ${logEntries.length} 条` : '复制失败，请手动选中日志复制';
+  }
+});
+
+async function loadLogPanel() {
+  const stored = await chrome.storage.local.get([LOG_PANEL_KEY]);
+  logToggle.checked = !!stored[LOG_PANEL_KEY];
+  await setLogPanelVisible(logToggle.checked);
+}
+
 load();
+loadLogPanel();
 setInterval(refreshStatus, 2000);

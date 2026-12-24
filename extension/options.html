@@ -16,6 +16,18 @@
   button.secondary { background: #e4e6eb; color: #1c1e21; margin-left: 8px; }
   #status { margin-top: 20px; padding: 12px; border-radius: 8px; background: #f0f2f5; white-space: pre-wrap; }
   #error { color: #b3261e; margin-top: 8px; min-height: 1.2em; }
+  .log-toggle { display: flex; align-items: center; gap: 8px; margin-top: 28px; font-weight: 600; cursor: pointer; }
+  .log-toggle input { width: auto; margin: 0; }
+  #log-panel { margin-top: 8px; }
+  #log-panel[hidden] { display: none; }
+  #log-box { margin-top: 8px; padding: 12px; border-radius: 8px; background: #1c1e21; color: #e4e6eb;
+    font: 12px/1.7 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all;
+    max-height: 420px; overflow-y: auto; }
+  #log-box .warn { color: #f5c542; }
+  #log-box .error { color: #ff8a80; }
+  #log-box .empty { color: #9aa0a6; }
+  .log-actions button { margin-top: 8px; }
+  #log-feedback { color: #65676b; font-size: 12px; margin-left: 8px; }
 </style>
 </head>
 <body>
@@ -34,6 +46,17 @@
 <button id="unpair" class="secondary">断开配对</button>
 <div id="error"></div>
 <div id="status">状态读取中…</div>
+
+<label class="log-toggle"><input id="log-enabled" type="checkbox"> 显示诊断日志</label>
+<div class="hint">连接、配对、请求错误与 debugger attach/detach 事件（最近 200 条，同类错误合并计数，令牌等敏感串已脱敏）。日志一直在后台记录，开关只控制这里是否显示；浏览器关闭后清空。</div>
+<section id="log-panel" hidden>
+  <div id="log-box"><span class="empty">日志读取中…</span></div>
+  <div class="log-actions">
+    <button id="log-copy" class="secondary" style="margin-left:0">复制日志</button>
+    <button id="log-clear" class="secondary">清空</button>
+    <span id="log-feedback"></span>
+  </div>
+</section>
 
 <script type="module" src="options.js"></script>
 </body>
