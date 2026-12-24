@@ -59,6 +59,9 @@ ok(!html.includes("state: 'off'"), 'session rows have no offline state');
 ok(html.includes("a[0].kind === 'main'") && html.includes('recentAt(site, b[0])'), 'Main chat first, then recent-use sort');
 // Open failure: bounded wait, previous selection/content restored.
 ok(html.includes("'/api/session/open', { ...t, full: !myTx.messages.length }, 25000"), 'open has 25s UI timeout');
+ok(html.includes("muse: 'https://muse.ai/favicon.ico'") && html.includes("hark: 'https://hark.com/favicon.ico'"), 'actual site favicons, letter fallback only');
+ok(html.includes('provider(site, offline)') && html.includes('grayscale(1)'), 'offline favicon grayscale');
+ok(html.includes('const shownTasks = offline ? []'), 'offline site shows name only, no sessions');
 ok(html.includes('prevSelected') && html.includes('selected = prevSelected; tx = prevTx'), 'open failure restores previous selection/content');
 
 // Send/read: target locked at send start, read identity guarded.

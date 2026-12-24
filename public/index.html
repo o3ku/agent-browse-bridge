@@ -156,7 +156,10 @@
   .sitegroup .title { display:flex; align-items:center; gap:7px; padding:9px 7px 5px; font-size:12px; font-weight:600; }
   .sitegroup .title .name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .sitegroup .cnt { margin-left:auto; }
-  .provider { display:inline-grid; place-items:center; flex:none; width:20px; height:20px; border-radius:6px; font:700 11px/1 system-ui; color:var(--brand); background:color-mix(in srgb,var(--brand) 12%,var(--panel)); }
+  .provider { display:inline-grid; place-items:center; flex:none; width:20px; height:20px; border-radius:6px; font:700 11px/1 system-ui; color:var(--brand); background:color-mix(in srgb,var(--brand) 12%,var(--panel)); overflow:hidden; }
+  .provider img { width:16px; height:16px; display:block; }
+  .provider.off img, .provider.off { filter:grayscale(1); opacity:.55; }
+  .sitegroup.offline .title .name { color:var(--mut); }
   [data-family=muse] { --brand:light-dark(#6051c2,#bbb0ff); }
   [data-family=hark] { --brand:light-dark(#a95c16,#ffbc68); }
   .taskitem { display:flex; align-items:center; gap:7px; padding:2px 6px 2px 10px; border-radius:7px; cursor:pointer; min-height:28px; }
@@ -1097,7 +1100,12 @@
     const clash = allSiteKeys().some((k) => k !== site && familyOf(k) === family && siteBrowserId(k) && siteBrowserId(k) !== b && browserName(siteBrowserId(k)) === short);
     return (siteLabel[family] || family) + ' · ' + (clash ? b : short);
   };
-  const provider = (site) => '<span class="provider" aria-hidden="true">' + esc(site[0]?.toUpperCase()) + '</span>';
+  // Actual site favicon (April 2026-12-25), letter only as load fallback;
+  // offline sites render it grayscale.
+  const FAVICON = { muse: 'https://muse.ai/favicon.ico', hark: 'https://hark.com/favicon.ico' };
+  const provider = (site, off) => { const fam = familyOf(site); const src = FAVICON[fam];
+    return '<span class="provider ' + fam + (off ? ' off' : '') + '" aria-hidden="true">' +
+      (src ? '<img src="' + src + '" alt="" onerror="this.remove()">' : esc(fam[0]?.toUpperCase())) + '</span>'; };
   // Group by provider, with unavailable browsers last in each group.
   const siteOrder = (a, b) => {
     const f = (k) => { const i = ['muse', 'hark'].indexOf(familyOf(k)); return i < 0 ? 9 : i; };
@@ -1342,15 +1350,15 @@
       const current = status?.current?.[site];
       const task = (current?.url && tasks.find((t) => t.url === current.url)) ||
         tasks.find((t) => t.name === current?.name) || tasks.find((t) => t.kind === 'main');
-      if (!task) continue;
-      const ag = agentStateOf(site); // same per-site判定 as sidebar/agent bar (C1)
+      const ag = agentStateOf(site);
+      if (!task || ag.kind === 'offline') continue; // same per-site判定 as sidebar/agent bar (C1)
       const label = ag.kind === 'blocked' ? '无法发送' : ag.kind === 'busy' ? '回复中' : ag.short;
       const button = document.createElement('button');
       button.className = 'shortcut'; button.dataset.family = familyOf(site);
       button.title = task.name + ' · ' + siteName(site) + ' (' + site + ') · ' + ag.label;
       const dotCls = ag.kind;
       button.innerHTML = '<span class="adot ' + dotCls + '"></span>' +
-        '<span class="provider ' + familyOf(site) + '" aria-hidden="true">' + esc(familyOf(site)[0]?.toUpperCase()) + '</span>' +
+        provider(site) +
         '<b>' + esc(task.name) + '</b><small>' + esc(siteName(site)) + ' · ' + esc(label) + '</small>';
       button.onclick = () => selectTask({ site, name:task.name, id:task.id || '', url:task.url });
       buttons.push(button);
@@ -1369,18 +1377,23 @@
     for (const site of siteKeys()) {
       const g = document.createElement('div'); g.className = 'sitegroup';
       const t = taskLists[site] || { tasks: [] };
-      const shownTasks = t.tasks.filter((task) => !query || (task.name + ' ' + siteName(site)).toLocaleLowerCase().includes(query))
+      const ag0 = agentStateOf(site);
+      const offline = ag0.kind === 'offline';
+      const shownTasks = offline ? [] : t.tasks.filter((task) => !query || (task.name + ' ' + siteName(site)).toLocaleLowerCase().includes(query))
         .map((task, i) => [task, i]).sort((a, b) => ((a[0].kind === 'main' ? 0 : 1) - (b[0].kind === 'main' ? 0 : 1)) || (recentAt(site, b[0]) - recentAt(site, a[0])) || (a[1] - b[1])).map(([task]) => task);
-      if (query && !shownTasks.length) continue;
+      if (query && !shownTasks.length && !(offline && siteName(site).toLocaleLowerCase().includes(query))) continue;
       visibleCount += shownTasks.length;
       const blocked = (status?.blocked || {})[site] || '';
       if (blocked) g.classList.add('blocked');
       g.dataset.family = familyOf(site);
-      const ag = agentStateOf(site);
-      g.innerHTML = '<div class="title" title="' + esc(siteName(site) + ' (' + site + ')') + '">' + provider(site) + '<span class="name">' + esc(siteName(site)) + '</span>' +
+      const ag = ag0;
+      if (offline) g.classList.add('offline');
+      // Offline site (April 2026-12-25): site name only, grayscale
+      // favicon, no sessions, no count/create.
+      g.innerHTML = '<div class="title" title="' + esc(siteName(site) + ' (' + site + ')') + '">' + provider(site, offline) + '<span class="name">' + esc(siteName(site)) + '</span>' +
         '<span class="adot ' + ag.kind + '"></span><span class="astate" title="' + esc(ag.label) + '">' + esc(ag.short) + '</span>' +
-        '<span class="cnt">' + (t.loading ? '更新中…' : shownTasks.length) + '</span></div>';
-      if (((status?.caps || {})[site] || {}).create) {
+        (offline ? '' : '<span class="cnt">' + (t.loading ? '更新中…' : shownTasks.length) + '</span>') + '</div>';
+      if (!offline && ((status?.caps || {})[site] || {}).create) {
         const nb = document.createElement('button'); nb.className = 'more'; nb.textContent = '＋'; nb.title = '新建会话';
         nb.onclick = (ev) => { ev.stopPropagation(); createTask(site); };
         g.querySelector('.title').appendChild(nb);
@@ -1408,11 +1421,11 @@
         g.appendChild(d);
       }
       const cn = currentName(site);
-      if (!t.loading && cn && !t.tasks.some((x) => isPageCurrent(site, x))) {
+      if (!offline && !t.loading && cn && !t.tasks.some((x) => isPageCurrent(site, x))) {
         const e = document.createElement('div'); e.className = 'curhint'; e.title = cn;
         e.textContent = cn.startsWith('https://') || /^[0-9a-f-]{36}$/i.test(cn) ? '页面当前会话未在列表中' : '页面当前显示：' + cn; g.appendChild(e);
       }
-      if (t.error) { const e = document.createElement('div'); e.className = 'hint'; e.style.padding = '4px 8px'; e.textContent = t.error; g.appendChild(e); }
+      if (!offline && t.error) { const e = document.createElement('div'); e.className = 'hint'; e.style.padding = '4px 8px'; e.textContent = t.error; g.appendChild(e); }
       list.appendChild(g);
     }
     if (!siteKeys().length) list.innerHTML = '<div class="list-empty">' + esc(NO_SITES_HINT) + '</div>';
