@@ -1,10 +1,17 @@
 // Protocol constants and pure helpers (docs/ext-protocol.md v2: v1 + cross-machine
 // chunked upload methods + pair_ack; hub still accepts v1, §11).
-// No chrome.* or DOM access here: this module is unit-tested under node
-// (extension/test/mock-hub.mjs).
+// No DOM access here: this module is unit-tested under node
+// (extension/test/mock-hub.mjs), so chrome.* is only touched through a
+// guarded globalThis lookup.
 
 export const PROTO_VERSION = 2;
-export const EXT_VERSION = '0.4.7';
+// Single source of truth is manifest.json: the SW reports the version the
+// browser actually loaded, so a manifest-only bump can never again make
+// the hub warn "extension old" about the current build (0.4.8 shipped
+// with this literal still at 0.4.7). The literal is only the node-test
+// fallback; scripts/check-js.mjs fails CI if it drifts from the manifest.
+export const EXT_VERSION =
+  globalThis.chrome?.runtime?.getManifest?.()?.version || '0.4.9';
 export const DEFAULT_HUB_URL = 'ws://127.0.0.1:3220/api/ext';
 
 // Frame caps are asymmetric (protocol §1): hub -> extension carries only

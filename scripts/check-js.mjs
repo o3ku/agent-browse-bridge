@@ -90,6 +90,19 @@ function collect() {
   return units;
 }
 
+// Version drift guard: extension/src/protocol.js carries a fallback
+// literal for node tests; it must equal manifest.json or the hub's
+// stale-extension banner lies about the installed build.
+{
+  const manifest = JSON.parse(readFileSync(join(root, 'extension', 'manifest.json'), 'utf8'));
+  const proto = readFileSync(join(root, 'extension', 'src', 'protocol.js'), 'utf8');
+  const fallback = proto.match(/getManifest\?\.\(\)\?\.version \|\| '([0-9.]+)'/)?.[1];
+  if (fallback !== manifest.version) {
+    console.error(`FAIL extension version drift: manifest.json ${manifest.version} vs protocol.js fallback ${fallback}`);
+    process.exit(1);
+  }
+}
+
 const units = collect();
 const tmp = mkdtempSync(join(tmpdir(), 'agent-bridge-check-js-'));
 let failures = 0;
