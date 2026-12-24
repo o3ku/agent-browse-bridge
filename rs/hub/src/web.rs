@@ -392,6 +392,9 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
                 return Ok(eresp(StatusCode::BAD_REQUEST, "web.releaseRepo must be owner/repo"));
             }
         }
+        // Same lock as ext persist: a save racing a pair mint/revoke must not
+        // interleave read-overlay-write with the registry's own write.
+        let _cfg_guard = deps.ext.config_lock();
         // The console round-trips the masked GET /api/config shape; a masked secret coming back
         // means "unchanged", so restore the file's real value instead of persisting the mask
         // (which broke the console/relay tokens on the next restart — review #4).
@@ -415,10 +418,31 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
     if method == Method::POST && path == "/api/tabs/close" {
         let body = match read_body(req).await { Ok(b) => b, Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
         let Ok(v) = serde_json::from_slice::<Value>(&body) else { return Ok(eresp(StatusCode::BAD_REQUEST, "bad json")) };
-        let Some(tab) = v["tab"].as_i64() else { return Ok(eresp(StatusCode::BAD_REQUEST, "tab must be a numeric tab id")) };
+        // Integral floats accepted; fractions/strings/bools are a caller bug.
+        let Some(tab) = crate::util::tab_id_of(v.get("tab")) else { return Ok(eresp(StatusCode::BAD_REQUEST, "tab must be a numeric tab id")) };
         if tab <= 0 || deps.sites.iter().any(|(_, t, _)| t == &tab.to_string()) { return Ok(eresp(StatusCode::BAD_REQUEST, "refusing to close")); }
-        let r = deps.browse.call("tabs", json!({"action":"close","tab":tab}), 15_000).await;
+        // Tab ids repeat across browsers: carry the browser when named.
+        let browser = match v.get("browser") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(b)) if crate::config::valid_browser_id(&b.to_ascii_lowercase()) => Some(b.to_ascii_lowercase()),
+            Some(_) => return Ok(eresp(StatusCode::BAD_REQUEST, "browser must be a browser id string")),
+        };
+        let r = deps.browse.call("tabs", json!({"action":"close","tab":tab,"browser":browser}), 15_000).await;
         return Ok(match r { Ok(_) => jresp(StatusCode::OK, json!({"ok":true})), Err(e) => eresp(StatusCode::BAD_GATEWAY, &e.to_string()) });
+    }
+    // Remove a site key from config tabs (ghost default sites). Contract:
+    // POST /api/sites/remove {site:"muse"} -> 200 {ok:true, site, removed:true,
+    // restartNeeded:true, sites:[remaining keys]}; absent key -> 404
+    // {ok:false, site, removed:false}; missing/invalid site -> 400 {error}.
+    if method == Method::POST && path == "/api/sites/remove" {
+        let body = match read_body(req).await { Ok(b) => b, Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
+        let Ok(v) = serde_json::from_slice::<Value>(&body) else { return Ok(eresp(StatusCode::BAD_REQUEST, "bad json")) };
+        let Some(site) = v["site"].as_str().filter(|x| !x.trim().is_empty()) else { return Ok(eresp(StatusCode::BAD_REQUEST, "site is required")) };
+        return Ok(match deps.ext.remove_site(site).await {
+            Ok(v) if v["ok"].as_bool() == Some(true) => jresp(StatusCode::OK, v),
+            Ok(v) => jresp(StatusCode::NOT_FOUND, v),
+            Err((status, msg)) => eresp(status, &msg),
+        });
     }
 
     // ---- session API ----
@@ -732,7 +756,7 @@ fn is_secret_key(k: &str) -> bool {
 fn mask_secrets(v: &mut Value) {
     fn walk(v: &mut Value) {
         match v {
-            Value::Object(m) => { for (k, x) in m.iter_mut() { if is_secret_key(k) { if let Some(s) = x.as_str() { if !s.is_empty() { *x = Value::String(format!("********{}", &s[s.len().saturating_sub(4)..])); } } } else { walk(x) } } }
+            Value::Object(m) => { for (k, x) in m.iter_mut() { if is_secret_key(k) { if let Some(s) = x.as_str() { if !s.is_empty() { let tail: String = s.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect(); *x = Value::String(format!("********{tail}")); } } } else { walk(x) } } }
             Value::Array(a) => a.iter_mut().for_each(walk),
             _ => {}
         }
@@ -902,6 +926,13 @@ mod tests {
     }
 
     #[test]
+    fn mask_secrets_multibyte_tail_does_not_panic() {
+        let mut v = json!({"web": {"token": "秘密秘密秘密"}});
+        mask_secrets(&mut v);
+        assert_eq!(v["web"]["token"], "********秘密秘密");
+    }
+
+    #[test]
     fn secret_key_detection_covers_token_family() {
         for k in ["token", "relayToken", "releaseToken", "appSecret", "encryptKey", "apiKey", "dbPassword"] {
             assert!(is_secret_key(k), "{k}");
@@ -942,7 +973,7 @@ mod tests {
         });
         let live_ext = crate::config::ExtensionCfg {
             tokens: vec![crate::config::ExtTokenCfg { id: "t1".into(), label: "live".into(), key: "aaaa1111bbbb2222".into(), created_at: 1, browser: Some("vivaldi-dell".into()) }],
-            auto_tabs: vec!["muse@vivaldi-dell".into()], auto_driver: true };
+            auto_tabs: vec!["muse@vivaldi-dell".into()], auto_driver: true, local_browsers: vec![] };
         overlay_managed_sections(&mut incoming, live_ext);
         assert!(incoming.get("remoteAccess").is_none(), "removed section stripped, not resurrected");
         assert!(incoming.get("remotes").is_none(), "removed section stripped, not resurrected");

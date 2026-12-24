@@ -126,6 +126,7 @@ impl HarkAdapter {
 impl SiteAdapter for HarkAdapter {
     fn site(&self) -> &SiteId { &self.ctx.site }
     fn tab_id(&self) -> &str { &self.ctx.tab_id }
+    fn browser_id(&self) -> Option<&str> { self.ctx.browser.as_deref() }
 
     async fn ensure_ready(&self) -> Result<()> {
         let opts = self.tab_opts();
@@ -138,10 +139,17 @@ impl SiteAdapter for HarkAdapter {
         // Wake probe (see muse ensure_ready): 8 s ping on a previously used tab; failure reopens immediately
         // instead of burning the 45 s + reload + 30 s chain.
         let mut reopened = false;
-        if self.ctx.browse.last_call(&self.ctx.tab_id).is_some() && self.ctx.browse.ping(&self.ctx.tab_id).await.is_err() {
-            (self.ctx.log)(format!("{}: wake probe failed, reopening tab", self.ctx.site));
-            self.ctx.browse.reopen(opts.clone()).await?;
-            reopened = true;
+        if self.ctx.browse.last_call(&self.ctx.tab_id).is_some() {
+            if let Err(e) = self.ctx.browse.ping(&self.ctx.tab_id).await {
+                // not_connected/not_claimed is driver state, not a hung tab:
+                // reopening would churn tabs and mask the cause. Only a
+                // genuinely hung page reopens.
+                if crate::browse::wake_probe_should_reopen(&e) {
+                    (self.ctx.log)(format!("{}: wake probe failed ({e}), reopening tab", self.ctx.site));
+                    self.ctx.browse.reopen(opts.clone()).await?;
+                    reopened = true;
+                }
+            }
         }
         self.ctx.browse.ensure_tab(opts.clone()).await?;
         Self::require_layout(&self, &self.ctx, opts.clone()).await?;
@@ -235,8 +243,20 @@ impl SiteAdapter for HarkAdapter {
             return Ok(());
         }
         if let Some(u) = &task.url {
-            if *u != self.base().url().await? { self.ctx.browse.navigate(&self.ctx.tab_id, u).await?; }
+            let want_id = url_identity(u);
+            if want_id.is_none() || url_identity(&self.base().url().await?) != want_id {
+                self.ctx.browse.navigate(&self.ctx.tab_id, u).await?;
+            }
             self.wait_composer("composer").await?;
+            let at = self.base().url().await.unwrap_or_default();
+            if url_identity(&at) != want_id {
+                bail!("hark: 打开「{}」未落到目标项目（页面在 {}），拒绝显示其它项目内容", task.name, crate::util::truncate_chars(&at, 80));
+            }
+            if let Some(active) = self.current_project_name().await.ok().flatten().filter(|a| !a.trim().is_empty()) {
+                if active != task.name {
+                    bail!("hark: 打开「{}」后页面当前项目是「{active}」，名称与 URL 映射不一致，拒绝把「{active}」内容挂在「{}」名下；请刷新任务列表", task.name, task.name);
+                }
+            }
             return Ok(());
         }
         let o = self.drawer_outline().await?;
@@ -253,7 +273,16 @@ impl SiteAdapter for HarkAdapter {
             let Some(r2) = r else { bail!("hark: project \"{}\" not found after reopening drawer", task.name) };
             self.ctx.browse.click(&self.ctx.tab_id, &r2).await?;
         }
-        self.base().wait_for(|| async { Ok(self.base().url().await?.contains("/project/")) }, 15_000, false).await.map_err(|_| anyhow!("hark: timed out waiting for project page"))?;
+        // Landing on ANY project is not success: the current project name
+        // must be the target's.
+        let landed = self.base().wait_for(|| async {
+            Ok(self.base().url().await?.contains("/project/")
+                && self.current_project_name().await.ok().flatten().as_deref() == Some(task.name.as_str()))
+        }, 15_000, true).await?;
+        if !landed {
+            let active = self.current_project_name().await.ok().flatten().unwrap_or_default();
+            bail!("hark: 打开「{}」后页面当前项目是「{active}」，不一致，拒绝显示其它项目内容", task.name);
+        }
         self.wait_composer("composer").await?;
         Ok(())
     }
@@ -449,7 +478,12 @@ impl SiteAdapter for HarkAdapter {
 
     async fn shows_task(&self, task: &Task) -> Result<bool> {
         let url = self.base().url().await?;
-        if let Some(u) = &task.url { return Ok(url == *u); }
+        if let Some(u) = &task.url {
+            return Ok(match (url_identity(u), url_identity(&url)) {
+                (Some(a), Some(b)) => a == b,
+                _ => url.trim_end_matches('/') == u.trim_end_matches('/'),
+            });
+        }
         if task.kind == TaskKind::Main { return Ok(url == CHAT); }
         if !url.contains("/project/") { return Ok(false); }
         Ok(self.current_project_name().await?.as_deref() == Some(task.name.as_str()))

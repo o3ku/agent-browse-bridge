@@ -100,6 +100,14 @@ async fn run() -> Result<()> {
         (log)(format!("driver: extension（/api/ext，期望 Origin chrome-extension://{}）", ext::EXPECTED_EXT_ID));
     }
     let browse = Arc::new(browse);
+    {
+        // Prunes deferred while a browser was offline补跑 when it registers.
+        let b = browse.clone();
+        *ext.on_register.lock() = Some(Arc::new(move |browser: String| {
+            let b = b.clone();
+            tokio::spawn(async move { b.run_deferred_prunes(&browser).await; });
+        }));
+    }
 
     // Adapters: one per `tabs` entry in config.yaml (hark, muse, site@browser …).
     // Adapter diagnostics go to the hub log AND the console's log pane (they used to be file-only, which made a
@@ -116,9 +124,19 @@ async fn run() -> Result<()> {
     // That is how the Edge sites ended up "relay error": an unscoped ensure_tab had created `muse` in Helium (the
     // relay's default browser) and Edge could never claim the id. Relay ids are therefore the slug of the site key
     // (unique by construction) and every call carries the browser from config (`defaultBrowser` / site suffix).
-    let tab_ids: Vec<(String, String)> = cfg.tabs.iter().map(|(s, _)| (s.clone(), config::site_slug(s))).collect();
+    let tab_ids = config::unique_site_slugs(cfg.tabs.keys().map(String::as_str));
     for (site, tab) in tab_ids {
         let family = types::family_of(&site);
+        if !config::valid_family(family) {
+            (log)(format!("site {site}: family {family} 不是 muse/hark，已跳过（检查 config.yaml tabs 键）"));
+            continue;
+        }
+        if let Some(b) = cfg.browser_id_for(&site) {
+            if !config::valid_browser_id(&b) {
+                (log)(format!("site {site}: 浏览器名 {b} 不合法（只能 [a-z0-9._-] 且 ≤64），已跳过"));
+                continue;
+            }
+        }
         // Browser id for the relay: a config suffix `helium-this-computer` means "browser helium on this machine";
         // the relay names browsers `<name>-<COMPUTERNAME lowercase>` (helium-dell). Sites without a suffix use the
         // relay's default browser EXPLICITLY (resolved on first call), so that every tab call is scoped.
@@ -171,10 +189,18 @@ async fn run() -> Result<()> {
     // Heartbeat: every N minutes probe each site and reopen a hung tab (src/index.ts heartbeat).
     {
         let hub = hub.clone(); let bus = bus.clone(); let minutes = cfg.heartbeat_minutes.unwrap_or(10).max(1);
+        let browse_hb = browse.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
-                for site in hub.sites() { let _ = hub.with_site(&site, |a| async move { a.recover().await }, None).await; }
+                for site in hub.sites() {
+                    // Offline extension browser: recover would only burn its
+                    // wait budget; the register path re-allocates claims.
+                    if let Ok(a) = hub.adapter(&site) {
+                        if !browse_hb.tab_browser_connected(a.tab_id()) { continue; }
+                    }
+                    let _ = hub.with_site(&site, |a| async move { a.recover().await }, None).await;
+                }
                 let _ = bus;
             }
         });
@@ -200,6 +226,12 @@ async fn run() -> Result<()> {
                         if now < due { continue; }
                         let Ok(adapter) = hub.adapter(&site) else { continue };
                         let tab = adapter.tab_id().to_string();
+                        // Offline extension browser: don't burn a 5 s
+                        // wait_connected every cycle — recheck in 60 s.
+                        if !browse.tab_browser_connected(&tab) {
+                            state.insert(site, (0, now + Duration::from_secs(60)));
+                            continue;
+                        }
                         // Recently used for real work: the page is awake already, check again after the interval.
                         if let Some(last) = browse.last_call(&tab) {
                             if last.elapsed() < Duration::from_secs(seconds) {

@@ -187,7 +187,7 @@ impl Supervisor {
                     helper.arg("--apply-update").arg(std::process::id().to_string())
                         .current_dir(&self.root)
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                    if cfg!(windows) { use std::os::windows::process::CommandExt; helper.creation_flags(0x0800_0000); }
+                    #[cfg(windows)] { use std::os::windows::process::CommandExt; helper.creation_flags(0x0800_0000); }
                     match helper.spawn() {
                         Ok(h) => { self.log(&format!("update: helper pid {} applies it; supervisor exiting", h.id())); REEXEC.store(true, Ordering::SeqCst); break; }
                         Err(e) => {
@@ -387,7 +387,7 @@ fn ensure_relay(root: &Path) {
     let Some(exe) = exe else { eprintln!("{} relay not running and browse.exe not found (set browseCli in config.yaml)", iso_now()); return; };
     let mut cmd = Command::new(&exe);
     cmd.arg("serve").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    if cfg!(windows) { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
     match cmd.spawn() { Ok(c) => eprintln!("{} relay was down: started browse serve (pid {})", iso_now(), c.id()), Err(e) => eprintln!("{} relay was down: cannot start browse serve: {e}", iso_now()) }
 }
 
@@ -496,7 +496,7 @@ pub fn apply_update_helper(pid: u32) {
     // 3. start the supervisor from the NEW exe (it adopts a running hub or starts one)
     let mut cmd = Command::new(&exe);
     cmd.current_dir(&root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    if cfg!(windows) { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
     if let Err(e) = cmd.spawn() { log(&format!("cannot start supervisor: {e}")); }
 }
 

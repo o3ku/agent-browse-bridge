@@ -2,6 +2,7 @@
 //! NOTIFYICONDATA and a popup menu. The icon's tooltip mirrors the hub's state; the menu opens the console,
 //! restarts the hub, or quits. Everything that needs hub state goes through the shared `TrayState` the supervisor
 //! refreshes on every health tick (so the tray never talks to the hub itself).
+#[cfg(windows)]
 use crate::supervisor::{human_secs, TraySnapshot, TRAY};
 
 const WM_APP_TRAY: u32 = 0x8000 + 1; // clicked the icon
@@ -111,6 +112,7 @@ unsafe fn run() {
     NID.with(|n| { if let Some(ni) = n.borrow_mut().as_mut() { Shell_NotifyIconW(NIM_DELETE, ni); } });
 }
 
+#[cfg(windows)]
 thread_local! { static HWND: std::cell::RefCell<Option<*mut core::ffi::c_void>> = const { std::cell::RefCell::new(None) }; static NID: std::cell::RefCell<Option<win::NOTIFYICONDATAW>> = const { std::cell::RefCell::new(None) }; }
 
 #[cfg(windows)]

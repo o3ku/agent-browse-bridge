@@ -166,6 +166,23 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn semver_ordering() {
+        use super::{cmp_version, newer};
+        use std::cmp::Ordering::*;
+        assert!(newer("v0.3.75", "0.3.74"));
+        assert!(!newer("0.3.74", "0.3.74"));
+        assert!(newer("0.4.0", "0.3.99"));
+        assert!(newer("1.0.0", "1.0.0-rc.1"));
+        assert_eq!(cmp_version("1.0.0-alpha", "1.0.0-alpha.1"), Less);
+        assert_eq!(cmp_version("1.0.0-alpha.1", "1.0.0-alpha.beta"), Less);
+        assert_eq!(cmp_version("1.0.0-beta", "1.0.0-beta.2"), Less);
+        assert_eq!(cmp_version("1.0.0-beta.2", "1.0.0-beta.11"), Less);
+        assert_eq!(cmp_version("1.0.0-beta.11", "1.0.0-rc.1"), Less);
+        assert_eq!(cmp_version("1.0.0+build5", "1.0.0"), Equal);
+        assert_eq!(cmp_version("v2", "2.0.0"), Equal);
+    }
+
+    #[test]
     fn release_repo_shape_is_owner_slash_repo_only() {
         for ok in ["o3ku/agent-browse-bridge", "iiwu/agent-browse-bridge", "a.b-c_d/e.f-g_h"] {
             assert!(super::valid_release_repo(ok), "{ok}");
@@ -245,22 +262,50 @@ impl Updater {
     }
 }
 /// env!("CARGO_PKG_VERSION") > "0.2.0"; pre-release tags (0.3.0-beta) sort below their release.
-pub fn newer(a: &str, b: &str) -> bool {
-    let parse = |s: &str| -> (Vec<u64>, Option<String>) {
-        let (core, pre) = match s.split_once('-') { Some((c, p)) => (c, Some(p.to_string())), None => (s, None) };
-        let nums = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect();
-        (nums, pre)
-    };
-    let (ma, pa) = parse(a.trim_start_matches('v'));
-    let (mb, pb) = parse(b.trim_start_matches('v'));
-    let n = ma.len().max(mb.len());
-    for i in 0..n {
-        let x = ma.get(i).copied().unwrap_or(0);
-        let y = mb.get(i).copied().unwrap_or(0);
-        if x != y { return x > y; }
+pub fn newer(a: &str, b: &str) -> bool { cmp_version(a, b) == std::cmp::Ordering::Greater }
+
+/// Semver ordering (build metadata ignored): core numeric, a release beats
+/// its prereleases, prerelease identifiers compare numerically when numeric
+/// (numeric < alphanumeric, shorter list < longer when prefix-equal).
+/// Unparseable input compares as 0.0.0-ish rather than panicking.
+pub fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    fn parse(s: &str) -> ([u64; 3], Option<Vec<String>>) {
+        let s = s.trim().trim_start_matches('v');
+        let s = s.split('+').next().unwrap_or("");
+        let (core, pre) = match s.split_once('-') { Some((c, p)) => (c, Some(p)), None => (s, None) };
+        let mut nums = [0u64; 3];
+        for (i, part) in core.split('.').take(3).enumerate() {
+            nums[i] = part.parse().unwrap_or(0);
+        }
+        (nums, pre.map(|p| p.split('.').map(str::to_string).collect()))
     }
-    // same numbers: a pre-release is older than the release
-    pb.is_some() && pa.is_none()
+    let (ma, pa) = parse(a);
+    let (mb, pb) = parse(b);
+    match ma.cmp(&mb) {
+        Equal => {}
+        o => return o,
+    }
+    match (&pa, &pb) {
+        (None, None) => Equal,
+        (None, Some(_)) => Greater,
+        (Some(_), None) => Less,
+        (Some(x), Some(y)) => {
+            for i in 0..x.len().max(y.len()) {
+                let (Some(xi), Some(yi)) = (x.get(i), y.get(i)) else {
+                    return x.len().cmp(&y.len());
+                };
+                let o = match (xi.parse::<u64>(), yi.parse::<u64>()) {
+                    (Ok(m), Ok(n)) => m.cmp(&n),
+                    (Ok(_), Err(_)) => Less,
+                    (Err(_), Ok(_)) => Greater,
+                    (Err(_), Err(_)) => xi.cmp(yi),
+                };
+                if o != Equal { return o; }
+            }
+            Equal
+        }
+    }
 }
 
 /// Path of the pending marker, if any (supervisor side).

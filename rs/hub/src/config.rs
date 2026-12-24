@@ -87,6 +87,13 @@ pub struct ExtensionCfg {
     /// removes it again, back to Browse. A hand-written `driver: extension` is not marked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_driver: bool,
+    /// Browsers explicitly marked as sharing THIS machine's filesystem
+    /// (`extension.localBrowsers: [vivaldi-dell]`): only these may use the
+    /// path-based upload fast path. Loopback alone does not prove same
+    /// machine (port forwards / virtual NICs), so the default is chunked
+    /// content upload for every browser.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_browsers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -125,17 +132,33 @@ pub fn machine_name() -> String {
 /// implementation for `browser_id_for` and pair-approval coverage, so "already covered" can never
 /// disagree with where the site actually routes.
 pub fn expand_browser_id(raw: &str) -> String {
-    let raw = raw.trim();
+    // Node names are lowercase end to end (pair approval folds case, tokens
+    // bind lowercase): fold here too, or `muse@Edge-Dell` routes to a browser
+    // no token can ever bind.
+    let raw = raw.trim().to_ascii_lowercase();
     let host = machine_name();
     if let Some(product) = raw.strip_suffix("-this-computer") {
-        return format!("{}-{host}", product.to_ascii_lowercase());
+        return format!("{product}-{host}");
     }
-    if BROWSER_PRODUCTS.contains(&raw.to_ascii_lowercase().as_str()) {
-        format!("{}-{host}", raw.to_ascii_lowercase())
+    if BROWSER_PRODUCTS.contains(&raw.as_str()) {
+        format!("{raw}-{host}")
     } else {
-        raw.to_string()
+        raw
     }
 }
+
+/// A routable browserId: 1-64 chars of `[a-z0-9._-]`, starting alphanumeric
+/// (after the lowercase fold in [`expand_browser_id`]). Anything else in a
+/// site suffix / `defaultBrowser` can never match a paired node name.
+pub fn valid_browser_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+/// Site families with an adapter + claim host. Anything else in `tabs:` is a
+/// config typo, not a muse site.
+pub fn valid_family(family: &str) -> bool { matches!(family, "muse" | "hark") }
 
 impl Config {
     pub fn load(path: &PathBuf) -> anyhow::Result<Config> {
@@ -184,8 +207,12 @@ impl Config {
     /// as-is). Only a bare browser product (`edge`, `vivaldi`, …) or the legacy `name-this-computer`
     /// form means "this machine's <product>", and gets `-<COMPUTERNAME lowercase>` appended.
     pub fn browser_id_for(&self, site: &str) -> Option<String> {
-        let raw = crate::types::browser_of(site).map(|b| b.to_string()).or_else(|| self.default_browser.clone())?;
-        Some(expand_browser_id(&raw))
+        // An empty suffix (`muse@`) or empty/whitespace `defaultBrowser: ""`
+        // means "no browser named", never a browser literally named "".
+        let raw = crate::types::browser_of(site).map(str::trim).filter(|b| !b.is_empty()).map(str::to_string)
+            .or_else(|| self.default_browser.clone().filter(|d| !d.trim().is_empty()))?;
+        let id = expand_browser_id(&raw);
+        if id.is_empty() { None } else { Some(id) }
     }
 }
 
@@ -217,7 +244,41 @@ pub fn dead_key_warnings(text: &str) -> Vec<String> {
 pub fn site_slug(site: &str) -> String {
     let mut s: String = site.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     while s.contains("--") { s = s.replace("--", "-"); }
-    s.trim_matches('-').to_string()
+    let s = s.trim_matches('-').to_string();
+    // Relay ids cap at 64: truncate with a hash of the full site key so two
+    // long keys sharing a prefix still get different ids.
+    if s.len() <= 64 { return s; }
+    format!("{}-{}", &s[..55], slug_hash(site))
+}
+
+fn slug_hash(site: &str) -> String {
+    let mut h: u64 = 14_695_981_039_346_656_037;
+    for b in site.bytes() { h ^= b as u64; h = h.wrapping_mul(1_099_511_628_211); }
+    format!("{h:08x}")[..8].to_string()
+}
+
+/// Tab slug per site, collision-free: `muse@a.b`, `muse@a-b` and `muse@a_b`
+/// all slug to `muse-a-b`, and a shared slug would cross-route two sites'
+/// tabs/families/browsers in every slug-keyed map. Colliding sites get a
+/// deterministic hash suffix of their full key; the rest keep the plain slug
+/// (existing tab ids stay stable).
+pub fn unique_site_slugs<'a>(sites: impl Iterator<Item = &'a str>) -> Vec<(String, String)> {
+    let sites: Vec<&str> = sites.collect();
+    let mut counts: std::collections::HashMap<String, usize> = Default::default();
+    for site in &sites { *counts.entry(site_slug(site)).or_default() += 1; }
+    let mut used: std::collections::HashSet<String> = Default::default();
+    sites.iter().map(|site| {
+        let base = site_slug(site);
+        let slug = if counts[&base] > 1 || used.contains(&base) {
+            let stem: String = base.chars().take(55).collect();
+            let mut cand = format!("{stem}-{}", slug_hash(site));
+            let mut n = 2;
+            while used.contains(&cand) { cand = format!("{stem}-{}-{n}", slug_hash(site)); n += 1; }
+            cand
+        } else { base };
+        used.insert(slug.clone());
+        (site.to_string(), slug)
+    }).collect()
 }
 
 #[cfg(test)]
@@ -248,7 +309,7 @@ mod tests {
         assert_eq!(c.web.as_ref().and_then(|w| w.port), Some(3220));
         assert_eq!(c.sites(), vec!["hark".to_string(), "muse".to_string()]);
         // browser_id_for appends this machine's name (COMPUTERNAME, else HOSTNAME) to a bare product name.
-        let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default().to_lowercase();
+        let host = machine_name();
         assert_eq!(c.browser_id_for("muse"), Some(format!("edge-{host}")));
         // A full relay id (already ends in -<host>) is left alone; only a bare product gets the host appended.
         assert_eq!(c.browser_id_for(&format!("muse@edge-{host}")), Some(format!("edge-{host}")));
@@ -263,6 +324,24 @@ mod tests {
         assert_eq!(expand_browser_id(" edge-5 "), "edge-5");
         assert_eq!(site_slug("muse@helium-this-computer"), "muse-helium-this-computer");
         assert_eq!(site_slug("hark"), "hark");
+        // Case folds everywhere; empty names mean "unnamed", not browser "".
+        assert_eq!(expand_browser_id("Edge-Dell"), "edge-dell");
+        assert_eq!(expand_browser_id(" VIVALDI "), format!("vivaldi-{host}"));
+        let empty: Config = serde_yaml::from_str("defaultBrowser: '  '\ntabs:\n  muse: muse\n").unwrap();
+        assert_eq!(empty.browser_id_for("muse"), None);
+        assert_eq!(empty.browser_id_for("muse@"), None);
+        assert_eq!(c.browser_id_for("muse@Edge-5"), Some("edge-5".to_string()));
+        assert!(valid_browser_id("vivaldi-dell") && valid_browser_id("116.vivaldi"));
+        assert!(!valid_browser_id("") && !valid_browser_id("-x") && !valid_browser_id("a b") && !valid_browser_id("a/b"));
+        assert!(valid_family("muse") && valid_family("hark") && !valid_family("chatgpt"));
+        // Slug collisions get distinct deterministic ids; plain sites keep theirs.
+        let slugs = unique_site_slugs(["muse@a.b", "muse@a-b", "muse@a_b", "hark"].into_iter());
+        let ids: Vec<&str> = slugs.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 4, "{ids:?}");
+        assert_eq!(ids[3], "hark");
+        assert!(ids[..3].iter().all(|s| s.starts_with("muse-a-b-") && s.len() <= 64));
+        assert_eq!(slugs, unique_site_slugs(["muse@a.b", "muse@a-b", "muse@a_b", "hark"].into_iter()), "deterministic");
+        assert!(site_slug(&format!("muse@{}", "x".repeat(100))).len() <= 64);
     }
 
 
