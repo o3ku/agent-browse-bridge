@@ -249,6 +249,8 @@ class FakeAdapter {
     this.updateCalls = [];
     // Page-event observer injection (stage 4).
     this.injectCalls = []; // tabIds, in order
+    this.injectProbeFlags = []; // probe option per inject, in order
+    this.stopProbeCalls = [];
     this.stopCalls = [];
     this.stopGenerations = [];
     this.observerOps = []; // ['inject'|'stop', tabId] start order
@@ -317,8 +319,9 @@ class FakeAdapter {
     }
   }
   async restoreWindow() {}
-  async injectObserver(tabId, generation) {
+  async injectObserver(tabId, generation, opts = {}) {
     this.injectCalls.push(tabId);
+    this.injectProbeFlags.push(!!opts.probe);
     this.observerOps.push(['inject', tabId]);
     this.injectGenerations.push(generation);
     if (this.injectGate) await this.injectGate;
@@ -330,6 +333,9 @@ class FakeAdapter {
     this.observerOps.push(['stop', tabId]);
     if (this.stopGate) await this.stopGate;
     if (this.stopError) throw this.stopError;
+  }
+  async stopProbe(tabId) {
+    this.stopProbeCalls.push(tabId);
   }
   async executeScript(tabId, expression) {
     this.evalCalls.push([tabId, expression]);
@@ -3342,5 +3348,99 @@ await test('stress: old extension unknown method + eval error logs carry code/ms
   ext.connection.stop();
 });
 
+
+await test('api probe: skeleton only, no values, coalesce, stop restores', async () => {
+  const win = fakeWindow('https://muse.ai', '/thread/123e4567-e89b-12d3-a456-426614174000');
+  win.location.host = 'muse.ai';
+  win.location.href = 'https://muse.ai/thread/123e4567-e89b-12d3-a456-426614174000';
+  const secret = 's3cr3t-message-body';
+  const origFetch = async () => ({
+    status: 200,
+    headers: { get: (k) => (k === 'content-type' ? 'application/json' : null) },
+    clone() {
+      return { text: async () => JSON.stringify({ threads: [{ id: 'abc', title: secret }], total: 1 }) };
+    },
+  });
+  win.fetch = origFetch;
+  class FakeWS {
+    constructor(url) { this.url = url; this.listeners = {}; }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    send() {}
+  }
+  FakeWS.OPEN = 1;
+  win.WebSocket = FakeWS;
+  const sandbox = { window: win, location: win.location, URL, Date, JSON, Map, Set };
+  win.__abPageGeneration = 'gen-1';
+  loadPageScript('api-probe.js', sandbox);
+  const lines = () => win.posts.filter(([d]) => d.__abApiProbe === 1).map(([d]) => d.line);
+  assert.ok(lines()[0].includes('probe on muse.ai/thread/:id'), lines().join(' | '));
+
+  const res = await win.fetch(
+    'https://muse.ai/api/threads/123e4567-e89b-12d3-a456-426614174000/messages?token=abc&limit=5',
+    { method: 'POST', body: JSON.stringify({ content: secret }) });
+  assert.equal(res.status, 200, 'original response passes through');
+  await flush();
+  const fetchLine = lines().find((l) => l.startsWith('fetch POST'));
+  assert.ok(fetchLine.includes('muse.ai/api/threads/:id/messages?token&limit'), fetchLine);
+  assert.ok(fetchLine.includes('-> 200'), fetchLine);
+  assert.ok(fetchLine.includes('req={content:string(19)}'), fetchLine);
+  assert.ok(fetchLine.includes('res={threads:array(1)[{id:string(3),title:string(19)}],total:number}'), fetchLine);
+  assert.ok(!lines().join(' ').includes(secret), 'no body values in probe lines');
+  assert.ok(!lines().join(' ').includes('426614174000'), 'no ids in probe lines');
+
+  // Repeat shape within the coalesce window is suppressed.
+  await win.fetch('https://muse.ai/api/threads/123e4567-e89b-12d3-a456-426614174000/messages?token=abc&limit=5',
+    { method: 'POST', body: JSON.stringify({ content: secret }) });
+  await flush();
+  assert.equal(lines().filter((l) => l.startsWith('fetch POST')).length, 1, 'coalesced');
+
+  // WebSocket open/message/send shapes.
+  const ws = new win.WebSocket('wss://muse.ai/ws/chat?session=xyz');
+  ws.listeners.message({ data: JSON.stringify({ type: 'delta', text: secret }) });
+  ws.send(JSON.stringify({ type: 'ping' }));
+  assert.ok(lines().some((l) => l === 'ws open muse.ai/ws/chat?session'), lines().join(' | '));
+  assert.ok(lines().some((l) => l.includes('ws msg muse.ai/ws/chat?session {type:string(5),text:string(19)}')), lines().join(' | '));
+  assert.ok(lines().some((l) => l.includes('ws send muse.ai/ws/chat?session {type:string(4)}')), lines().join(' | '));
+  assert.ok(!lines().join(' ').includes(secret));
+
+  // Stop (matching generation) restores originals and goes silent.
+  win.dispatch('message', {
+    source: win, origin: 'https://muse.ai',
+    data: { __abApiProbeStop: 1, generation: 'gen-1' },
+  });
+  assert.equal(win.fetch, origFetch, 'fetch restored');
+  assert.equal(win.WebSocket, FakeWS, 'WebSocket restored');
+  const before = lines().length;
+  await win.fetch('https://muse.ai/api/x');
+  await flush();
+  assert.equal(lines().length, before, 'silent after stop');
+});
+
+await test('api probe toggle: claim-only lines, inject flag, stop on disable', async () => {
+  const adapter = new FakeAdapter([{ id: 41, url: 'https://muse.ai/', title: 'Muse' }]);
+  const logEvents = [];
+  const tabs = new TabManager(adapter, {
+    sendEvent: () => true,
+    logEvent: (level, category, message) => logEvents.push({ level, category, message }),
+  });
+  await tabs.claim({ site: 'muse', tabId: 41 });
+  await observerIdle(tabs);
+  assert.deepEqual(adapter.injectProbeFlags, [false], 'probe off by default');
+
+  // Lines dropped while disabled and from non-claim tabs.
+  assert.equal(await tabs.onApiProbe(41, 'fetch GET muse.ai/api/x -> 200'), false);
+  await tabs.setProbeEnabled(true);
+  await observerIdle(tabs);
+  assert.equal(adapter.injectProbeFlags.at(-1), true, 'enabling reinjects with probe');
+  assert.equal(await tabs.onApiProbe(99, 'fetch GET muse.ai/api/x -> 200'), false);
+  assert.equal(await tabs.onApiProbe(41, 'fetch GET muse.ai/api/x -> 200'), true);
+  assert.deepEqual(logEvents.at(-1),
+    { level: 'info', category: 'api', message: 'fetch GET muse.ai/api/x -> 200' });
+
+  await tabs.setProbeEnabled(false);
+  await observerIdle(tabs);
+  assert.deepEqual(adapter.stopProbeCalls, [41], 'disabling stops only the probe');
+  assert.equal(await tabs.onApiProbe(41, 'fetch GET muse.ai/api/y -> 200'), false);
+});
 
 console.log(`mock-hub: ${passed} test groups passed`);

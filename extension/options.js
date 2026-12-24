@@ -1,5 +1,5 @@
 import { hostOfHubUrl, hubUrlFromHostPort, parseHubUrl } from './src/protocol.js';
-import { LOG_PANEL_KEY, LOG_STORAGE_KEY, LogBook } from './src/logbook.js';
+import { API_PROBE_KEY, LOG_PANEL_KEY, LOG_STORAGE_KEY, LogBook } from './src/logbook.js';
 
 const hostInput = document.getElementById('host');
 const portInput = document.getElementById('port');
@@ -202,6 +202,23 @@ async function loadLogPanel() {
   await setLogPanelVisible(logToggle.checked);
 }
 
+// API probe toggle (default off; SW injects/stops the probe on change).
+const probeToggle = document.getElementById('probe-enabled');
+probeToggle.addEventListener('change', async () => {
+  await chrome.storage.local.set({ [API_PROBE_KEY]: probeToggle.checked });
+  if (probeToggle.checked && !logToggle.checked) {
+    // Show the log panel so [api] lines are visible as they arrive.
+    logToggle.checked = true;
+    await chrome.storage.local.set({ [LOG_PANEL_KEY]: true });
+    await setLogPanelVisible(true);
+  }
+});
+async function loadProbeToggle() {
+  const stored = await chrome.storage.local.get([API_PROBE_KEY]);
+  probeToggle.checked = !!stored[API_PROBE_KEY];
+}
+
 load();
 loadLogPanel();
+loadProbeToggle();
 setInterval(refreshStatus, 2000);

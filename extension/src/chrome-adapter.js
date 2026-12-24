@@ -201,7 +201,7 @@ export function createChromeAdapter() {
     // the observer. Failures (tab still loading, discarded, navigated
     // off-site) reject for tabs.js to log; the next commit/re-claim
     // retries.
-    async injectObserver(tabId, generation) {
+    async injectObserver(tabId, generation, { probe = false } = {}) {
       const seed = (world) => chrome.scripting.executeScript({
         target: { tabId },
         world,
@@ -217,10 +217,14 @@ export function createChromeAdapter() {
       await seed('ISOLATED');
       await injectFile('ISOLATED', 'src/page-bridge.js');
       await seed('MAIN');
+      // API probe first (when enabled): hook fetch/WS before the
+      // observer so the earliest page calls after commit are seen.
+      if (probe) await injectFile('MAIN', 'src/api-probe.js');
       await injectFile('MAIN', 'src/page-observer.js');
       for (const [world, key] of [
         ['ISOLATED', '__abPageBridge'],
         ['MAIN', '__abPageObserver'],
+        ...(probe ? [['MAIN', '__abApiProbe']] : []),
       ]) {
         const results = await chrome.scripting.executeScript({
           target: { tabId },
@@ -244,6 +248,10 @@ export function createChromeAdapter() {
     // that as already-stopped.
     async stopObserver(tabId, generation) {
       await chrome.tabs.sendMessage(tabId, { type: 'ab-observer-stop', generation });
+    },
+    // Probe toggle off: stop only the MAIN probe, observer keeps running.
+    async stopProbe(tabId, generation) {
+      await chrome.tabs.sendMessage(tabId, { type: 'ab-probe-stop', generation });
     },
     // chrome.debugger (protocol §6): attach is on-demand only, driven by
     // debugger.js; the adapter just forwards. sendCommand resolves with

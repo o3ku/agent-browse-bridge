@@ -5,7 +5,7 @@ import { HubConnection } from './connection.js';
 import { TabManager } from './tabs.js';
 import { createChromeAdapter } from './chrome-adapter.js';
 import { DEFAULT_HUB_URL, EXT_VERSION, detectBrowserKind, hostOfHubUrl } from './protocol.js';
-import { LOG_STORAGE_KEY, LogBook } from './logbook.js';
+import { API_PROBE_KEY, LOG_STORAGE_KEY, LogBook } from './logbook.js';
 
 // Diagnostic log panel (options page): always recording into a redacted
 // 200-entry ring; the options toggle only shows/hides it, so opening the
@@ -191,7 +191,17 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.hubUrl || changes.token || changes.browserId || changes.pairedHost || changes.paused || changes.pairRequested) {
     connection.restart().catch((e) => log(e.message));
   }
+  if (changes[API_PROBE_KEY]) {
+    tabs.setProbeEnabled(!!changes[API_PROBE_KEY].newValue)
+      .catch((e) => log(e.message));
+  }
 });
+
+// API probe toggle state at SW start (default off).
+chrome.storage.local.get([API_PROBE_KEY]).then((stored) => {
+  if (stored[API_PROBE_KEY]) return tabs.setProbeEnabled(true);
+  return null;
+}).catch(() => {});
 
 // Page-event bridge (ISOLATED world, claim tab only) + options page.
 // The sender tab id is authoritative; TabManager re-checks it against the
@@ -207,6 +217,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'ab-page-event') {
     if (sender.tab?.id != null) {
       tabs.onPageEvent(sender.tab.id, message.kind).catch((e) => log(e.message));
+    }
+    return false;
+  }
+  if (message?.type === 'ab-api-probe') {
+    if (sender.tab?.id != null) {
+      tabs.onApiProbe(sender.tab.id, message.line).catch(() => {});
     }
     return false;
   }

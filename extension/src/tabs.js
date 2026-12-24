@@ -12,7 +12,8 @@
 //   executeScript(tabId, expression) -> {value, via} (MAIN world, promise
 //     awaited; page errors throw ExtError('eval_error') with .via)
 //   waitNavigation(tabId, timeoutMs) -> committed url | null (soft timeout)
-//   injectObserver(tabId, generation) / stopObserver(tabId) // observer (§5)
+//   injectObserver(tabId, generation, {probe}) / stopObserver(tabId)
+//   stopProbe(tabId, generation) // API probe toggle off (observer stays)
 //   sessionGet(key) / sessionSet(key, value)   // chrome.storage.session
 //   debuggerAttach(tabId) / debuggerDetach(tabId)
 //   debuggerSend(tabId, method, params) -> CDP result (debugger.js)
@@ -56,6 +57,10 @@ export class TabManager {
     this.observerGeneration = opts.observerGeneration
       || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     this.observerQueues = new Map(); // tabId -> tail promise (inject/stop serialisation)
+    // API observation probe (diagnostic, options toggle, default off):
+    // injected with the observer into claim tabs only while enabled.
+    this.probeEnabled = !!opts.probeEnabled;
+    this.probeGate = { windowStart: 0, count: 0 }; // SW-side flood cap
     this.pageEventGates = new Map(); // tabId -> {lastAt, pendingKind, timer}
     this.debugger = new DebuggerSessions(adapter, {
       sendEvent: this.sendEvent,
@@ -208,7 +213,8 @@ export class TabManager {
       }
       if (!force && url && this.observerTabs.get(tabId) === url) return true;
       try {
-        await this.adapter.injectObserver(tabId, this.observerGeneration);
+        await this.adapter.injectObserver(tabId, this.observerGeneration,
+          { probe: this.probeEnabled });
       } catch (e) {
         // Delete any previous record: a failed (forced) re-injection
         // must not leave status reporting the observer installed, and
@@ -235,6 +241,51 @@ export class TabManager {
         // which means the observer is gone too.
       }
     });
+  }
+
+  // API probe toggle (background glue, storage.local apiProbeEnabled).
+  // Enabling force-reinjects into current claim tabs so observation
+  // starts immediately (a page reload additionally captures the
+  // initial-load calls); disabling stops only the probe. Serialised
+  // on the same per-tab queue as observer inject/stop.
+  async setProbeEnabled(enabled) {
+    const next = !!enabled;
+    if (next === this.probeEnabled) return;
+    this.probeEnabled = next;
+    await this.loadState();
+    const tabIds = [...new Set(this.claims.values())];
+    if (next) {
+      for (const tabId of tabIds) {
+        this.observerInBackground(this.ensureObserver(tabId, this.observerTabs.get(tabId) || '', { force: true }));
+      }
+    } else {
+      for (const tabId of tabIds) {
+        this.observerInBackground(this.enqueueObserver(tabId, async () => {
+          try {
+            await this.adapter.stopProbe?.(tabId, this.observerGeneration);
+          } catch { /* no bridge: probe already gone with the document */ }
+        }));
+      }
+    }
+  }
+
+  // Bridge -> SW probe line. Only while enabled and only from a claim
+  // tab; structure-only text (api-probe.js), logbook redaction runs in
+  // logEvent. Flood cap: a page forging postMessages (or a chatty WS)
+  // must not evict the whole diagnostic ring — 120 lines/minute max,
+  // the probe itself already coalesces repeat shapes.
+  async onApiProbe(tabId, line) {
+    if (!this.probeEnabled || typeof line !== 'string' || !line) return false;
+    const now = this.now();
+    if (now - this.probeGate.windowStart >= 60_000) {
+      this.probeGate = { windowStart: now, count: 0 };
+    }
+    if (this.probeGate.count >= 120) return false;
+    this.probeGate.count += 1;
+    await this.loadState();
+    if (![...this.claims.values()].includes(tabId)) return false;
+    if (this.logEvent) this.logEvent('info', 'api', line.slice(0, 500));
+    return true;
   }
 
   // Tab closing/gone: no stop message to send, but the record delete

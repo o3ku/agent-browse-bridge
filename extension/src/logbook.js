@@ -20,6 +20,10 @@ export const LOG_STORAGE_KEY = 'abLogEntries';
 // Options-page panel visibility preference (storage.local; the toggle
 // controls display only, never whether recording happens).
 export const LOG_PANEL_KEY = 'logPanelEnabled';
+// API observation probe toggle (storage.local, default off). Unlike the
+// panel toggle this controls recording itself: off = no probe injected,
+// no [api] lines. See src/api-probe.js for the privacy contract.
+export const API_PROBE_KEY = 'apiProbeEnabled';
 
 const LEVELS = new Set(['info', 'warn', 'error']);
 const MAX_MESSAGE_CHARS = 500;

@@ -20,6 +20,14 @@ hark.com 标签页。通信合同见 [docs/ext-protocol.md](../docs/ext-protocol
 令牌脱敏、storage.session 持久化，浏览器关闭后清空），可复制/清空；
 日志一直在后台记录，开关只控制显示。
 
+选项页另有「接口观测探针」开关（默认关）：开启后向 claim tab 注入
+`src/api-probe.js`（MAIN world hook fetch/XHR/WebSocket/EventSource），
+把接口形态以 `[api]` 行记入诊断日志——URL 路径（id 段折叠为 `:id`、
+查询只记参数名）、方法、状态、JSON 结构骨架（键名/类型/字符串长度），
+不记正文、token、cookie（不读 headers）。用于评估网络接口能否替代
+DOM 抓取；开启后刷新 muse/hark 页面可抓初始请求，关闭即停探针并恢复
+页面原函数。
+
 扩展 ID 由 manifest 固定 `key` 决定（`oioobjpeceegppmpkkbgbhipgfhcaiip`），
 换目录重装不丢配对；hub 按该 ID 严校验升级请求的 Origin。令牌被吊销后
 重新配对需在选项页手动点「配对/连接」；选项页可断开/重新配对。

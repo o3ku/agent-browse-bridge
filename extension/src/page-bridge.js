@@ -70,6 +70,10 @@
     try { chrome.runtime.onMessage.removeListener(onRuntime); } catch { /* context gone */ }
     if (opts.forwardStop !== false) {
       window.postMessage(
+        { __abApiProbeStop: 1, generation: state.generation },
+        location.origin,
+      );
+      window.postMessage(
         { __abPageObserverStop: 1, generation: state.generation },
         location.origin,
       );
@@ -81,6 +85,19 @@
     if (state.stopped || window[KEY] !== state) return;
     if (event.source !== window || event.origin !== location.origin) return;
     const data = event.data;
+    // API probe lines (api-probe.js, diagnostic only): structure-only
+    // text, length-capped here; the SW re-checks claim + toggle and
+    // logbook redaction runs before storage.
+    if (data && data.__abApiProbe === 1 && typeof data.line === 'string') {
+      try {
+        const sent = chrome.runtime.sendMessage(
+          { type: 'ab-api-probe', line: data.line.slice(0, 600) });
+        if (sent && typeof sent.catch === 'function') sent.catch(() => {});
+      } catch {
+        stop(); // extension context invalidated
+      }
+      return;
+    }
     if (!data || data.__abPageEvent !== 1 || !KINDS.has(data.kind)) return;
     try {
       const sent = chrome.runtime.sendMessage({ type: 'ab-page-event', kind: data.kind });
@@ -92,7 +109,17 @@
   };
 
   const onRuntime = (message) => {
-    if (!message || message.type !== 'ab-observer-stop') return;
+    if (!message) return;
+    // Probe toggle off: stop only the MAIN probe, bridge/observer stay.
+    if (message.type === 'ab-probe-stop') {
+      if (state.generation && message.generation !== state.generation) return;
+      window.postMessage(
+        { __abApiProbeStop: 1, generation: state.generation },
+        location.origin,
+      );
+      return;
+    }
+    if (message.type !== 'ab-observer-stop') return;
     // Generation validation: only the SW generation that installed this
     // bridge may stop it (see header). Missing/mismatched tags are stale.
     if (state.generation && message.generation !== state.generation) return;
