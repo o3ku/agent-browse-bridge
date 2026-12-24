@@ -558,6 +558,9 @@ impl ExtRegistry {
         if old == new { return Ok(json!({ "ok": true, "browser": new, "restartNeeded": false })); }
         let _g = self.register_lock.lock().await;
         let before = self.tokens.lock().clone();
+        if before.iter().filter(|t| t.browser.as_deref() == Some(old.as_str())).count() > 1 {
+            return Err((StatusCode::CONFLICT, format!("多个令牌绑定节点 {old}，先吊销多余令牌再改名")));
+        }
         let Some(tok) = before.iter().find(|t| t.browser.as_deref() == Some(old.as_str())).cloned() else {
             return Err((StatusCode::NOT_FOUND, format!("节点 {old} 不存在（未配对）")));
         };
@@ -569,7 +572,7 @@ impl ExtRegistry {
         {
             let mut ts = self.tokens.lock();
             let t = ts.iter_mut().find(|t| t.id == tok.id).unwrap();
-            t.label = new.clone(); t.browser = Some(new.clone()); t.prev_browser = Some(old.clone());
+            if t.label == old { t.label = new.clone(); } t.browser = Some(new.clone()); t.prev_browser = Some(old.clone());
         }
         if let Err(e) = self.persist_op(PersistOp::Rename { old: old.clone(), new: new.clone() }) {
             *self.tokens.lock() = before;
@@ -1126,7 +1129,12 @@ impl ExtRegistry {
         for b in self.conns.lock().keys() { if !v.contains(b) { v.push(b.clone()); } }
         v.sort(); v.dedup(); v
     }
-    pub fn conn(&self, browser: &str) -> Option<Arc<Conn>> { self.conns.lock().get(browser).cloned() }
+    pub fn conn(&self, browser: &str) -> Option<Arc<Conn>> {
+        if let Some(c) = self.conns.lock().get(browser) { return Some(c.clone()); }
+        // Rename alias: pre-restart adapters still route by the old name.
+        let new = self.tokens.lock().iter().find(|t| t.prev_browser.as_deref() == Some(browser)).and_then(|t| t.browser.clone())?;
+        self.conns.lock().get(&new).cloned()
+    }
     /// The browser whose connection lists or claims this tab id (for `close_tab`, which is addressed by tab).
     pub fn browser_for_tab(&self, tab_id: i64) -> Option<String> {
         // Tab ids are only unique within one browser: a claimed tab wins over a mere listing.
@@ -1725,7 +1733,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
     // The lock guards bookkeeping only; the refusal write happens after it is released, so a hello whose
     // socket never drains cannot hold the lock against other registrations or a revoke.
     let verdict = admit_hello(&registry, &browser, token, &ext_version, proto, peer.ip(), tx).await;
-    let (conn, newly_bound) = match verdict {
+    let (conn, newly_bound, persist_needed) = match verdict {
         Ok(v) => v,
         Err((code, message, close)) => {
             let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, refuse(&mut ws, code, &message, close)).await;
@@ -1744,7 +1752,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
         return;
     }
     // §2.5: the binding is kept once the hello succeeded (welcome delivered), not before.
-    if newly_bound { if let Err(e) = registry.persist() { (registry.log)(format!("ext: 令牌绑定保存失败：{e}")); } }
+    if persist_needed { if let Err(e) = registry.persist() { (registry.log)(format!("ext: 令牌绑定保存失败：{e}")); } }
     (registry.log)(format!("ext: 浏览器 {browser} 已握手（扩展 {ext_version}，协议 {proto}）"));
 
     // ---- reader + pinger loop ----
@@ -1791,7 +1799,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
 /// Validate the hello's token, bind it to this browser, supersede a same-token connection or refuse a
 /// different token, and register the new connection — all under the registry lock. The refusal (code,
 /// message, close code) is returned, never written to the socket here.
-async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ext_version: &str, proto: u64, peer_ip: IpAddr, tx: tokio::sync::mpsc::UnboundedSender<Out>) -> std::result::Result<(Arc<Conn>, bool), (&'static str, String, u16)> {
+async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ext_version: &str, proto: u64, peer_ip: IpAddr, tx: tokio::sync::mpsc::UnboundedSender<Out>) -> std::result::Result<(Arc<Conn>, bool, bool), (&'static str, String, u16)> {
     let _g = registry.register_lock.lock().await;
     let tok = match registry.find_token(token) {
         Some(t) => t,
@@ -1807,6 +1815,7 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
         (registry.log)(format!("ext: 令牌已绑定浏览器 {effective}，{browser} 被拒绝"));
         return Err(("unauthorized", "令牌已绑定另一个浏览器标签".to_string(), CLOSE_UNAUTHORIZED));
     }
+    let hello_name = browser;
     let browser = effective.as_str();
     match registry.conn(browser) {
         Some(old) if &*old.token_id == tok.id => {
@@ -1821,11 +1830,15 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
         }
         None => {}
     }
-    let mut newly_bound = registry.bind_token_in_memory(&tok.id, browser);
-    if tok.prev_browser.is_some() && tok.browser.as_deref() == Some(browser) {
-        // Extension learned the new name; alias no longer needed.
+    let newly_bound = registry.bind_token_in_memory(&tok.id, browser);
+    // Clear the rename alias only when the extension hellos with the NEW
+    // name (proof it stored it). An old-name hello keeps the alias, so a
+    // failed storage write / old extension can retry instead of being
+    // refused unauthorized and wiping its token.
+    let mut persist_needed = newly_bound;
+    if tok.prev_browser.is_some() && hello_name == browser {
         if let Some(t) = registry.tokens.lock().iter_mut().find(|t| t.id == tok.id) { t.prev_browser = None; }
-        newly_bound = true; // persist after welcome
+        persist_needed = true;
     }
     let conn = Arc::new(Conn {
         browser_id: browser.to_string().into(), token_id: tok.id.clone().into(), generation: registry.generation.fetch_add(1, Ordering::SeqCst), ext_version: ext_version.to_string().into(), proto_version: proto, connected_at: Instant::now(), peer_ip,
@@ -1833,7 +1846,7 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
         tabs: Arc::default(), claims: Arc::default(), claim_tab: Arc::default(), attached: Arc::default(), tabs_seen: Arc::default(), last_rx: Arc::new(Mutex::new(Instant::now())), opening: Arc::default(),
     });
     registry.register(&conn);
-    Ok((conn, newly_bound))
+    Ok((conn, newly_bound, persist_needed))
 }
 
 /// `(id, method, params)` of a well-formed first frame: the `hello` or `pair_request` request, id `x-0`.
@@ -2969,7 +2982,8 @@ mod ws_tests {
         ext.hello(&tok.key, json!(1)).await;
         let w = ext.recv().await;
         assert_eq!(w["ok"], true); assert_eq!(w["result"]["browserId"], "node-b");
-        assert!(reg.conn("node-b").is_some() && reg.conn("edge-x").is_none());
+        assert!(reg.conn("node-b").is_some());
+        assert!(reg.tokens()[0].prev_browser.is_some(), "alias kept until new-name hello");
         // Next hello with new name clears the alias.
         drop(ext); tokio::time::sleep(Duration::from_millis(100)).await;
         let (mut ext, _) = Ext::connect(addr, "node-b", &tok.key, Some(ORIGIN)).await.unwrap();

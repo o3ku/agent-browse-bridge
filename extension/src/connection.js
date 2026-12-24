@@ -396,7 +396,7 @@ export class HubConnection {
           id: 'x-0',
           method: 'hello',
           params: {
-            browserId: config.browserId,
+            browserId: (this.helloBrowserId = config.browserId),
             extVersion: EXT_VERSION,
             protoVersion: PROTO_VERSION,
             token: config.token,
@@ -682,9 +682,9 @@ export class HubConnection {
         : 20_000;
       // Node renamed on the hub: welcome carries the current name; sync
       // local storage so the next hello uses it (old name was an alias).
-      if (validBrowserId(this.welcome.browserId)) {
+      if (validBrowserId(this.welcome.browserId) && this.welcome.browserId !== this.helloBrowserId) {
         const renamed = this.welcome.browserId;
-        this.saveBrowserId(renamed).catch(() => {});
+        this.saveBrowserId(renamed).catch((e) => this.log(`节点名同步保存失败（下次连接重试）: ${e?.message || e}`));
       }
       this.attempt = 0;
       this.slowRetry = false;
