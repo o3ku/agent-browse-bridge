@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Regenerate hub/exe/tray + extension icon assets (AH merged-stroke mark).
 
-Design (April, 2026-12-24): orange speech bubble, letters A and H share
-one vertical stroke ( /-|-| ): A's right leg is H's left stem, and the
-two letters occupy equal width cells either side of the shared stroke.
+Design (April, 2026-12-24): transparent background, pure orange AH,
+no speech bubble. A and H share one vertical stroke ( /-|-| ) and
+occupy equal width cells either side of the shared stroke.
 Draws with Pillow at 1024px, writes multi-size .ico + previews into
 rs/hub/assets/ and extension icons into extension/icons/:
     python scripts/make-icon.py
@@ -18,21 +18,15 @@ WHITE = (255, 255, 255, 255)
 im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 d = ImageDraw.Draw(im)
 
-# speech-bubble tail (solid, behind bubble body)
-d.polygon([(205, 660), (205, 945), (445, 660)], fill=ORANGE)
-# bubble body: orange outline, white interior
-d.rounded_rectangle([72, 140, 952, 730], radius=155, fill=ORANGE)
-d.rounded_rectangle([144, 212, 880, 658], radius=95, fill=WHITE)
-
-# AH glyphs, equal-width cells split by the shared stroke at x=512.
-# A cell centerlines 275..512, H cell 512..749 (both 237 wide).
-W = 86                      # stroke width
-TOP, BOT, MID = 302, 592, 447
+# AH glyphs on transparent background, equal-width cells split by the
+# shared stroke at x=512. A cell centerlines 172..512, H cell 512..852.
+W = 124                     # stroke width
+TOP, BOT, MID = 250, 774, 512
 SHARED = 512                # A right leg == H left stem
-A_FOOT = 275                # A left diagonal foot (centerline)
-H_RIGHT = 749               # H right stem (centerline)
+A_FOOT = 172                # A left diagonal foot (centerline)
+H_RIGHT = 852               # H right stem (centerline)
 # crossbar first (continuous through both letters), then stems/diagonal
-d.line([(394, MID), (H_RIGHT, MID)], fill=ORANGE, width=W)
+d.line([(342, MID), (H_RIGHT, MID)], fill=ORANGE, width=W)
 d.line([(SHARED, TOP), (A_FOOT, BOT)], fill=ORANGE, width=W)   # A diagonal
 d.line([(SHARED, TOP), (SHARED, BOT)], fill=ORANGE, width=W)   # shared stem
 d.line([(H_RIGHT, TOP), (H_RIGHT, BOT)], fill=ORANGE, width=W)  # H right stem

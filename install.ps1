@@ -140,7 +140,7 @@ if ($Driver -eq 'extension') {
   Say "skipping browse.exe and the Chrome Web Store extension: the hub drives the browser through its own extension."
   Say "1) unzip: the extension/ folder next to agent-bridge.exe"
   Say "2) Edge/Vivaldi: extensions page -> developer mode -> Load unpacked -> that folder"
-  Say "3) config.yaml: driver: extension  (+ defaultBrowser: <product>, e.g. vivaldi)"
+  Say "3) config.yaml: driver: extension (nodes appear only after extension pairing is confirmed in the console)"
   Say "4) the extension auto-connects and requests pairing: hub console main view top (or Settings -> 专用扩展),"
   Say "   confirm the pending card (node name defaults to <product>-<COMPUTERNAME lowercase>, e.g. vivaldi-$($env:COMPUTERNAME.ToLower()))"
   $browse = $null

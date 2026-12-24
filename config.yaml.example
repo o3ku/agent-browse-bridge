@@ -7,21 +7,20 @@
 relay: http://127.0.0.1:19988        # OpenCode Browse relay（默认 19988）
 # relayToken: <relay-token>          # 默认读 ~/.local/share/browse/relay-token
 group: hark-muse                     # Browse 标签页分组名
-# 无后缀站点所在的浏览器（不填 = relay 默认浏览器；双浏览器机器请显式写，如 edge）
-defaultBrowser: edge
+# 无默认节点：节点只由扩展发起配对、hub 控制台确认产生；无扩展接入时站点为空。
 # 额外浏览器只需在 tabs 里写 站点@浏览器（如 muse@helium-this-computer），浏览器自己开着并配对扩展即可，
 # 没有单独的 browsers: 段。Firefox（BiDi 路线）已退役，只支持 Chromium 系浏览器 + Browse 扩展。
 # 页面驱动（issue #4）：默认 browse = Browse relay + 商店里的 Browse 扩展；extension = hub 自带的专用扩展
 # （extension/，load-unpacked），经 ws://127.0.0.1:<port>/api/ext 直连 hub：装好自动请求配对，控制台
-# 主界面顶部（或设置「专用扩展」）确认后 hub 下发令牌并写进下面的 extension: 段（每浏览器一把，绑定节点名，可吊销）。
+# 主界面顶部（或设置「站点」）确认后 hub 下发令牌并写进下面的 extension: 段（每浏览器一把，绑定节点名，可吊销）。
 # 节点名默认 <浏览器>-<本机名>（如 vivaldi-dell），确认时可改；tabs 后缀写完整节点名原样路由
 # （如 muse@edge-5、muse@c），只有裸产品名展开为本机 <产品>-<机器名>。裸产品名白名单：
-# edge/chrome/chromium/vivaldi/helium/brave/opera/arc（含 defaultBrowser）；不在表里的裸名
+# edge/chrome/chromium/vivaldi/helium/brave/opera/arc；不在表里的裸名
 # （如 firefox、msedge）按完整节点名原样路由，不再展开。
 # 单 hub 跨机：其它机器只装扩展、options 页填能连通本 hub 的地址（局域网/虚拟网卡 IP 或主机名）（本机需 web.host: 0.0.0.0 + 防火墙），
 # 不必每台跑 hub；跨机上传走分块内容传输，本机浏览器仍走路径直传。
 # driver 不写 = 自动：有已配对扩展时用 extension，没有时用 browse；确认配对会自动补
-# muse@<节点名>/hark@<节点名> 站点（已有站点经 defaultBrowser/后缀展开已覆盖则不重复补）
+# muse@<节点名>/hark@<节点名> 站点（已有同节点站点则不重复补）
 # 并写入 driver: extension，重启 hub 后生效（控制台会先询问、查忙碌）。显式 driver: browse
 # 则配对不补站点不改 driver。吊销最后一个浏览器会移除自动站点并删掉 driver 回到 Browse。
 # driver: extension
@@ -30,7 +29,7 @@ defaultBrowser: edge
 #     - { id: <id>, label: vivaldi, key: <64位hex>, createdAt: <ms>, browser: vivaldi-dell }
 #   autoTabs: [muse@vivaldi-dell, hark@vivaldi-dell]   # 配对自动补的站点（回滚/吊销时只删这些）
 #   autoDriver: true                                  # driver 是配对自动写入的
-tabs: {}                             # 留空即可：配对扩展时自动补 muse@<节点名>/hark@<节点名>。手写键 = 站点名（可带 @浏览器后缀）；裸 muse/hark + defaultBrowser 会展开为本机浏览器站点，未配对时是幽灵站点
+tabs: {}                             # 留空即可：配对扩展时自动补 muse@<节点名>/hark@<节点名>。手写键 = 站点名（可带 @浏览器后缀）
 tracker:
   pollMs: 1000                       # 等待回复轮询间隔（1s 一轮 + quietPolls=2，完成判定约 2s 静默；eval 为本机 JS，不耗 agent 额度）
   quietPolls: 2                      # 连续 N 次"长度不变且未在生成"判定完成

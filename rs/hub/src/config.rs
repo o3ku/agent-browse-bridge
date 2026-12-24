@@ -107,6 +107,11 @@ pub struct ExtTokenCfg {
     /// The node name (e.g. `vivaldi-dell`) this token is bound to: set at pair approval (or on first hello
     /// for tokens from the old pairing-link flow) and enforced from then on (protocol §2.5).
     pub browser: Option<String>,
+    /// Previous node name after a console rename: hello with the old name
+    /// is accepted once (registered under the new name, welcome carries it
+    /// so the extension updates its storage), then cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_browser: Option<String>,
 }
 
 /// Bare browser product names that mean "this machine's <product>" and expand to `<product>-<machine>`

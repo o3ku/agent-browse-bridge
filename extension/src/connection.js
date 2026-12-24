@@ -65,6 +65,7 @@ export class HubConnection {
   constructor(opts) {
     this.getConfig = opts.getConfig;
     this.savePairing = opts.savePairing || (async () => {});
+    this.saveBrowserId = opts.saveBrowserId || (async () => {});
     this.savePairRequestId = opts.savePairRequestId || (async () => {});
     this.clearPairing = opts.clearPairing || (async () => {});
     this.loadRetryState = opts.loadRetryState || (async () => null);
@@ -679,6 +680,12 @@ export class HubConnection {
       this.pingIntervalMs = Number.isFinite(ping) && ping >= 1000
         ? Math.min(ping, MAX_PING_INTERVAL_MS)
         : 20_000;
+      // Node renamed on the hub: welcome carries the current name; sync
+      // local storage so the next hello uses it (old name was an alias).
+      if (validBrowserId(this.welcome.browserId)) {
+        const renamed = this.welcome.browserId;
+        this.saveBrowserId(renamed).catch(() => {});
+      }
       this.attempt = 0;
       this.slowRetry = false;
       this.clearRetryWait();

@@ -172,6 +172,7 @@ class MockHub {
         hubVersion: '0.3.66',
         protoVersion: this.welcomeProtoVersion,
         pingIntervalMs: this.pingIntervalMs,
+        browserId: this.welcomeBrowserId || browserId,
         sites: this.sites,
         claims: [],
         policy: this.policy,
@@ -468,6 +469,7 @@ function makeExtension({ hub, adapter, config, timers, now, logs, logEvents, ret
       if (hubUrl) config.hubUrl = hubUrl;
       config.pairedHost = pairedHost;
     },
+    saveBrowserId: async (browserId) => { config.browserId = browserId; },
     clearPairing: async () => {
       config.token = null;
       config.browserId = null;
@@ -3132,6 +3134,18 @@ await test('log panel collection: connection state, dispatch errors, attach/deta
   assert.ok(pair.some((m) => m.includes('配对成功：节点 edge-dell')), pair.join(' | '));
   assert.ok(!JSON.stringify(pairEvents).includes(token), 'token never reaches the log');
   ext2.connection.stop();
+});
+
+await test('welcome.browserId syncs renamed node into storage', async () => {
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['b'.repeat(64)]: 'old-node' } });
+  hub.welcomeBrowserId = 'new-node';
+  const config = { hubUrl: 'ws://127.0.0.1:3220/api/ext', token: 'b'.repeat(64), browserId: 'old-node', browserKind: 'vivaldi' };
+  const { connection } = makeExtension({ hub, adapter: new FakeAdapter(), timers, config });
+  await connection.ensureConnected();
+  await flush();
+  assert.equal(config.browserId, 'new-node');
+  connection.stop();
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

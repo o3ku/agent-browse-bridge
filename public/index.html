@@ -832,7 +832,7 @@
 <div id="notices" role="status"></div>
 <header>
   <button class="icon" id="toggleList" title="隐藏会话列表（Ctrl+\）" aria-label="显示/隐藏会话列表"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
-  <button id="logoBtn" title="agent-bridge · 返回会话概览" aria-label="返回会话概览"><svg class="brand" viewBox="0 0 32 32" aria-hidden="true"><path fill="#f37a1f" d="M6.4 20.6v8.9l7.5-8.9z"/><rect x="2.2" y="4.4" width="27.6" height="18.5" rx="4.9" fill="#fff" stroke="#f37a1f" stroke-width="2.3"/><path stroke="#f37a1f" stroke-width="2.7" d="M16 9.4 8.6 18.5M16 9.4v9.1M23.4 9.4v9.1M12.3 14h11.1"/></svg></button>
+  <button id="logoBtn" title="agent-bridge · 返回会话概览" aria-label="返回会话概览"><svg class="brand" viewBox="0 0 32 32" aria-hidden="true"><path stroke="#f37a1f" stroke-width="3.9" fill="none" d="M16 7.8 5.4 24.2M16 7.8v16.4M26.6 7.8v16.4M10.7 16h15.9"/><circle cx="16" cy="7.8" r="1.95" fill="#f37a1f"/></svg></button>
   <div class="tools">
     <button id="statusBtn" title="连接状态" aria-haspopup="menu" aria-expanded="false"><span class="dot" id="hdot"></span><span id="runtime">连接中</span><span id="verDot" hidden title="有新版本"></span></button>
     <button class="icon" id="diagBtn" title="诊断" aria-label="诊断" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg></button>
@@ -926,16 +926,15 @@
         <span class="hint" id="cfgmsg"></span>
       </div>
       <h3>站点</h3>
+      <div id="sitePending" data-pairbox="sites"></div>
       <div id="siteList"><p class="hint">读取中…</p></div>
       <p class="hint cfgpathline">配置文件 <code id="cfgpath"></code></p>
     </div>
     <div class="setsec" id="set-ext">
       <h2>专用扩展</h2>
-      <p class="hint">浏览器「加载已解压的扩展」选 <code>extension/</code> 后自动请求配对，下方确认（节点名可改，如 <code>edge-&lt;机器名&gt;</code>；跨机引用用 <code>muse@&lt;节点名&gt;</code>）；确认后自动补站点并切 <code>driver: extension</code>，重启生效（显式 <code>driver: browse</code> 除外）。</p>
-      <div id="extGuide"></div>
-      <div id="extPending" data-pairbox="set"></div><div id="extPairMsg"></div>
+      <p class="hint">浏览器「加载已解压的扩展」选 <code>extension/</code> 后自动请求配对，在主界面顶部或「连接与端口 → 站点」确认。</p>
+      <div id="extPairMsg"></div>
       <div id="extBrowsers"></div>
-      <div id="extTokens"></div>
     </div>
     <div class="setsec" id="set-about">
       <h2>关于与更新</h2>
@@ -1167,12 +1166,12 @@
       return { kind: 'busy', label: (text || (thinking ? '思考中' : '工作中')) + stale, short: thinking ? '思考中' : '工作中' };
     }
     const live = siteLive(site);
-    if (live === false) return { kind: 'offline', label: '页面离线（该站点浏览器未连接）' + stale, short: '离线' };
+    if (live === false) return { kind: 'offline', label: '离线' + stale, short: '离线' };
     if (live === true || act) return { kind: 'idle', label: '空闲' + stale, short: '空闲' };
     const tl = taskLists[site];
     if (tl && !tl.error && ((tl.tasks || []).length || !tl.loading)) return { kind: 'idle', label: '空闲' + stale, short: '空闲' };
-    if (!status || !status.relay?.connected) return { kind: 'offline', label: '页面离线' + stale, short: '离线' };
-    return { kind: 'offline', label: '页面离线（无活动数据）' + stale, short: '离线' };
+    if (!status || !status.relay?.connected) return { kind: 'offline', label: '离线' + stale, short: '离线' };
+    return { kind: 'offline', label: '离线' + stale, short: '离线' };
   }
   // How long the selected site has been in its current state (local clock, reset on change).
   let agentSince = { key: '', at: Date.now() };
@@ -1324,7 +1323,7 @@
   renderChatTabs();
   let listVersion = 0;
   let tasksFails = 0, tasksTimer = 0;
-  const NO_SITES_HINT = '暂无站点：配对专用扩展（设置 → 专用扩展），或在 config.yaml 的 tabs 里配置站点后重启 hub';
+  const NO_SITES_HINT = '暂无节点：在浏览器加载专用扩展后，它会发起配对，在此确认即可';
   // Low-frequency refresh (60 s) so new/renamed chats appear without a manual reload; failures retry
   // with backoff (5 s doubling to 60 s) instead of waiting for the next minute tick.
   function scheduleTasks(delay) {
@@ -2252,7 +2251,7 @@
     clearTimeout(pairMsgTimer);
     pairMsgTimer = setTimeout(renderPairMsg, PAIR_MSG_MAIN_MS + 100); // expire it off the main bar
   }
-  const pairCardHtml = (p) => `<div class="pairrow"><span class="dot err"></span><b>${esc(p.browserKind || 'unknown')} 浏览器请求配对</b><span class="hint">扩展 ${esc(p.extVersion || '?')} · 连接来源 ${esc(p.sourceIp || '?')}（虚拟网卡/NAT 时为转发地址） · ${p.createdAt ? hm(p.createdAt) : ''} · ${p.live === false ? '连接已断，等扩展重连（确认会等它回来）' : '已连接，等待确认'}</span><input type="text" value="${esc(p.suggestedName || '')}" data-pairname="${esc(p.id)}" aria-label="节点名" autocomplete="off" spellcheck="false" ${pairBusy.has(p.id) ? 'disabled' : ''}><button class="primary sm" data-approvepair="${esc(p.id)}" data-pairreq="${esc(p.requestId || '')}" ${pairBusy.has(p.id) ? 'disabled' : ''}>${pairBusy.has(p.id) ? '处理中…' : '确认配对'}</button><button class="ghost sm" data-rejectpair="${esc(p.id)}" ${pairBusy.has(p.id) ? 'disabled' : ''}>拒绝</button></div>`;
+  const pairCardHtml = (p) => `<div class="pairrow"><span class="dot err"></span><b>${esc(p.browserKind || 'unknown')} 浏览器 · 未配对/未确认</b><span class="hint">扩展 ${esc(p.extVersion || '?')} · 连接来源 ${esc(p.sourceIp || '?')}（虚拟网卡/NAT 时为转发地址） · ${p.createdAt ? hm(p.createdAt) : ''} · ${p.live === false ? '连接已断，等扩展重连（确认会等它回来）' : '已连接，等待确认'}</span><input type="text" value="${esc(p.suggestedName || '')}" data-pairname="${esc(p.id)}" aria-label="节点名" autocomplete="off" spellcheck="false" ${pairBusy.has(p.id) ? 'disabled' : ''}><button class="primary sm" data-approvepair="${esc(p.id)}" data-pairreq="${esc(p.requestId || '')}" ${pairBusy.has(p.id) ? 'disabled' : ''}>${pairBusy.has(p.id) ? '处理中…' : '确认配对'}</button><button class="ghost sm" data-rejectpair="${esc(p.id)}" ${pairBusy.has(p.id) ? 'disabled' : ''}>拒绝</button></div>`;
   // Render the pending cards into both boxes (main top bar + settings 专用扩展) plus the
   // pairing message: settings always, the main bar while it is fresh. Inputs are scoped by
   // their box (data-pairbox) so the two copies never fight over a half-typed node name;
@@ -2271,7 +2270,7 @@
       const msgRow = freshMsg ? `<div class="pairmsg" style="${extPairMsg.err ? 'color:var(--err)' : ''}"><span>${esc(extPairMsg.text)}</span><span class="hint">${hm(extPairMsg.at)}</span><button class="ghost sm" data-pairmsgclose>关闭</button></div>` : '';
       rewrote = setHtml(bar, bar.hidden ? '' : cards + msgRow) || rewrote;
     }
-    const setBox = $('#extPending');
+    const setBox = $('#sitePending');
     if (setBox) rewrote = setHtml(setBox, cards) || rewrote;
     if (rewrote) {
       document.querySelectorAll('[data-pairname]').forEach((i) => { if (typed.has(keyOf(i))) i.value = typed.get(keyOf(i)); });
@@ -2291,66 +2290,26 @@
   }
   function renderExt() {
     const box = $('#extBrowsers'); if (!box) return;
-    // Pending pair requests: the confirmation gate, rendered on the main bar and here
-    // (expiresInSec is deliberately not rendered — it would change every poll).
-    const pending = extInfo?.pendingPairs || [];
-    renderPairBoxes(pending);
+    // Pending (unpaired/unconfirmed) extensions render in the site list
+    // (and main pair bar), where they can be authorized/rejected.
+    renderPairBoxes(extInfo?.pendingPairs || []);
     const browsers = extInfo?.browsers || [];
     const conn = browsers.filter((b) => b.connected);
-    // Guide truth is site binding, not mere connection: a paired browser with no sites is awaiting a
-    // restart (or explicit browse), and a bound-but-offline browser is not "done" either.
-    const bound = browsers.filter((b) => (b.sites || []).length);
-    const boundConn = bound.filter((b) => b.connected);
-    const boundDown = bound.filter((b) => !b.connected);
-    const unboundConn = conn.filter((b) => !(b.sites || []).length);
     const cfgDriver = (extInfo?.configDriver || '').trim();
     const explicitDriver = cfgDriver && cfgDriver.toLowerCase() !== 'extension' ? cfgDriver : '';
-    const toks0 = extInfo?.tokens || [];
     const bundled = extInfo?.bundledExtVersion || '';
     const verCmp = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) { if ((x[i]||0) !== (y[i]||0)) return (x[i]||0) - (y[i]||0); } return 0; };
     const stale = bundled ? conn.filter((b) => b.extVersion && verCmp(b.extVersion, bundled) < 0) : [];
-    const step = (done, text) => `<div class="linkrow"><span>${done ? '✓' : '○'}</span><span class="${done ? 'hint' : ''}">${text}</span></div>`;
-    const guide3 = boundConn.length && !boundDown.length && !unboundConn.length
-      ? [true, '站点已绑定并连接：' + boundConn.map((b) => b.id).join('/')]
-      : boundConn.length && boundDown.length
-        ? [false, boundConn.map((b) => b.id).join('/') + ' 已连接，' + boundDown.map((b) => b.id).join('/') + ' 未连接（打开该浏览器）']
-        : boundConn.length && unboundConn.length
-          ? [false, boundConn.map((b) => b.id).join('/') + ' 已连接；' + unboundConn.map((b) => b.id).join('/') + ' 已配对，重启 hub 后绑定']
-          : unboundConn.length && explicitDriver
-          ? [false, '已配对 ' + unboundConn.map((b) => b.id).join('/') + '，但显式 driver: ' + explicitDriver + ' 未自动生成站点，仍走 Browse；改 driver 为 extension（或清空）并重启']
-          : unboundConn.length
-            ? [false, '已配对 ' + unboundConn.map((b) => b.id).join('/') + '，站点已写入，重启 hub 后出现在会话列表']
-            : boundDown.length
-              ? [false, '站点已绑定 ' + boundDown.map((b) => b.id).join('/') + '，浏览器未连接（打开浏览器自动连上）']
-              : pending.length
-                ? [false, explicitDriver ? '在下方确认配对（显式 driver: ' + explicitDriver + '，不自动生成站点）' : '在下方确认配对（自动生成站点，确认后询问重启）']
-                : toks0.length
-                  ? [false, '已配对，等待浏览器连接（打开浏览器；改过配置需重启 hub）']
-                  : [false, '确认配对后自动生成站点，重启后出现在会话列表'];
-    setHtml($('#extGuide'),
-      (extStale ? '<p class="hint" style="color:var(--warn)">扩展状态读取失败，显示旧数据，正在重试…</p>' : '') +
-      step(!!extInfo?.extensionPresent, '扩展目录就绪') +
-      step(conn.length > 0 || pending.length > 0 || toks0.length > 0, '加载扩展后自动请求配对') +
-      step(guide3[0], esc(guide3[1])) +
-      (stale.length ? `<div class="linkrow"><span class="dot err"></span><b>扩展版本旧</b><span class="hint">${esc(stale.map((b) => b.id + ' ' + b.extVersion).join('、'))}，hub 内置 ${esc(bundled)}；打开目录后在扩展页刷新</span><button class="ghost sm" id="extOpenDir">打开扩展目录</button></div>` : ''));
-    const rows = browsers.length ? browsers.map((b) => `<div class="linkrow"><span class="dot ${b.connected ? 'ok' : 'err'}"></span><b class="mono">${esc(b.id)}</b><span class="hint">${b.connected ? `扩展 ${esc(b.extVersion || '?')} · 协议 ${esc(String(b.protoVersion ?? '?'))} · ${ago(b.sinceSec || 0)}` : '未连接'} · 站点 ${esc((b.sites || []).join(', ') || '-')}${b.connected ? ` · ${Object.keys(b.claims || {}).length} 个 claim` : ''}</span></div>`).join('') : '<p class="hint">暂无已配对浏览器</p>';
     const dir = extInfo?.extensionDir || '';
-    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '' : '<span style="color:var(--err)">安装里没有 extension/，重跑 install.ps1 -Driver extension'}</span></span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button><button class="ghost sm" id="extOpenDir2">打开目录</button></div>` : '';
-    const runDriver = extInfo?.driver || status?.relay?.driver || '';
-    const driverNote = explicitDriver
-      ? `配置 <code>driver: ${esc(explicitDriver)}</code>（显式），仍走 Browse，配对不自动生成站点`
-      : cfgDriver.toLowerCase() === 'extension' && runDriver !== 'extension'
-        ? '配置 <code>driver: extension</code>，重启 hub 后生效（当前 Browse）'
-        : runDriver === 'extension' && cfgDriver.toLowerCase() !== 'extension'
-          ? '配置已回到 Browse，重启 hub 后生效（当前扩展）'
-          : runDriver === 'extension' ? '' : '当前 Browse，确认配对后自动切扩展（重启生效）';
-    setHtml(box, dirRow + rows + (driverNote ? `<p class="hint">${driverNote}</p>` : ''));
+    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '' : '<span style="color:var(--err)">安装里没有 extension/，重跑 install.ps1 -Driver extension</span>'}</span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button><button class="ghost sm" id="extOpenDir2">打开目录</button></div>` : '';
+    const notes = [
+      extStale ? '<p class="hint" style="color:var(--warn)">扩展状态读取失败，显示旧数据，正在重试…</p>' : '',
+      explicitDriver ? `<p class="hint">配置 <code>driver: ${esc(explicitDriver)}</code>（显式），仍走 Browse，配对不自动生成站点</p>` : '',
+      stale.length ? `<div class="linkrow"><span class="dot err"></span><b>扩展版本旧</b><span class="hint">${esc(stale.map((b) => b.id + ' ' + b.extVersion).join('、'))}，hub 内置 ${esc(bundled)}；打开目录后在扩展页刷新</span></div>` : '',
+    ].join('');
+    setHtml(box, dirRow + notes);
     const cb = $('#extCopyDir'); if (cb) cb.onclick = async () => { const ok = await copyText(dir); toast(ok ? '路径已复制' : '复制失败', ok ? undefined : 'error'); };
     const ob2 = $('#extOpenDir2'); if (ob2) ob2.onclick = async () => { try { await api('POST', '/api/ext/open-dir'); } catch (e) { toast('打开失败：' + e.message, 'error'); } };
-    const ob = $('#extOpenDir'); if (ob) ob.onclick = async () => { try { await api('POST', '/api/ext/open-dir'); } catch (e) { toast('打开失败：' + e.message, 'error'); } };
-    const toks = extInfo?.tokens || [];
-    setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser && k.browser !== k.label ? '已绑定 ' + esc(k.browser) : k.browser ? '已配对' : '未使用（旧配对链接令牌）'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">暂无</p>');
-    $('#extTokens').querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
   }
   let extSeq = 0, extInFlight = null, extFails = 0, extTimer = 0, extStale = false;
   function scheduleExt() {
@@ -2372,7 +2331,7 @@
         extInfo = info; extStale = false; extFails = 0;
         const fresh = (extInfo.pendingPairs || []).filter((p) => !extPendingSeen.has(p.id));
         extPendingSeen = new Set((extInfo.pendingPairs || []).map((p) => p.id));
-        if (fresh.length) toast(`${fresh[0].browserKind || ''} 浏览器请求配对（连接来源 ${fresh[0].sourceIp || '?'}），在主界面顶部确认（或设置 → 专用扩展）`);
+        if (fresh.length) toast(`${fresh[0].browserKind || ''} 浏览器请求配对（连接来源 ${fresh[0].sourceIp || '?'}），在主界面顶部或设置 → 站点确认`);
         renderExt(); renderSites();
       } catch (e) {
         if (seq !== extSeq) return;
@@ -2701,51 +2660,67 @@
   connect();
 
 
-  // ---- sites (settings): where each site comes from, and deleting ghost/default ones ----
-  // A bare `hark`/`muse` left in config tabs by the template keeps showing as a 默认 site even when
-  // only muse@<node> is wanted. Sites present in config tabs can be deleted here through the
-  // existing PUT /api/config (same masked-secret round trip as save()); a site the hub synthesises
-  // without a tabs entry cannot — that needs a hub-side delete/empty-tabs API.
+  // ---- sites (settings): nodes exist only via extension pairing ----
+  // Pending (unpaired/unconfirmed) extensions render above this list
+  // (#sitePending) with authorize/reject; paired nodes get rename/revoke.
   let siteBusy = false;
   function renderSites() {
     const box = $('#siteList'); if (!box) return;
     const tabs = (cfg && cfg.tabs && typeof cfg.tabs === 'object') ? cfg.tabs : null;
-    const auto = new Set((cfg && cfg.autoTabs) || []);
-    const defBrowser = cfg && typeof cfg.defaultBrowser === 'string' ? cfg.defaultBrowser : '';
+    const auto = new Set((cfg && cfg.extension && cfg.extension.autoTabs) || extInfo?.autoTabs || []);
+    const browsers = extInfo?.browsers || [];
+    const toks = extInfo?.tokens || [];
     const keys = [...new Set([...Object.keys(tabs || {}), ...allSiteKeys()])].sort(siteOrder);
-    if (!keys.length) { setHtml(box, '<p class="hint">' + esc(NO_SITES_HINT) + '</p>'); return; }
-    const sourceOf = (k) => {
-      if (!tabs || !(k in tabs)) return '不在 config tabs（hub 默认/模板生成，控制台删不了，需 hub 支持）';
-      if (auto.has(k)) return '配对自动生成（autoTabs）';
-      const b = splitSite(k).browser;
-      if (b) return 'config tabs（站点@浏览器 → ' + b + '）';
-      if (defBrowser) return 'config tabs + defaultBrowser: ' + defBrowser;
-      return 'config tabs（默认浏览器；模板遗留的幽灵站点可删除）';
-    };
-    const html = keys.map((k) => {
+    const nodeRows = browsers.map((b) => {
+      const tok = toks.find((k) => k.browser === b.id);
+      return '<div class="linkrow"><span class="dot ' + (b.connected ? 'ok' : 'err') + '"></span>'
+        + '<b class="mono">' + esc(b.id) + '</b>'
+        + '<span class="hint">' + (b.connected ? '已连接 · 扩展 ' + esc(b.extVersion || '?') : '已配对 · 未连接') + ' · 站点 ' + esc((b.sites || []).join(', ') || '-') + '</span>'
+        + '<button class="ghost sm" data-renamenode="' + esc(b.id) + '"' + (siteBusy ? ' disabled' : '') + '>改节点名</button>'
+        + (tok ? '<button class="ghost sm" data-revokeext="' + esc(tok.id) + '">吊销</button>' : '')
+        + '</div>';
+    }).join('');
+    if (!keys.length && !nodeRows) { setHtml(box, '<p class="hint">' + esc(NO_SITES_HINT) + '</p>'); return; }
+    const html = nodeRows + keys.map((k) => {
       const inCfg = !!(tabs && k in tabs);
       const ag = agentStateOf(k);
-      return '<div class="linkrow"><span class="adot ' + ag.kind + '"></span>'
-        + '<b class="mono">' + esc(k) + '</b><span>' + esc(siteName(k)) + '</span>'
-        + '<span class="hint">' + esc(sourceOf(k)) + ' · ' + esc(ag.short) + '</span>'
+      const src = auto.has(k) ? '配对自动生成' : inCfg ? 'config tabs' : '运行中站点';
+      return '<div class="linkrow" title="' + esc(k) + '"><span class="adot ' + ag.kind + '"></span>'
+        + '<span>' + esc(siteName(k)) + '</span>'
+        + '<span class="hint">' + esc(ag.short) + '</span>'
         + (inCfg ? '<button class="ghost sm" data-delsite="' + esc(k) + '"' + (siteBusy ? ' disabled' : '') + '>删除站点</button>' : '')
         + '</div>';
     }).join('');
     if (setHtml(box, html)) {
       box.querySelectorAll('[data-delsite]').forEach((b) => b.onclick = () => deleteSite(b.dataset.delsite));
+      box.querySelectorAll('[data-renamenode]').forEach((b) => b.onclick = () => renameNode(b.dataset.renamenode));
+      box.querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
     }
   }
+  function renameNode(old) {
+    askDialog({ title: '改节点名', text: '节点 ' + old + ' 的站点引用（muse@' + old + ' 等）会同步改名，重启 hub 后生效；扩展下次连接自动同步新名。', value: old, ok: '改名', onOk: async (v) => {
+      const name = String(v || '').trim().toLowerCase();
+      if (!name || name === old) return;
+      siteBusy = true; renderSites();
+      try {
+        const r = await api('POST', '/api/ext/nodes/rename', { browser: old, name });
+        toast('节点已改名：' + r.browser);
+        await loadExt(true);
+        try { const g = await api('GET', '/api/config'); cfg = g.config; renderForm(); } catch (_) {}
+        renderSites();
+        if (r.restartNeeded) await confirmRestart('节点已改名为 ' + r.browser + '，重启 hub 后站点列表更新。');
+      } catch (e) { toast('改名失败：' + e.message, 'error'); }
+      finally { siteBusy = false; renderSites(); }
+    } });
+  }
   async function deleteSite(site) {
-    if (siteBusy || !cfg || !cfg.tabs || !(site in cfg.tabs)) return;
-    if (!confirm('删除站点 ' + site + '（' + siteName(site) + '）？\n会从 config.yaml 的 tabs' + ((cfg.autoTabs || []).includes(site) ? ' 和 autoTabs' : '') + ' 移除，重启 hub 后从会话列表消失。浏览器里的页面不受影响。')) return;
+    if (siteBusy) return;
+    if (!confirm('删除站点 ' + site + '（' + siteName(site) + '）？\n重启 hub 后从会话列表消失。浏览器里的页面不受影响。')) return;
     siteBusy = true; renderSites();
     try {
-      const next = JSON.parse(JSON.stringify(cfg));
-      delete next.tabs[site];
-      if (Array.isArray(next.autoTabs)) next.autoTabs = next.autoTabs.filter((x) => x !== site);
-      await api('PUT', '/api/config', next);
-      try { const g = await api('GET', '/api/config'); cfg = g.config; } catch (_) { cfg = next; }
-      renderForm(); renderSites();
+      await api('POST', '/api/sites/remove', { site });
+      try { const g = await api('GET', '/api/config'); cfg = g.config; renderForm(); } catch (_) {}
+      renderSites();
       toast('已删除站点 ' + site);
       await confirmRestart('站点 ' + site + ' 已从配置删除，重启 hub 后生效。');
     } catch (e) { toast('删除站点失败：' + e.message, 'error'); }

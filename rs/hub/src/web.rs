@@ -304,6 +304,14 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
                 Err(e) => eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             });
         }
+        if method == Method::POST && path == "/api/ext/nodes/rename" {
+            let old = body["browser"].as_str().unwrap_or("");
+            let new = body["name"].as_str().unwrap_or("");
+            return Ok(match deps.ext.rename_node(old, new).await {
+                Ok(v) => jresp(StatusCode::OK, v),
+                Err((status, msg)) => eresp(status, &msg),
+            });
+        }
         return Ok(eresp(StatusCode::NOT_FOUND, "unknown /api/ext op"));
     }
 
@@ -972,7 +980,7 @@ mod tests {
                 {"id": "t2", "label": "revoked", "key": "cccc3333dddd4444", "createdAt": 2}]}
         });
         let live_ext = crate::config::ExtensionCfg {
-            tokens: vec![crate::config::ExtTokenCfg { id: "t1".into(), label: "live".into(), key: "aaaa1111bbbb2222".into(), created_at: 1, browser: Some("vivaldi-dell".into()) }],
+            tokens: vec![crate::config::ExtTokenCfg { id: "t1".into(), label: "live".into(), key: "aaaa1111bbbb2222".into(), created_at: 1, browser: Some("vivaldi-dell".into()), prev_browser: None }],
             auto_tabs: vec!["muse@vivaldi-dell".into()], auto_driver: true, local_browsers: vec![] };
         overlay_managed_sections(&mut incoming, live_ext);
         assert!(incoming.get("remoteAccess").is_none(), "removed section stripped, not resurrected");

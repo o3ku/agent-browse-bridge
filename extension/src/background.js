@@ -89,6 +89,7 @@ const connection = new HubConnection({
     });
   },
   savePairRequestId: async (pairRequestId) => { await chrome.storage.local.set({ pairRequestId }); },
+  saveBrowserId: async (browserId) => { await chrome.storage.local.set({ browserId }); },
   clearPairing: async () => {
     await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
   },

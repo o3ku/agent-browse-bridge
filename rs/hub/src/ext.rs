@@ -329,6 +329,8 @@ enum PersistOp {
     Rollback(Provision),
     /// Token revoked: drop that browser's auto tabs; the last browser also drops `driver: extension`.
     Revoke { browser: Option<String>, last: bool },
+    /// Node renamed in console: rewrite tabs keys/autoTabs/localBrowsers/defaultBrowser.
+    Rename { old: String, new: String },
 }
 
 pub struct ExtRegistry {
@@ -437,6 +439,14 @@ impl ExtRegistry {
                 (self.log)(format!("ext: 站点 {site} 的浏览器名 {} 不合法（只能 [a-z0-9._-] 且 ≤64），已忽略", sanitize_for_log(&b, 64)));
                 continue;
             }
+            // Node model: in extension mode a site exists only for a node
+            // that came in through extension-initiated pairing + hub
+            // confirmation (a bound token). Config alone never creates a
+            // node: bare template sites / defaultBrowser expansion to an
+            // unpaired browser are ghosts and register nowhere.
+            if cfg.driver_is_extension() && !self.tokens.lock().iter().any(|t| t.browser.as_deref() == Some(b.as_str())) {
+                continue;
+            }
             if sites.iter().any(|s| s.browser == b && s.family == family) {
                 (self.log)(format!("ext: 站点 {site} 与同浏览器 {b} 的另一个 {family} 站点重复：(browser, family) 只保留一个 claim，{site} 不走扩展"));
                 continue;
@@ -464,7 +474,7 @@ impl ExtRegistry {
     /// Test-only since auto-pairing: production tokens are minted by `approve_pair` only.
     #[cfg(test)]
     pub fn create_token(&self, label: &str) -> Result<ExtTokenCfg> {
-        let t = ExtTokenCfg { id: rand_hex(8), label: label.trim().to_string(), key: rand_hex(32), created_at: now_ms(), browser: None };
+        let t = ExtTokenCfg { id: rand_hex(8), label: label.trim().to_string(), key: rand_hex(32), created_at: now_ms(), browser: None, prev_browser: None };
         self.tokens.lock().push(t.clone());
         if let Err(e) = self.persist() { self.tokens.lock().retain(|x| x.id != t.id); return Err(e); }
         *self.status_cache.lock() = None;
@@ -529,6 +539,95 @@ impl ExtRegistry {
         *self.status_cache.lock() = None;
         (self.log)(format!("ext: 站点 {site} 已从 config.yaml 删除（重启 hub 后从控制台消失）"));
         Ok(json!({ "ok": true, "site": site, "removed": true, "restartNeeded": true, "sites": sites }))
+    }
+
+    /// Rename a paired node (console 站点列表). Token, tabs keys, autoTabs,
+    /// localBrowsers and defaultBrowser move together in one config write;
+    /// the old name stays as `prevBrowser` so the extension (online or
+    /// offline) syncs on its next hello via welcome.browserId. Sites are
+    /// built at startup, so restartNeeded is always true.
+    pub async fn rename_node(&self, old: &str, new: &str) -> std::result::Result<Value, (StatusCode, String)> {
+        let old = old.trim().to_ascii_lowercase();
+        let new = new.trim().to_ascii_lowercase();
+        if !valid_browser_id(&new) {
+            return Err((StatusCode::BAD_REQUEST, "节点名只能含字母、数字、.、_、- 且不超过 64 字符".to_string()));
+        }
+        if BROWSER_PRODUCTS.contains(&new.as_str()) || new.ends_with("-this-computer") {
+            return Err((StatusCode::BAD_REQUEST, format!("节点名 {new} 会被路由规则改写为本机浏览器名：请用完整节点名，如 {new}-<机器名>")));
+        }
+        if old == new { return Ok(json!({ "ok": true, "browser": new, "restartNeeded": false })); }
+        let _g = self.register_lock.lock().await;
+        let before = self.tokens.lock().clone();
+        let Some(tok) = before.iter().find(|t| t.browser.as_deref() == Some(old.as_str())).cloned() else {
+            return Err((StatusCode::NOT_FOUND, format!("节点 {old} 不存在（未配对）")));
+        };
+        if before.iter().any(|t| t.id != tok.id && (t.browser.as_deref() == Some(new.as_str()) || t.prev_browser.as_deref() == Some(new.as_str())))
+            || self.conns.lock().get(&new).is_some_and(|c| &*c.token_id != tok.id)
+            || self.pending_pairs.lock().iter().any(|p| p.suggested_name == new) {
+            return Err((StatusCode::CONFLICT, format!("节点名 {new} 已被占用")));
+        }
+        {
+            let mut ts = self.tokens.lock();
+            let t = ts.iter_mut().find(|t| t.id == tok.id).unwrap();
+            t.label = new.clone(); t.browser = Some(new.clone()); t.prev_browser = Some(old.clone());
+        }
+        if let Err(e) = self.persist_op(PersistOp::Rename { old: old.clone(), new: new.clone() }) {
+            *self.tokens.lock() = before;
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
+        // Online browser: close normally (not 4001 superseded / 4003
+        // unauthorized) so it reconnects at once, hellos with the old name,
+        // and learns the new one from welcome.browserId.
+        if let Some(c) = self.conns.lock().remove(&old) {
+            c.fail_all(ExtError::disconnected(&old));
+            c.close(1000, "node renamed");
+        }
+        // Claim/last-url bookkeeping follows the node.
+        if let Some(v) = self.last_urls.lock().remove(&old) { self.last_urls.lock().insert(new.clone(), v); }
+        for b in self.sites.lock().iter_mut() { if b.browser == old { b.browser = new.clone(); b.site = format!("{}@{}", b.family, new); } }
+        *self.status_cache.lock() = None;
+        (self.log)(format!("ext: 节点已改名 {old} -> {new}（重启 hub 后站点列表更新）"));
+        Ok(json!({ "ok": true, "browser": new, "oldBrowser": old, "restartNeeded": true }))
+    }
+
+    /// Startup migration: template ghost sites (bare muse/hark + a
+    /// defaultBrowser expanding to a never-paired browser) and the
+    /// defaultBrowser key itself are removed when extension mode is in
+    /// play. Bare sites whose browser IS paired convert to family@node.
+    /// Returns true when config.yaml changed (caller reloads config).
+    pub fn migrate_ghost_sites(&self, cfg: &Config, cfg_path: &std::path::Path) -> bool {
+        let paired: std::collections::HashSet<String> = cfg.extension.as_ref().map(|e| e.tokens.iter().filter_map(|t| t.browser.clone()).collect()).unwrap_or_default();
+        if !cfg.driver_is_extension() && paired.is_empty() { return false; }
+        let Ok(text) = std::fs::read_to_string(cfg_path) else { return false };
+        let Ok(mut root) = serde_yaml::from_str::<serde_yaml::Value>(&text) else { return false };
+        let Some(map) = root.as_mapping_mut() else { return false };
+        let default_browser = map.get("defaultBrowser").and_then(|d| d.as_str()).map(|d| expand_browser_id(d));
+        let mut changed = false;
+        if let Some(tabs) = map.get_mut("tabs").and_then(|t| t.as_mapping_mut()) {
+            let keys: Vec<String> = tabs.keys().filter_map(|k| k.as_str().map(String::from)).collect();
+            for k in keys {
+                let fam = types::family_of(&k).to_string();
+                if types::browser_of(&k).is_some() || !valid_family(&fam) { continue; }
+                let is_template = tabs.get(k.as_str()).and_then(|v| v.as_str()) == Some(fam.as_str());
+                if !is_template { continue; }
+                match &default_browser {
+                    Some(b) if paired.contains(b) => {
+                        let nk = format!("{fam}@{b}");
+                        if !tabs.contains_key(nk.as_str()) {
+                            let v = tabs.remove(k.as_str()).unwrap();
+                            tabs.insert(nk.into(), v); changed = true;
+                        } else { tabs.remove(k.as_str()); changed = true; }
+                    }
+                    _ => { tabs.remove(k.as_str()); changed = true; }
+                }
+            }
+        }
+        if map.remove("defaultBrowser").is_some() { changed = true; }
+        if !changed { return false; }
+        let tmp = cfg_path.with_extension("yaml.tmp-ext");
+        let ok = serde_yaml::to_string(&root).map(|y| std::fs::write(&tmp, y).and_then(|_| std::fs::rename(&tmp, cfg_path))).is_ok_and(|r| r.is_ok());
+        if ok { (self.log)("ext: 已迁移清理默认/幽灵站点（节点只由扩展配对产生）".to_string()); }
+        ok
     }
 
     // ---- auto-pairing (protocol §2.1): pending requests + console decision ----
@@ -680,7 +779,7 @@ impl ExtRegistry {
                 }
                 pairs.remove(pos)
             };
-            let tok = ExtTokenCfg { id: rand_hex(8), label: name.clone(), key: rand_hex(32), created_at: now_ms(), browser: Some(name.clone()) };
+            let tok = ExtTokenCfg { id: rand_hex(8), label: name.clone(), key: rand_hex(32), created_at: now_ms(), browser: Some(name.clone()), prev_browser: None };
             self.tokens.lock().push(tok.clone());
             let provision = match self.persist_op(PersistOp::Paired(name.clone())) { Ok(p) => p, Err(e) => {
                 self.tokens.lock().retain(|x| x.id != tok.id);
@@ -816,13 +915,14 @@ impl ExtRegistry {
     /// change the file does not have (callers restore the token list the same way).
     fn persist_op(&self, op: PersistOp) -> Result<Provision> {
         let _g = self.persist_lock.lock();
-        let snap = (self.auto_tabs.lock().clone(), *self.auto_driver.lock(), self.config_driver.lock().clone());
+        let snap = (self.auto_tabs.lock().clone(), *self.auto_driver.lock(), self.config_driver.lock().clone(), self.local_browsers.lock().clone());
         match self.persist_op_inner(op) {
             Ok(p) => Ok(p),
             Err(e) => {
                 *self.auto_tabs.lock() = snap.0;
                 *self.auto_driver.lock() = snap.1;
                 *self.config_driver.lock() = snap.2;
+                *self.local_browsers.lock() = snap.3;
                 Err(e)
             }
         }
@@ -963,6 +1063,41 @@ impl ExtRegistry {
                     }
                 }
             }
+            PersistOp::Rename { old, new } => {
+                let default_expanded = map.get("defaultBrowser").and_then(|d| d.as_str()).map(|d| expand_browser_id(d));
+                if let Some(tabs) = map.get_mut("tabs").and_then(|t| t.as_mapping_mut()) {
+                    let keys: Vec<String> = tabs.keys().filter_map(|k| k.as_str().map(String::from)).collect();
+                    for k in keys {
+                        let fam = types::family_of(&k).to_string();
+                        let hit = match types::browser_of(&k) {
+                            Some(b) => expand_browser_id(b) == *old,
+                            None => default_expanded.as_deref() == Some(old.as_str()),
+                        };
+                        if hit {
+                            let nk = format!("{fam}@{new}");
+                            if nk != k {
+                                if tabs.contains_key(nk.as_str()) { anyhow::bail!("站点 {nk} 已存在，改名会冲突"); }
+                                let v = tabs.remove(k.as_str()).unwrap_or_else(|| fam.clone().into());
+                                tabs.insert(nk.into(), v);
+                                out.changed = true;
+                            }
+                        }
+                    }
+                }
+                // defaultBrowser was a default-node mechanism; renaming its
+                // target converts bare sites above, so the key goes away.
+                if map.get("defaultBrowser").and_then(|d| d.as_str()).is_some_and(|d| expand_browser_id(d) == *old) {
+                    map.remove("defaultBrowser"); out.changed = true;
+                }
+                for t in self.auto_tabs.lock().iter_mut() {
+                    if types::browser_of(t).is_some_and(|b| expand_browser_id(b) == *old) {
+                        *t = format!("{}@{}", types::family_of(t), new); out.changed = true;
+                    }
+                }
+                for b in self.local_browsers.lock().iter_mut() {
+                    if expand_browser_id(b) == *old { *b = new.clone(); out.changed = true; }
+                }
+            }
         }
         let tokens = self.tokens.lock().clone();
         let auto_tabs = self.auto_tabs.lock().clone();
@@ -982,6 +1117,13 @@ impl ExtRegistry {
     pub fn sites(&self) -> Vec<SiteBinding> { self.sites.lock().clone() }
     pub fn browsers(&self) -> Vec<String> {
         let mut v: Vec<String> = self.sites.lock().iter().map(|s| s.browser.clone()).collect();
+        v.sort(); v.dedup(); v
+    }
+    /// Nodes that exist: paired (bound token) or live-connected only.
+    /// A browser named only by config tabs/defaultBrowser is not a node.
+    pub fn paired_browsers(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.tokens.lock().iter().filter_map(|t| t.browser.clone()).collect();
+        for b in self.conns.lock().keys() { if !v.contains(b) { v.push(b.clone()); } }
         v.sort(); v.dedup(); v
     }
     pub fn conn(&self, browser: &str) -> Option<Arc<Conn>> { self.conns.lock().get(browser).cloned() }
@@ -1009,7 +1151,7 @@ impl ExtRegistry {
         // All bound browsers (startup/ensure_relay semantics).
         let browsers = self.browsers();
         if browsers.is_empty() {
-            return Err(anyhow!("driver: extension 但 config.yaml 的 tabs 里没有站点能解析出浏览器：给站点加 defaultBrowser 或 站点@浏览器 后缀（扩展选项页的浏览器标签要与之相同）"));
+            return Err(anyhow!("暂无已配对节点：在浏览器里加载 extension/ 后它会自动请求配对，在 hub 控制台确认即可（节点只能由扩展发起、hub 确认产生）"));
         }
         let t0 = Instant::now();
         for b in &browsers {
@@ -1039,7 +1181,7 @@ impl ExtRegistry {
     }
     /// True when at least one browser is bound and every bound browser has a live connection.
     pub fn connected(&self) -> bool {
-        let b = self.browsers();
+        let b = self.paired_browsers();
         !b.is_empty() && b.iter().all(|x| self.conns.lock().contains_key(x))
     }
 
@@ -1309,13 +1451,9 @@ impl ExtRegistry {
 
     fn status_locked(&self, with_tokens: bool) -> Value {
         let sites = self.sites.lock().clone();
-        let mut ids = self.browsers();
-        for b in self.conns.lock().keys() { if !ids.contains(b) { ids.push(b.clone()); } }
-        // A paired browser with no site binding (awaiting restart, or explicit browse) still shows:
-        // "connected but unbound" and "paired but offline" are states the console must tell apart.
-        for t in self.tokens.lock().iter() {
-            if let Some(b) = &t.browser { if !ids.contains(b) { ids.push(b.clone()); } }
-        }
+        // Only paired/live nodes exist. A browser named solely by config
+        // (bare template site + defaultBrowser) must not appear here.
+        let ids = self.paired_browsers();
         let browsers: Vec<Value> = ids.iter().map(|b| {
             let my_sites: Vec<String> = sites.iter().filter(|s| &s.browser == b).map(|s| s.site.clone()).collect();
             match self.conn(b) {
@@ -1594,11 +1732,12 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
             return;
         }
     };
+    let browser = conn.browser_id.to_string();
     let my_sites: Vec<String> = registry.sites.lock().iter().filter(|s| s.browser == browser).map(|s| s.family.clone()).collect();
     let claims: Vec<Value> = registry.last_urls.lock().get(&browser).map(|m| m.iter().map(|(f, u)| json!({ "site": f, "url": u })).collect()).unwrap_or_default();
     let welcome = json!({ "id": id, "ok": true, "result": {
         "hubVersion": crate::update::CURRENT, "protoVersion": proto.min(PROTO_VERSION), "pingIntervalMs": registry.ping_interval.lock().as_millis() as u64,
-        "sites": my_sites, "claims": claims, "policy": { "debuggerIdleDetachMs": 8000, "heartbeatMs": 60000 } } });
+        "browserId": browser, "sites": my_sites, "claims": claims, "policy": { "debuggerIdleDetachMs": 8000, "heartbeatMs": 60000 } } });
     if !send_ws(&mut ws, welcome.to_string()).await {
         registry.unregister(&conn);
         if newly_bound { registry.unbind_token_in_memory(&conn.token_id); }
@@ -1661,10 +1800,14 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
             return Err(("unauthorized", "令牌无效或已吊销：扩展将清除令牌并重新请求配对".to_string(), CLOSE_UNAUTHORIZED));
         }
     };
-    if let Some(b) = tok.browser.as_deref().filter(|b| *b != browser) {
-        (registry.log)(format!("ext: 令牌已绑定浏览器 {b}，{browser} 被拒绝"));
+    // Rename alias: hello with prevBrowser registers under the new name;
+    // welcome.browserId tells the extension to update its storage.
+    let effective = tok.browser.clone().unwrap_or_else(|| browser.to_string());
+    if effective != browser && tok.prev_browser.as_deref() != Some(browser) {
+        (registry.log)(format!("ext: 令牌已绑定浏览器 {effective}，{browser} 被拒绝"));
         return Err(("unauthorized", "令牌已绑定另一个浏览器标签".to_string(), CLOSE_UNAUTHORIZED));
     }
+    let browser = effective.as_str();
     match registry.conn(browser) {
         Some(old) if &*old.token_id == tok.id => {
             (registry.log)(format!("ext: 浏览器 {browser} 重新连接，取代旧连接"));
@@ -1678,7 +1821,12 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
         }
         None => {}
     }
-    let newly_bound = registry.bind_token_in_memory(&tok.id, browser);
+    let mut newly_bound = registry.bind_token_in_memory(&tok.id, browser);
+    if tok.prev_browser.is_some() && tok.browser.as_deref() == Some(browser) {
+        // Extension learned the new name; alias no longer needed.
+        if let Some(t) = registry.tokens.lock().iter_mut().find(|t| t.id == tok.id) { t.prev_browser = None; }
+        newly_bound = true; // persist after welcome
+    }
     let conn = Arc::new(Conn {
         browser_id: browser.to_string().into(), token_id: tok.id.clone().into(), generation: registry.generation.fetch_add(1, Ordering::SeqCst), ext_version: ext_version.to_string().into(), proto_version: proto, connected_at: Instant::now(), peer_ip,
         tx, pending: Arc::default(), next_id: Arc::new(AtomicU64::new(1)),
@@ -2657,7 +2805,7 @@ mod ws_tests {
         let _g = tempdir::TempDirGuard(dir);
         assert!(!r.connected());
         let e = r.wait_connected(Duration::from_millis(100)).await.err().unwrap();
-        assert!(e.to_string().contains("defaultBrowser"), "{e}");
+        assert!(e.to_string().contains("已配对节点"), "{e}");
     }
 
     #[tokio::test]
@@ -2706,7 +2854,7 @@ mod ws_tests {
         // expands to vivaldi-<hub machine>, never paired. Pairing edge-c
         // covers both families via @edge-c, so the ghosts go.
         write_cfg(&reg, "defaultBrowser: vivaldi\ntabs:\n  muse: muse\n  hark: hark\n");
-        reg.tokens.lock().push(ExtTokenCfg { id: "t1".into(), label: "edge-c".into(), key: "k".repeat(64), created_at: 1, browser: Some("edge-c".into()) });
+        reg.tokens.lock().push(ExtTokenCfg { id: "t1".into(), label: "edge-c".into(), key: "k".repeat(64), created_at: 1, browser: Some("edge-c".into()), prev_browser: None });
         let prov = reg.persist_op(PersistOp::Paired("edge-c".into())).unwrap();
         assert_eq!(prov.removed_tabs, vec!["muse".to_string(), "hark".to_string()], "ghost bare sites removed");
         assert!(prov.added_tabs.contains(&"muse@edge-c".to_string()));
@@ -2794,5 +2942,54 @@ mod ws_tests {
         ext.answer(&id, json!({ "ok": true })).await;
         up.await.unwrap().unwrap();
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[tokio::test]
+    async fn rename_node_syncs_config_and_old_name_hello_alias() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let path = reg.cfg_path.lock().clone().unwrap();
+        std::fs::write(&path, "driver: extension\ndefaultBrowser: vivaldi\ntabs:\n  muse@edge-x: muse\n  hark: hark\nextension:\n  autoTabs: [muse@edge-x]\n  localBrowsers: [edge-x]\n  tokens: []\n").unwrap();
+        let tok = reg.create_token("edge-x").unwrap();
+        reg.bind_token_in_memory(&tok.id, "edge-x");
+        reg.persist().unwrap();
+        let addr = spawn_hub(reg.clone()).await;
+        let r = reg.rename_node("edge-x", "node-b").await.unwrap();
+        assert_eq!(r["browser"], "node-b"); assert_eq!(r["restartNeeded"], true);
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        assert!(yaml.contains("muse@node-b") && yaml.contains("hark@node-b"), "{yaml}");
+        assert!(!yaml.contains("defaultBrowser") && !yaml.contains("edge-x:"), "{yaml}");
+        assert!(yaml.contains("prevBrowser: edge-x"), "{yaml}");
+        assert_eq!(reg.rename_node("node-b", "vivaldi").await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        // Offline extension hellos with old name: registered as node-b, welcome carries new name.
+        let (mut ext, _) = Ext::connect(addr, "edge-x", &tok.key, Some(ORIGIN)).await.unwrap();
+        ext.hello(&tok.key, json!(1)).await;
+        let w = ext.recv().await;
+        assert_eq!(w["ok"], true); assert_eq!(w["result"]["browserId"], "node-b");
+        assert!(reg.conn("node-b").is_some() && reg.conn("edge-x").is_none());
+        // Next hello with new name clears the alias.
+        drop(ext); tokio::time::sleep(Duration::from_millis(100)).await;
+        let (mut ext, _) = Ext::connect(addr, "node-b", &tok.key, Some(ORIGIN)).await.unwrap();
+        ext.hello(&tok.key, json!(1)).await; assert_eq!(ext.recv().await["ok"], true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(reg.tokens()[0].prev_browser.is_none());
+    }
+
+    #[test]
+    fn ghost_migration_and_empty_nodes_without_pairing() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let path = reg.cfg_path.lock().clone().unwrap();
+        std::fs::write(&path, "driver: extension\ndefaultBrowser: vivaldi\ntabs:\n  muse: muse\n  hark: hark\n  muse@116.vivaldi: muse\nextension:\n  tokens:\n    - { id: t1, label: 116.vivaldi, key: k, createdAt: 1, browser: 116.vivaldi }\n").unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert!(reg.migrate_ghost_sites(&cfg, &path));
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        assert!(!yaml.contains("defaultBrowser"), "{yaml}");
+        assert!(!yaml.contains("  muse: muse"), "{yaml}");
+        assert!(yaml.contains("muse@116.vivaldi"), "{yaml}");
+        // No paired token + extension driver: no browsers in status.
+        let (reg2, _g2) = registry(Duration::from_secs(3600));
+        *reg2.driver.lock() = "extension".to_string();
+        reg2.tokens.lock().clear();
+        assert_eq!(reg2.console_json()["browsers"], json!([]));
+        assert!(!reg2.connected());
     }
 }

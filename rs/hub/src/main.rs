@@ -65,7 +65,7 @@ fn log_fn() -> Arc<dyn Fn(String) + Send + Sync> {
 async fn run() -> Result<()> {
     let root = std::env::var("AGENT_BRIDGE_ROOT").map(PathBuf::from).unwrap_or_else(|_| find_root());
     let cfg_path = root.join("config.yaml");
-    let cfg = config::Config::load(&cfg_path)?;
+    let mut cfg = config::Config::load(&cfg_path)?;
     let log = log_fn();
     let started_at = std::time::Instant::now();
 
@@ -94,6 +94,10 @@ async fn run() -> Result<()> {
     // Pairing links must carry the port actually listened on (AGENT_BRIDGE_PORT overrides config).
     let listen_port = std::env::var("AGENT_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).or_else(|| cfg.web.as_ref().and_then(|w| w.port)).unwrap_or(3220);
     let listen_port = Arc::new(parking_lot::Mutex::new(listen_port));
+    // Node model migration: no default/ghost nodes (see ext::migrate_ghost_sites).
+    if ext.migrate_ghost_sites(&cfg, &cfg_path) {
+        if let Ok(reloaded) = config::Config::load(&cfg_path) { cfg = reloaded; }
+    }
     ext.init(&cfg, cfg_path.clone(), *listen_port.lock(), if cfg.driver_is_extension() { "extension" } else { "browse" });
     if cfg.driver_is_extension() {
         browse.ext = Some(ext.clone());
@@ -125,7 +129,16 @@ async fn run() -> Result<()> {
     // relay's default browser) and Edge could never claim the id. Relay ids are therefore the slug of the site key
     // (unique by construction) and every call carries the browser from config (`defaultBrowser` / site suffix).
     let tab_ids = config::unique_site_slugs(cfg.tabs.keys().map(String::as_str));
+    let paired_nodes: std::collections::HashSet<String> = cfg.extension.as_ref().map(|e| e.tokens.iter().filter_map(|t| t.browser.clone()).collect()).unwrap_or_default();
     for (site, tab) in tab_ids {
+        // Extension mode: sites exist only for paired nodes (extension
+        // initiated + hub confirmed). Config-only browsers are not nodes.
+        if cfg.driver_is_extension() {
+            match cfg.browser_id_for(&site) {
+                Some(b) if paired_nodes.contains(&b) => {}
+                _ => continue,
+            }
+        }
         let family = types::family_of(&site);
         if !config::valid_family(family) {
             (log)(format!("site {site}: family {family} 不是 muse/hark，已跳过（检查 config.yaml tabs 键）"));
