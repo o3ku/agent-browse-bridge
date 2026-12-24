@@ -167,7 +167,13 @@ impl Config {
     /// `driver: extension` routes every page call to the dedicated extension (issue #4); anything else,
     /// including an unset value, is the Browse relay.
     pub fn driver_is_extension(&self) -> bool {
-        self.driver.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("extension"))
+        match self.driver.as_deref().map(str::trim) {
+            Some(d) if d.eq_ignore_ascii_case("extension") => true,
+            // Unset driver + a paired extension = extension (simplification: pairing is the opt-in;
+            // an explicit `driver: browse` is never overridden).
+            None | Some("") => self.extension.as_ref().is_some_and(|e| e.tokens.iter().any(|t| !t.key.trim().is_empty())),
+            _ => false,
+        }
     }
     /// Startup warning for a `driver:` value that is neither browse nor extension (the old CDP driver
     /// was removed in v0.3.65); the hub then behaves as browse.
@@ -299,6 +305,11 @@ mod tests {
         assert!(!c.driver_is_extension());
         let ext: Config = serde_yaml::from_str("driver: extension\nextension:\n  tokens:\n    - id: a\n      label: vivaldi\n      key: k\n      createdAt: 1\n").unwrap();
         assert!(ext.driver_is_extension() && ext.driver_warning().is_none());
+        // Unset driver + paired token = extension; explicit browse is never overridden.
+        let auto: Config = serde_yaml::from_str("extension:\n  tokens:\n    - id: a\n      label: edge-x\n      key: k\n      createdAt: 1\n").unwrap();
+        assert!(auto.driver_is_extension());
+        let explicit: Config = serde_yaml::from_str("driver: browse\nextension:\n  tokens:\n    - id: a\n      label: edge-x\n      key: k\n      createdAt: 1\n").unwrap();
+        assert!(!explicit.driver_is_extension());
         assert_eq!(ext.extension.as_ref().unwrap().tokens[0].label, "vivaldi");
         assert!(!w.iter().any(|m| m.contains("someFutureKey")), "unknown keys stay silent: {w:?}");
     }

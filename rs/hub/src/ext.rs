@@ -444,7 +444,7 @@ impl ExtRegistry {
         if BROWSER_PRODUCTS.contains(&name.as_str()) || name.ends_with("-this-computer") {
             return Err((StatusCode::BAD_REQUEST, format!("节点名 {name} 会被路由规则改写为本机浏览器名，令牌将无法对上：请用完整节点名，如 {name}-<机器名> 或 edge-5")));
         }
-        let (pending, tok) = {
+        let (pending, tok, restart_needed) = {
             let _g = self.register_lock.lock().await;
             // Find + conflict-check + remove under one pending lock: a concurrent reject/expiry must not
             // shift the index and hand this token to a different waiting connection.
@@ -459,12 +459,12 @@ impl ExtRegistry {
             };
             let tok = ExtTokenCfg { id: rand_hex(8), label: name.clone(), key: rand_hex(32), created_at: now_ms(), browser: Some(name.clone()) };
             self.tokens.lock().push(tok.clone());
-            if let Err(e) = self.persist() {
+            let restart_needed = match self.persist_paired(&name) { Ok(changed) => changed, Err(e) => {
                 self.tokens.lock().retain(|x| x.id != tok.id);
                 self.pending_pairs.lock().push(pending); // still confirmable once the config is writable
                 return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-            }
-            (pending, tok)
+            } };
+            (pending, tok, restart_needed)
         };
         let (ack_tx, ack_rx) = oneshot::channel();
         let sent = pending.tx.send(PairDecision::Approved { token: tok.key.clone(), browser: name.clone(), ack: ack_tx }).is_ok();
@@ -487,7 +487,7 @@ impl ExtRegistry {
         }
         *self.status_cache.lock() = None;
         (self.log)(format!("ext: 配对确认，节点 {name}（来源 {}）", pending.source_ip));
-        Ok(json!({ "ok": true, "browser": name }))
+        Ok(json!({ "ok": true, "browser": name, "restartNeeded": restart_needed }))
     }
 
     /// Console rejects: the extension backs off long before re-requesting (§2.1), so this is not a ban —
@@ -523,7 +523,12 @@ impl ExtRegistry {
     /// Persist tokens into config.yaml's `extension:` section, preserving every other key. A file that does
     /// not parse is an error (never overwritten with a bare `extension:` section); writes are serialized and
     /// land through a temp file + rename so a crash mid-write leaves the previous file intact.
-    fn persist(&self) -> Result<()> {
+    fn persist(&self) -> Result<()> { self.persist_paired("").map(|_| ()) }
+    /// Persist tokens; on pair approval (`paired` = node name) also auto-provision: add
+    /// `muse@<name>`/`hark@<name>` tabs unless that family already resolves to this browser, and set
+    /// `driver: extension` only when driver is unset (explicit browse wins). Returns whether tabs/driver
+    /// changed, i.e. the running hub needs a restart for the new sites to appear.
+    fn persist_paired(&self, paired: &str) -> Result<bool> {
         let _g = self.persist_lock.lock();
         let path = self.cfg_path.lock().clone().ok_or_else(|| anyhow!("config path unknown"))?;
         // Only a missing file counts as "empty"; a permission / IO / encoding error must never be taken for
@@ -541,10 +546,30 @@ impl ExtRegistry {
         let tokens = self.tokens.lock().clone();
         if tokens.is_empty() { map.remove("extension"); }
         else { map.insert("extension".into(), serde_yaml::to_value(crate::config::ExtensionCfg { tokens })?); }
+        let mut changed = false;
+        if !paired.is_empty() {
+            let default_browser = map.get("defaultBrowser").and_then(|v| v.as_str()).map(|x| x.to_string());
+            let tabs = map.entry("tabs".into()).or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+            if let serde_yaml::Value::Mapping(tabs) = tabs {
+                for family in ["muse", "hark"] {
+                    let covered = tabs.keys().filter_map(|k| k.as_str()).any(|k| {
+                        crate::types::family_of(k) == family && match crate::types::browser_of(k) {
+                            Some(b) => b == paired,
+                            None => default_browser.as_deref() == Some(paired),
+                        }
+                    });
+                    if !covered { tabs.insert(format!("{family}@{paired}").into(), family.into()); changed = true; }
+                }
+            }
+            match map.get("driver").and_then(|v| v.as_str()).map(str::trim) {
+                None | Some("") => { map.insert("driver".into(), "extension".into()); changed = true; }
+                _ => {}
+            }
+        }
         let tmp = path.with_extension("yaml.tmp-ext");
         std::fs::write(&tmp, serde_yaml::to_string(&root)?)?;
         std::fs::rename(&tmp, &path)?;
-        Ok(())
+        Ok(changed)
     }
 
     // ---- registry ----
@@ -1589,6 +1614,9 @@ mod ws_tests {
         ext.pair_ack("req-1").await;
         let approved = approve.await.unwrap().unwrap();
         assert_eq!(approved["browser"], "edge-x");
+        assert_eq!(approved["restartNeeded"], true, "auto-provisioned tabs need a restart to appear");
+        let yaml = std::fs::read_to_string(reg.cfg_path.lock().clone().unwrap()).unwrap();
+        assert!(yaml.contains("muse@edge-x") && yaml.contains("hark@edge-x") && yaml.contains("driver: extension"), "pairing auto-provisions sites + driver: {yaml}");
         assert_eq!(ext.recv_close().await, CLOSE_PAIRED);
         assert_eq!(reg.console_json()["pendingPairs"], json!([]), "card consumed by approval");
         assert_eq!(reg.tokens()[0].browser.as_deref(), Some("edge-x"), "token bound at mint time");

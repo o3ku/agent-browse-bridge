@@ -92,7 +92,7 @@ fn console_only_route(method: &Method, path: &str) -> bool {
         // Dedicated extension: token list, pending pair requests + their approve/reject, revoke. (The
         // /api/ext WebSocket upgrade is matched earlier and authenticates by Origin + first frame.)
         | ("GET", "/api/ext") | ("POST", "/api/ext/pair/approve") | ("POST", "/api/ext/pair/reject")
-        | ("POST", "/api/ext/tokens/revoke"))
+        | ("POST", "/api/ext/tokens/revoke") | ("POST", "/api/ext/open-dir"))
         || path.starts_with("/api/fed/access-keys") || path.starts_with("/api/fed/remotes")
 }
 
@@ -300,11 +300,24 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
             let dir = deps.public_dir.parent().map(|r| r.join("extension")).unwrap_or_else(|| PathBuf::from("extension"));
             v["extensionDir"] = json!(dir.to_string_lossy());
             v["extensionPresent"] = json!(dir.join("manifest.json").is_file());
+            v["bundledExtVersion"] = json!(std::fs::read_to_string(dir.join("manifest.json")).ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|m| m["version"].as_str().map(|x| x.to_string())));
             return Ok(jresp(StatusCode::OK, v));
         }
         let body = match read_body(req).await { Ok(b) => serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null), Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
         // Auto-pairing decision (protocol §2.1): approve mints the token and delivers it over the waiting
         // extension connection; the key itself never appears in any HTTP response.
+        if method == Method::POST && path == "/api/ext/open-dir" {
+            // One-click "open extension folder" for load-unpacked / updating the unpacked extension.
+            let dir = deps.public_dir.parent().map(|r| r.join("extension")).unwrap_or_else(|| PathBuf::from("extension"));
+            if !dir.is_dir() { return Ok(eresp(StatusCode::NOT_FOUND, "extension/ 目录不存在")); }
+            let (cmd, arg) = if cfg!(windows) { ("explorer", dir.as_os_str()) } else if cfg!(target_os = "macos") { ("open", dir.as_os_str()) } else { ("xdg-open", dir.as_os_str()) };
+            return Ok(match std::process::Command::new(cmd).arg(arg).spawn() {
+                Ok(_) => jresp(StatusCode::OK, json!({ "ok": true })),
+                Err(e) => eresp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            });
+        }
         if method == Method::POST && path == "/api/ext/pair/approve" {
             let id = body["id"].as_str().unwrap_or("");
             let name = body["name"].as_str().unwrap_or("");

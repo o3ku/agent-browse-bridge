@@ -466,7 +466,6 @@
   #statusBtn { display:inline-flex; align-items:center; gap:6px; border:0; background:transparent; color:var(--mut); font:inherit; font-size:12px; padding:6px 8px; border-radius:999px; cursor:pointer; }
   #statusBtn:hover { background:var(--hover); }
   #statusBtn .dot { margin:0; }
-  #statusBtn:not(.bad) #runtime { display:none; }
   #statusBtn.bad { color:var(--err); }
   #verDot { width:7px; height:7px; border-radius:50%; background:var(--acc); }
   #sysMenu { position:absolute; right:0; top:calc(100% + 6px); z-index:80; min-width:240px; padding:5px; background:var(--panel); border:1px solid var(--line); border-radius:12px; box-shadow:var(--sh); display:flex; flex-direction:column; }
@@ -975,16 +974,17 @@
     <div class="setsec" id="set-peers">
       <h2>远程节点</h2>
       <p class="hint setlead">本节点 <span class="mono" id="fedNode">…</span> · 地址 <code id="fedAddr">?</code></p>
-      <h3>远程节点（我控制的）</h3>
+      <h3>远程节点（我控制的）<span class="hint"> · 旧方式，单 hub 连各机扩展后可不用</span></h3>
       <p class="hint">粘贴对方生成的<b>远程访问链接</b>即可控制它——单向的：它因此<b>不能</b>反过来控制本机。</p>
       <div class="frow"><input id="remoteLink" type="text" placeholder="http://192.168.1.5:3220/#remote=…" autocomplete="off" spellcheck="false" aria-label="远程访问链接"><button class="primary" id="remoteAddBtn">添加</button></div>
       <table id="remotes"><thead><tr><th>名称</th><th>版本</th><th>地址</th><th></th></tr></thead><tbody></tbody></table>
-      <h3>本机远程访问（谁能控制我）</h3>
+      <h3>本机远程访问（谁能控制我）<span class="hint"> · 旧方式</span></h3>
       <p class="hint">为每台主控机器生成一条链接（标签填机器名），到那台机器上粘贴添加。持有链接者只能读写本机会话，<b>不能改配置、重启或管理密钥</b>；吊销/轮换后旧链接立即失效。链接含密钥，不要外发。</p>
       <div class="frow wrap"><input id="accessLabel" type="text" placeholder="主控端标签，如 b" autocomplete="off" aria-label="主控端标签"><input id="accessHost" type="text" placeholder="本机局域网地址" autocomplete="off" spellcheck="false" aria-label="链接中的本机地址"><button class="primary" id="accessGenBtn">生成链接</button></div>
       <div id="accessKeys"></div>
       <h3>专用扩展（本机浏览器驱动，issue #4）</h3>
-      <p class="hint">在浏览器里「加载已解压的扩展」选 Release 里的 <code>extension/</code> 即可：扩展会自动连本机 hub 并请求配对，在下方确认（可改节点名，须与 <code>config.yaml</code> 里这台机器的浏览器标签一致，如 <code>edge-&lt;机器名&gt;</code>；局域网另一台机器的浏览器用完整节点名，如 <code>muse@edge-5</code>（后缀原样路由）），令牌由 hub 直接下发到扩展，不用粘贴任何链接。<code>config.yaml</code> 里 <code>driver: extension</code> 后页面调用才走扩展。每把令牌绑定一个浏览器，可单独吊销；吊销后扩展会自动重新请求配对。</p>
+      <p class="hint">在浏览器里「加载已解压的扩展」选 Release 里的 <code>extension/</code> 即可：扩展会自动连本机 hub 并请求配对，在下方确认（可改节点名，须与 <code>config.yaml</code> 里这台机器的浏览器标签一致，如 <code>edge-&lt;机器名&gt;</code>；局域网另一台机器的浏览器用完整节点名，如 <code>muse@edge-5</code>（后缀原样路由）），令牌由 hub 直接下发到扩展，不用粘贴任何链接。确认配对后站点与 <code>driver: extension</code> 会自动写入配置（显式 <code>driver: browse</code> 除外）。每把令牌绑定一个浏览器，可单独吊销；吊销后扩展会自动重新请求配对。</p>
+      <div id="extGuide"></div>
       <div id="extPending"></div>
       <div id="extBrowsers"></div>
       <div id="extTokens"></div>
@@ -2354,11 +2354,23 @@
     $('#extPending').querySelectorAll('[data-approvepair]').forEach((b) => b.onclick = () => approvePair(b.dataset.approvepair, b));
     $('#extPending').querySelectorAll('[data-rejectpair]').forEach((b) => b.onclick = () => rejectPair(b.dataset.rejectpair, b));
     const browsers = extInfo?.browsers || [];
+    const conn = browsers.filter((b) => b.connected);
+    const bundled = extInfo?.bundledExtVersion || '';
+    const verCmp = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) { if ((x[i]||0) !== (y[i]||0)) return (x[i]||0) - (y[i]||0); } return 0; };
+    const stale = bundled ? conn.filter((b) => b.extVersion && verCmp(b.extVersion, bundled) < 0) : [];
+    const step = (done, text) => `<div class="linkrow"><span>${done ? '✓' : '○'}</span><span class="${done ? 'hint' : ''}">${text}</span></div>`;
+    setHtml($('#extGuide'),
+      step(!!extInfo?.extensionPresent, '扩展目录就绪（下方可打开）') +
+      step(conn.length > 0 || pending.length > 0, '浏览器加载已解压扩展后自动请求配对') +
+      step(conn.length > 0, pending.length ? '在下方确认配对（站点自动生成）' : '确认配对后节点自动出现在顶栏') +
+      (stale.length ? `<div class="linkrow"><span class="dot err"></span><b>扩展版本旧</b><span class="hint">${esc(stale.map((b) => b.id + ' ' + b.extVersion).join('、'))}，随 hub 的是 ${esc(bundled)}：打开目录后在浏览器扩展页点刷新</span><button class="ghost sm" id="extOpenDir">打开扩展目录</button></div>` : ''));
     const rows = browsers.length ? browsers.map((b) => `<div class="linkrow"><span class="dot ${b.connected ? 'ok' : 'err'}"></span><b class="mono">${esc(b.id)}</b><span class="hint">${b.connected ? `扩展 ${esc(b.extVersion || '?')} · 协议 ${esc(String(b.protoVersion ?? '?'))} · ${ago(b.sinceSec || 0)}` : '未连接'} · 站点 ${esc((b.sites || []).join(', ') || '-')}${b.connected ? ` · ${Object.keys(b.claims || {}).length} 个 claim` : ''}</span></div>`).join('') : '<p class="hint">还没有配置站点使用扩展（<code>tabs:</code> 里的站点需要 <code>defaultBrowser</code> 或 <code>@浏览器</code> 后缀）</p>';
     const dir = extInfo?.extensionDir || '';
-    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '在浏览器的「加载已解压的扩展」里选它，装好后自动请求配对' : '<span style="color:var(--err)">这个安装里没有 extension/ ——从 Release zip 复制过来，或重跑 install.ps1 -Driver extension'}</span></span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button></div>` : '';
+    const dirRow = dir ? `<div class="linkrow"><b>扩展目录</b><span class="hint">${extInfo.extensionPresent ? '在浏览器的「加载已解压的扩展」里选它，装好后自动请求配对' : '<span style="color:var(--err)">这个安装里没有 extension/ ——从 Release zip 复制过来，或重跑 install.ps1 -Driver extension'}</span></span><code>${esc(dir)}</code><button class="ghost sm" id="extCopyDir">复制路径</button><button class="ghost sm" id="extOpenDir2">打开目录</button></div>` : '';
     setHtml(box, dirRow + rows + `<p class="hint">期望 Origin <code>${esc(extInfo?.expectedOrigin || '')}</code>${status?.relay?.driver === 'extension' ? '' : ' · 当前 <code>driver:</code> 不是 extension，页面调用仍走 Browse relay'}</p>`);
     const cb = $('#extCopyDir'); if (cb) cb.onclick = async () => { const ok = await copyText(dir); toast(ok ? '路径已复制' : '复制失败', ok ? undefined : 'error'); };
+    const ob2 = $('#extOpenDir2'); if (ob2) ob2.onclick = async () => { try { await api('POST', '/api/ext/open-dir'); } catch (e) { toast('打开失败：' + e.message, 'error'); } };
+    const ob = $('#extOpenDir'); if (ob) ob.onclick = async () => { try { await api('POST', '/api/ext/open-dir'); } catch (e) { toast('打开失败：' + e.message, 'error'); } };
     const toks = extInfo?.tokens || [];
     setHtml($('#extTokens'), toks.map((k) => `<div class="linkrow"><b>${esc(k.label || '未命名')}</b><span class="hint">${k.browser && k.browser !== k.label ? '已绑定 ' + esc(k.browser) : k.browser ? '已配对' : '未使用（旧配对链接令牌）'}${k.createdAt ? ' · ' + hm(k.createdAt) : ''}</span><button class="ghost sm" data-revokeext="${esc(k.id)}">吊销</button></div>`).join('') || '<p class="hint">还没有已配对的浏览器</p>');
     $('#extTokens').querySelectorAll('[data-revokeext]').forEach((b) => b.onclick = () => revokeExtToken(b.dataset.revokeext));
@@ -2379,8 +2391,9 @@
     btn.disabled = true;
     try {
       const r = await api('POST', '/api/ext/pair/approve', { id, name });
-      toast('已配对：' + r.browser);
+      toast('已配对：' + r.browser + (r.restartNeeded ? '，hub 自动重启后站点出现' : ''));
       await loadExt();
+      if (r.restartNeeded) restartHub();
     } catch (e) { toast('配对失败：' + e.message, 'error'); btn.disabled = false; }
   }
   async function rejectPair(id, btn) {
@@ -2470,8 +2483,10 @@
       renderAgentBar();
       $('#hdot').className = 'dot ' + (s.relay?.connected ? 'ok' : 'err');
       $('#statusBtn').classList.toggle('bad', !s.relay?.connected);
-      $('#runtime').textContent = s.relay?.connected ? '' : '未连接';
-      $('#statusBtn').title = (s.relay?.connected ? '已连接' : 'relay 未连接') + ' · 运行 ' + ago(s.uptimeSec);
+      const connIds = (s.relay?.browsers || []).filter((b) => b.connected).map((b) => b.id);
+      const pend = (extInfo?.pendingPairs || []).length;
+      $('#runtime').textContent = pend ? '待确认配对' : connIds.length ? '已连接 ' + connIds.join('/') : s.relay?.connected ? '已连接' : '未连接：装扩展或查诊断';
+      $('#statusBtn').title = $('#runtime').textContent + ' · 运行 ' + ago(s.uptimeSec);
       paintVersion(s.version);
       // Persistent banner while a site page sits on a login screen (heartbeat ping: no composer + login URL).
       { const auth = Object.keys(s.authRequired || {}).filter((k) => s.authRequired[k]);
@@ -2627,6 +2642,8 @@
   // optional: 空值不写入 config（删除该键，回到程序缺省）}
   // [path, label, type, opts, meta, group] — rendered under group headings; 高级 starts folded.
   const FIELDS = [
+    ['driver', '页面驱动（空=自动：配对扩展后用扩展）', 'select', ['', 'extension', 'browse'], { optional: true }, '连接'],
+    ['web.host', '监听地址（空=127.0.0.1；局域网填 0.0.0.0）', 'text', null, { optional: true, ph: '127.0.0.1' }, '连接'],
     ['web.port', '控制台端口', 'number', null, null, '控制台与更新'],
     ['web.releaseRepo', '自更新仓库（owner/repo，空=上游）', 'text', null, null, '控制台与更新'],
     ['tracker.pollMs', '轮询间隔 ms', 'number', null, null, '高级'],

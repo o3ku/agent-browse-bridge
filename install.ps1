@@ -246,5 +246,12 @@ else {
 
 Write-Host ""
 Write-Host "  Console:  http://127.0.0.1:$port/#token=$token" -ForegroundColor Green
+if (-not $NoStart) {
+  Start-Process "http://127.0.0.1:$port/#token=$token"
+  if ($Driver -eq 'extension' -and (Test-Path (Join-Path $Dir 'extension'))) {
+    Start-Process explorer.exe (Join-Path $Dir 'extension')
+    Say "opened the console and the extension/ folder: load it unpacked, then confirm pairing in the console"
+  }
+}
 Write-Host "  (login to hark.com / muse.ai in the browser that has the extension; the hub uses those tabs)" -ForegroundColor Gray
 Write-Host ""
