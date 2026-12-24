@@ -110,14 +110,17 @@
   const report = (line) => {
     if (state.stopped || window[KEY] !== state) return;
     const clean = String(line).slice(0, MAX_LINE);
+    // Coalesce by shape: the elapsed-ms field differs per call and
+    // must not defeat merging (polling endpoints would flood).
+    const key = clean.replace(/ \d+ms\b/, '');
     const now = Date.now();
-    const prev = seen.get(clean);
+    const prev = seen.get(key);
     if (prev && now - prev.lastAt < COALESCE_MS) {
       prev.suppressed += 1;
       return;
     }
     const suffix = prev && prev.suppressed ? ` (x${prev.suppressed + 1})` : '';
-    seen.set(clean, { lastAt: now, suppressed: 0 });
+    seen.set(key, { lastAt: now, suppressed: 0 });
     if (seen.size > 300) seen.delete(seen.keys().next().value);
     try {
       window.postMessage({ __abApiProbe: 1, line: clean + suffix }, location.origin);
