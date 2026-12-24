@@ -362,6 +362,13 @@ impl Sessions {
                 Ok(Some(page)) => { bound_url = page.url.clone(); break; }
                 Ok(None) => break, // superseded below
                 Err(e) if attempt == 0 => {
+                    // Click-ignored / panel failures will not heal by
+                    // repeating the same layers (live: two rounds = 42s
+                    // stuck on 正在切换）. Fail fast; UI restores previous.
+                    let msg = format!("{e}");
+                    if msg.contains("click ignored") || msg.contains("could not open") || msg.contains("Chats") {
+                        return Err(e);
+                    }
                     self.hub.bus.log("warn", format!("open {}:{} 一致性校验失败，重试一次：{e}", r.site, task.name));
                     continue;
                 }

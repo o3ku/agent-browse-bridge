@@ -18,6 +18,14 @@
         target.dispatchEvent(new PointerEvent('pointerdown', o)); target.dispatchEvent(new MouseEvent('mousedown', o));
         const u = { ...o, buttons: 0 }; target.dispatchEvent(new PointerEvent('pointerup', u)); target.dispatchEvent(new MouseEvent('mouseup', u)); target.dispatchEvent(new MouseEvent('click', u));
       };
+      if (mode === 'mark') {
+        // Tag the exact row so the hub can trusted-click it by selector
+        // (snapshot refs pointed at the wrong element live, and synthetic
+        // clicks are ignored: isTrusted=false).
+        document.querySelectorAll('[data-agent-bridge-open]').forEach((e) => e.removeAttribute('data-agent-bridge-open'));
+        r.setAttribute('data-agent-bridge-open', '1');
+        return JSON.stringify({ status: 'marked', ...diag(b.left + b.width / 2, b.top + b.height / 2), href });
+      }
       if (mode === 'probe') { const x = b.left + b.width / 2, y = b.top + b.height / 2; return JSON.stringify({ status: 'probe', ...diag(x, y) }); }
       if (mode === 'child') {
         // Last resort: a real /thread/ href beats any click; otherwise click the row's clickable child at the

@@ -181,29 +181,18 @@
   .dlg .row button.primary { background:var(--acc); color:var(--accfg); border-color:transparent; }
   .dlg .row button.danger { background:var(--err); color:#fff; border-color:transparent; }
   .taskitem.sel { background:var(--sel); border-color:transparent; box-shadow:inset 2px 0 0 var(--acc); }
-  /* State light of the task the page shows: idle (hollow) / replying (pulsing) / waiting on the user (diamond) / no quota (slash). */
-  .taskitem .st { flex:0 0 auto; width:9px; height:9px; border-radius:50%; border:1.5px solid var(--mut); margin:0 1px 0 1px; position:relative; top:0.5px; }
-  .taskitem:not(.cur) .st { border-color:transparent; }
-  .taskitem.cur .st { border-color:var(--mut); }
-  .taskitem.cur .st.busy { border-color:var(--acc); background:var(--acc); animation:ab-pulse 1.2s ease-in-out infinite; }
-  .taskitem.cur .st.await { border-radius:2px; transform:rotate(45deg) scale(.9); border-color:var(--warn, #d97706); background:var(--warn, #d97706); animation:none; }
-  .taskitem.cur .st.off { border-color:var(--mut); background:var(--mut); }
-  .taskitem.cur .st.off::after { content:''; position:absolute; left:-3px; top:3px; width:13px; height:1.5px; background:var(--panel); transform:rotate(-45deg); }
+  /* Session state dot (April 2026-12-25): solid dot only — idle green,
+     busy accent pulsing, awaiting amber diamond; new reply = badge.
+     Offline is node/site level (group header), never a session state.
+     Remote page-current = orange outer ring around the dot (no triangle). */
+  .taskitem .st { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:var(--ok); margin:0 3px; position:relative; top:0.5px; }
+  .taskitem .st.busy { background:var(--acc); animation:ab-pulse 1.2s ease-in-out infinite; }
+  .taskitem .st.await { border-radius:2px; transform:rotate(45deg) scale(.92); background:var(--warn, #d97706); }
+  .taskitem.cur .st { box-shadow:0 0 0 2px var(--panel), 0 0 0 3.5px #f37a1f; }
+  .taskitem.sel.cur .st { box-shadow:0 0 0 2px var(--sel), 0 0 0 3.5px #f37a1f; }
   @keyframes ab-pulse { 0%, 100% { opacity:1; } 50% { opacity:.35; } }
-  @media (prefers-reduced-motion: reduce) { .taskitem.cur .st.busy { animation:none; } }
-  .focusgroup { margin-bottom:6px; }
-  .focusgroup .title { display:flex; align-items:center; gap:7px; padding:9px 7px 5px; font-size:12px; font-weight:600; color:var(--mut); }
-  .taskitem .st.idle { border-color:var(--ok); background:var(--ok); }
-  .taskitem .st.busy { border-color:var(--acc); background:var(--acc); animation:ab-pulse 1.2s ease-in-out infinite; }
-  .taskitem .st.await { border-radius:2px; transform:rotate(45deg) scale(.9); border-color:var(--warn, #d97706); background:var(--warn, #d97706); }
-  .taskitem .st.off { border-color:var(--mut); background:transparent; }
+  @media (prefers-reduced-motion: reduce) { .taskitem .st.busy { animation:none; } }
   .taskitem .unreadbadge { flex:none; min-width:16px; height:16px; padding:0 4px; border-radius:8px; background:var(--acc); color:#fff; font-size:10px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; }
-  .taskitem .pinbtn { flex:0 0 22px; width:22px; height:22px; border:0; border-radius:6px; background:transparent; color:var(--mut); cursor:pointer; display:inline-flex; align-items:center; justify-content:center; opacity:0; pointer-events:none; padding:0; }
-  .taskitem:hover .pinbtn, .taskitem:focus-within .pinbtn, .taskitem .pinbtn.pinned { opacity:1; pointer-events:auto; }
-  .taskitem .pinbtn.pinned { color:#f37a1f; }
-  .taskitem .pinbtn svg { width:13px; height:13px; }
-  .taskitem .ctx { flex:none; font-size:10.5px; color:var(--mut); white-space:nowrap; }
-  .taskitem .curmark { flex:0 0 auto; color:#f37a1f; font-size:10px; line-height:1; }
   .sitegroup .curhint { padding:3px 8px; font-size:11.5px; color:var(--mut); }
   .sitegroup.blocked .title, .sitegroup.blocked .taskitem .n { color:var(--mut); }
   .sitegroup.blocked .taskitem.sel .n { color:var(--fg); }
@@ -983,8 +972,13 @@
       applySide(cur + (ev.key === 'ArrowRight' ? 16 : -16), true);
     }); }
 
-  const api = async (method, path, body) => {
-    const r = await fetch(path, { method, headers: { authorization: 'Bearer ' + TOKEN, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const api = async (method, path, body, timeoutMs) => {
+    const ctl = timeoutMs ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : 0;
+    let r;
+    try { r = await fetch(path, { method, headers: { authorization: 'Bearer ' + TOKEN, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal: ctl?.signal }); }
+    catch (e) { if (ctl?.signal.aborted) throw new Error('请求超时（' + Math.round(timeoutMs / 1000) + 's）'); throw e; }
+    finally { clearTimeout(timer); }
     const j = await r.json().catch(() => ({}));
     if (r.status === 401 && !path.startsWith('/api/events')) deny('未授权', '访问令牌无效或已变更。');
     if (!r.ok) { const e = new Error(j.error || ('HTTP ' + r.status)); e.status = r.status; e.body = j; throw e; }
@@ -1208,10 +1202,10 @@
   // conversation entry; selection + page-current marks live there.
   // Clear persisted tab state so no stale URL-named tab can resurface.
   try { localStorage.removeItem('agent_bridge_tabs'); } catch {}
-  // Sidebar focus area: pinned chats + recently switched/active chats,
-  // persisted by identity (id primary, name display). This replaces the
-  // tab bar's quick-switch role without a second selection surface.
-  let focus = (() => { try { const v = JSON.parse(localStorage.getItem('agent_bridge_focus') || '{}'); const clean = (a) => Array.isArray(a) ? a.filter((t) => t && t.site && t.name && !nameUnknown(t.name)).slice(0, 12) : []; return { pinned: clean(v.pinned), recent: clean(v.recent) }; } catch { return { pinned: [], recent: [] }; } })();
+  // Single list per node (April 2026-12-25): no focus area, no pins —
+  // each chat appears once, one selection. Recent-use timestamps (by
+  // identity, id primary) only drive sort order within each node.
+  let focus = (() => { try { const v = JSON.parse(localStorage.getItem('agent_bridge_focus') || '{}'); const clean = (a) => Array.isArray(a) ? a.filter((t) => t && t.site && t.name && !nameUnknown(t.name)).slice(0, 50) : []; return { recent: clean(v.recent) }; } catch { return { recent: [] }; } })();
   const saveFocus = () => { try { localStorage.setItem('agent_bridge_focus', JSON.stringify(focus)); } catch {} };
   const focusKey = (t) => t.site + '\n' + (idOfTask(t) || t.name);
   const sameFocus = (a, b) => !!a && !!b && a.site === b.site && ((idOfTask(a) && idOfTask(b)) ? idOfTask(a) === idOfTask(b) : a.name === b.name);
@@ -1220,28 +1214,21 @@
   function touchRecent(t, at) {
     if (!t || nameUnknown(t.name)) return;
     const ex = focus.recent.find((x) => sameFocus(x, t));
-    focus.recent = [focusEntry(t, at || Date.now()), ...focus.recent.filter((x) => !sameFocus(x, t))].slice(0, 8);
+    focus.recent = [focusEntry(t, at || Date.now()), ...focus.recent.filter((x) => !sameFocus(x, t))].slice(0, 50);
     if (ex && !idOfTask(t) && idOfTask(ex)) focus.recent[0].id = idOfTask(ex);
     saveFocus();
   }
-  const isFocusPinned = (t) => focus.pinned.some((x) => sameFocus(x, t));
-  function toggleFocusPin(t) {
-    if (isFocusPinned(t)) focus.pinned = focus.pinned.filter((x) => !sameFocus(x, t));
-    else focus.pinned = [focusEntry(t), ...focus.pinned].slice(0, 12);
-    saveFocus(); renderTasks();
-  }
   const recentAt = (site, task) => focus.recent.find((x) => sameFocus(x, { site, ...task }))?.at || 0;
-  // Row state: only the page-current chat can be busy/awaiting (one live
-  // page per site); offline is per site; everything else is idle.
+  // Row state (April 2026-12-25): sessions have no offline state — that
+  // is node/site level, shown in the group header. A row is busy /
+  // awaiting / idle; only the page-current chat can be busy/awaiting
+  // (one live page per site), new replies get the badge.
   function rowState(site, task) {
-    const ag = agentStateOf(site);
-    if (ag.kind === 'offline' || ag.kind === 'auth') return { state: 'off', title: ag.label };
     if (isPageCurrent(site, task)) {
       const act = (status?.activity || {})[site] || null;
-      if (act?.blocked) return { state: 'off', title: '无法发送：' + act.blocked };
       if (act?.awaiting) return { state: 'await', title: act.awaiting === 'choice' ? '等待你的选择' : '请求授权' };
       if (act?.busy) return { state: 'busy', title: act.text || '正在回复' };
-      return { state: 'idle', title: '页面正在显示这个会话（空闲）' };
+      return { state: 'idle', title: '浏览器页面当前显示这个会话（空闲）' };
     }
     return { state: 'idle', title: '空闲' };
   }
@@ -1292,7 +1279,7 @@
         for (const [site, g] of Object.entries(taskLists)) {
           for (const task of g.tasks || []) {
             const tid = idOfTask(task);
-            for (const list of [focus.pinned, focus.recent]) for (const e of list) {
+            for (const e of focus.recent) {
               if (e.site === site && ((tid && idOfTask(e) === tid) || (!nameUnknown(task.name) && e.name === task.name))) {
                 if (tid && !idOfTask(e)) e.id = tid;
                 if (task.url && !e.url) e.url = task.url;
@@ -1301,9 +1288,11 @@
             }
             if (selected && selected.site === site && ((tid && idOfTask(selected) === tid) || (!nameUnknown(task.name) && selected.name === task.name))) {
               selected = { ...selected, id: idOfTask(selected) || tid, url: selected.url || task.url, name: nameUnknown(task.name) ? selected.name : task.name };
+              try { localStorage.setItem(LS.chat, JSON.stringify(selected)); } catch {}
             }
           }
         }
+        saveFocus();
         renderTasks();
         // A saved deep link can point at a thread no longer listed, with no composer.
         // Restore only after this site's results arrive. A user's click always takes precedence.
@@ -1315,7 +1304,7 @@
             restoreTask = null;
             const task = (url && group?.tasks.find(t => t.url === url)) ||
               group?.tasks.find(t => t.name === name && (!url || !t.url || t.url === url));
-            if (task) void selectTask({ site, name:task.name, url:task.url || url });
+            if (task) void selectTask({ site, name:task.name, id:task.id || '', url:task.url || url });
             else localStorage.removeItem(LS.chat);
           }
         }
@@ -1377,37 +1366,6 @@
     const list = $('#taskList'); list.innerHTML = '';
     let visibleCount = 0;
     const query = ($('#taskSearch')?.value || '').trim().toLocaleLowerCase();
-    if (!query) {
-      const seen = new Set();
-      const items = [...focus.pinned, ...focus.recent].filter((t) => { const k = focusKey(t); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 8);
-      if (items.length) {
-        const g = document.createElement('div'); g.className = 'focusgroup';
-        g.innerHTML = '<div class="title">关注</div>';
-        for (const t of items) {
-          const cur = isPageCurrent(t.site, t);
-          const rs = rowState(t.site, t);
-          const d = document.createElement('div');
-          d.className = 'taskitem' + (sameFocus(selected, t) ? ' sel' : '') + (cur ? ' cur' : '');
-          d.title = t.name + ' · ' + siteName(t.site) + ' · ' + rs.title + (cur ? ' · 浏览器页面当前显示' : '');
-          d.innerHTML = `<span class="st ${rs.state}"></span>` + provider(t.site) + `<span class="n">${esc(t.name)}</span>` +
-            (cur ? '<span class="curmark" title="浏览器页面当前显示这个会话" aria-label="页面当前">▶</span>' : '') +
-            (focusUnread.has(focusKey(t)) && !sameFocus(selected, t) ? '<span class="unreadbadge" title="有新回复">新</span>' : '') +
-            `<span class="ctx">${esc(siteName(t.site).split(' · ')[1] || '')}</span>`;
-          d.onclick = () => selectTask({ site: t.site, name: t.name, id: t.id || '', url: t.url });
-          d.tabIndex = 0;
-          d.onkeydown = (e) => { if (e.target === d && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); d.click(); } };
-          const pin = document.createElement('button');
-          pin.className = 'pinbtn' + (isFocusPinned(t) ? ' pinned' : '');
-          pin.title = isFocusPinned(t) ? '取消钉选' : '钉选到关注区';
-          pin.setAttribute('aria-label', pin.title);
-          pin.innerHTML = '<svg viewBox="0 0 24 24" fill="' + (isFocusPinned(t) ? 'currentColor' : 'none') + '" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5M9 3h6l1 7 3 3H5l3-3z"/></svg>';
-          pin.onclick = (ev) => { ev.stopPropagation(); toggleFocusPin(t); };
-          d.appendChild(pin);
-          g.appendChild(d);
-        }
-        list.appendChild(g);
-      }
-    }
     for (const site of siteKeys()) {
       const g = document.createElement('div'); g.className = 'sitegroup';
       const t = taskLists[site] || { tasks: [] };
@@ -1437,19 +1395,11 @@
         const canAny = task.kind !== 'main' && (caps.rename || caps.archive || caps.del);
         const ord = /^(.*) #(\d+)$/.exec(task.name);
         const shown = ord ? `${ord[1]} (${ord[2]})` : task.name;
-        d.innerHTML = `<span class="st ${state}"></span><span class="n" title="${esc(task.name)}">${esc(shown)}</span>` + (cur ? '<span class="curmark" title="浏览器页面当前显示这个会话" aria-label="页面当前">▶</span>' : '') +
+        d.innerHTML = `<span class="st ${state}"></span><span class="n" title="${esc(task.name)}">${esc(shown)}</span>` +
           (focusUnread.has(focusKey({ site, ...task })) && !sameTask(selected, { site, ...task }) ? '<span class="unreadbadge" title="有新回复">新</span>' : '');
         d.onclick = () => selectTask({ site, name: task.name, id: task.id || '', url: task.url });
         d.tabIndex = 0;
         d.onkeydown = (e) => { if (e.target === d && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); d.click(); } };
-        { const pin = document.createElement('button');
-          const pinned = isFocusPinned({ site, ...task });
-          pin.className = 'pinbtn' + (pinned ? ' pinned' : '');
-          pin.title = pinned ? '取消钉选' : '钉选到关注区';
-          pin.setAttribute('aria-label', pin.title);
-          pin.innerHTML = '<svg viewBox="0 0 24 24" fill="' + (pinned ? 'currentColor' : 'none') + '" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5M9 3h6l1 7 3 3H5l3-3z"/></svg>';
-          pin.onclick = (ev) => { ev.stopPropagation(); toggleFocusPin({ site, name: task.name, id: task.id || '', url: task.url }); };
-          d.appendChild(pin); }
         if (task.kind !== 'main') {
           const more = document.createElement('button'); more.className = 'more'; more.title = canAny ? '管理这个会话' : '这个站点不支持改名/归档/删除'; more.textContent = '⋯';
           more.onclick = (ev) => { ev.stopPropagation(); openTaskMenu(ev.currentTarget, { site, name: task.name, url: task.url }, caps); };
@@ -1460,7 +1410,7 @@
       const cn = currentName(site);
       if (!t.loading && cn && !t.tasks.some((x) => isPageCurrent(site, x))) {
         const e = document.createElement('div'); e.className = 'curhint'; e.title = cn;
-        e.textContent = cn.startsWith('https://') || /^[0-9a-f-]{36}$/i.test(cn) ? '▶ 页面当前会话未在列表中' : '▶ 页面当前显示：' + cn; g.appendChild(e);
+        e.textContent = cn.startsWith('https://') || /^[0-9a-f-]{36}$/i.test(cn) ? '页面当前会话未在列表中' : '页面当前显示：' + cn; g.appendChild(e);
       }
       if (t.error) { const e = document.createElement('div'); e.className = 'hint'; e.style.padding = '4px 8px'; e.textContent = t.error; g.appendChild(e); }
       list.appendChild(g);
@@ -1518,8 +1468,8 @@
     try {
       await api('POST', '/api/session/' + action, { ...t, ...(extra || {}) });
       toast({ rename: '✅ 已改名', archive: '✅ 已归档', unarchive: '✅ 已恢复', delete: '✅ 已删除' }[action] || '✅ 完成');
-      if (action === 'rename' && extra?.newName) { if (selected && sameTask(selected, t)) selected = { ...selected, name: extra.newName }; for (const list of [focus.pinned, focus.recent]) for (const e of list) if (sameFocus(e, t)) e.name = extra.newName; saveFocus(); }
-      if (action === 'archive' || action === 'delete') { focus.pinned = focus.pinned.filter((e) => !sameFocus(e, t)); focus.recent = focus.recent.filter((e) => !sameFocus(e, t)); saveFocus(); }
+      if (action === 'rename' && extra?.newName) { if (selected && sameTask(selected, t)) selected = { ...selected, name: extra.newName }; for (const e of focus.recent) if (sameFocus(e, t)) e.name = extra.newName; saveFocus(); }
+      if (action === 'archive' || action === 'delete') { focus.recent = focus.recent.filter((e) => !sameFocus(e, t)); saveFocus(); }
       if ((action === 'archive' || action === 'delete') && selected && sameTask(selected, t)) showOverview();
       if (selected && selected.site === t.site && selected.name === t.name && action !== 'rename') showOverview();
       await loadTasks(true);
@@ -1617,7 +1567,7 @@
       col.appendChild(b);
     } else if (!tx.showing) {
       const b = document.createElement('div'); b.className = 'banner slim';
-      b.innerHTML = '<span>浏览器当前显示其他会话（左侧栏 ▶ 为页面当前）。</span><button class="ghost sm">切回此会话</button>';
+      b.innerHTML = '<span>浏览器当前显示其他会话（左侧栏橙色外圈为页面当前）。</span><button class="ghost sm">切回此会话</button>';
       b.querySelector('button').onclick = () => selectTask(t); col.appendChild(b);
     } else if (tx.hasMoreOlder && tx.messages.length) {
       const lm = document.createElement('div'); lm.className = 'loadmore'; lm.textContent = tx.loading ? '加载更早的消息…' : '↑ 加载更早的消息'; lm.onclick = () => loadOlder(); col.appendChild(lm);
@@ -1895,20 +1845,24 @@
   }
   $('#logoBtn').onclick = showOverview;
   // Chat tabs are the hub user's focus: only hub actions change `selected`.
-  // Remote page switches update the sidebar ▶ mark (status.current), never this.
+  // Remote page switches update the sidebar ring mark (status.current), never this.
   let selectSeq = 0;
   async function selectTask(t, healed) {
     // Tabs persist url:'' when the task URL was never learned; an empty or
     // home URL is not identity — sending it resolved the side chat as Main
     // on the hub, so the remote page never switched. Enrich from the task
     // list when possible, else omit url and let the hub resolve by name.
-    if (!t.url || (t.name !== 'Main chat' && !urlIdOf(t.url))) {
+    if (!idOfTask(t) || !t.url || (t.name !== 'Main chat' && !urlIdOf(t.url))) {
       const known = (taskLists[t.site]?.tasks || []).find((x) => (idOfTask(t) && idOfTask(x) === idOfTask(t)) || x.name === t.name);
-      t = { ...t, name: (known && !nameUnknown(known.name)) ? known.name : t.name, id: idOfTask(t) || idOfTask(known || {}), url: known?.url || undefined };
+      const recent = focus.recent.find((x) => sameFocus(x, t));
+      t = { ...t, name: (known && !nameUnknown(known.name)) ? known.name : t.name,
+        id: idOfTask(t) || idOfTask(known || {}) || idOfTask(recent || {}),
+        url: (urlIdOf(t.url) ? t.url : '') || known?.url || recent?.url || undefined };
     }
     // Re-clicking the chat already showing: just refresh, no reopen round trip.
     if (!healed && sameTask(selected, t) && tx.showing && !tx.opening) { readTx(); return; }
     const mySeq = ++selectSeq;
+    const prevSelected = selected, prevTx = tx;
     restoreTask = null;
     if (selected && !sameTask(selected, t)) markSeen();
     $('.col.tx').classList.remove('home');
@@ -1918,7 +1872,7 @@
     renderTx();
     const me = selected, myTx = tx;
     try {
-      const r = await api('POST', '/api/session/open', { ...t, full: !myTx.messages.length });
+      const r = await api('POST', '/api/session/open', { ...t, full: !myTx.messages.length }, 25000);
       if (selected !== me || tx !== myTx || mySeq !== selectSeq) return;
       if (r?.superseded || (r && urlIdOf(t.url) && urlIdOf(r.url) && urlIdOf(t.url) !== urlIdOf(r.url))
           || (r?.showing && r.task?.name && (r.task.name === 'Main chat') !== (t.name === 'Main chat'))) {
@@ -1929,26 +1883,35 @@
         mergeTx(r.messages); myTx.showing = true; myTx.url = r.url || myTx.url; myTx.activity = r.activity || null; myTx.hasMoreOlder = r.hasMoreOlder; cachePut(me);
         { const rid = urlIdOf(r.url) || idOfTask(r.task || {});
           if (rid || r.url) {
-            if (selected === me) { if (!idOfTask(me) && rid) me.id = rid; if (r.url) me.url = r.url; if (nameUnknown(me.name) && r.task && !nameUnknown(r.task.name)) me.name = r.task.name; localStorage.setItem(LS.chat, JSON.stringify(me)); }
+            if (selected === me) { if (!idOfTask(me) && rid) me.id = rid; if (r.url) me.url = r.url; if (nameUnknown(me.name) && r.task && !nameUnknown(r.task.name)) me.name = r.task.name; localStorage.setItem(LS.chat, JSON.stringify(me)); touchRecent(me); }
           } }
       } else if (r && !r.superseded) {
         myTx.showing = !!r.showing; myTx.url = r.url || myTx.url; myTx.activity = r.activity || null;
       }
     } catch (e) {
       if (selected !== me || tx !== myTx || mySeq !== selectSeq) return;
-      myTx.opening = false; renderTx();
-      if (!healed && /不一致|没有任务|not found|未落到|仍未显示/.test(e.message)) { await healStaleTab(t); return; }
-      toast(e.message, 'error');
+      myTx.opening = false;
+      if (!healed && /不一致|没有任务|not found|未落到|仍未显示/.test(e.message)) { await healStaleTab(t, prevSelected, prevTx); return; }
+      // Failure must never strand the UI on 正在切换： restore the previous
+      // selection + content and say what happened.
+      toast('打开「' + t.name + '」失败：' + e.message, 'error');
+      if (prevSelected && !sameTask(prevSelected, t)) {
+        selected = prevSelected; tx = prevTx; tx.opening = false;
+        try { localStorage.setItem(LS.chat, JSON.stringify(prevSelected)); } catch {}
+        renderTx(); renderAgentBar(); renderTasks(); schedulePoll();
+        return;
+      }
+      renderTx();
     }
     if (selected !== me || tx !== myTx || mySeq !== selectSeq) return;
     myTx.opening = false; renderTx(); renderAgentBar(); renderTasks(); schedulePoll();
-    loadStatus(true); // sidebar ▶ mark catches up with where the page landed
+    loadStatus(true); // sidebar ring mark catches up with where the page landed
     if (awaiting.has(chatKeyOf(me)) || myTx.dirty) { myTx.dirty = false; await readTx(); }
   }
   // The tab's task was renamed/deleted on the site: refresh the list once and
   // rebind (same URL, new name / same name, new URL) or drop the dead tab.
-  async function healStaleTab(t) {
-    await loadTasks(true);
+  async function healStaleTab(t, prevSelected, prevTx) {
+    await Promise.race([loadTasks(true), new Promise((res) => setTimeout(res, 10000))]);
     // The user may have clicked another tab while the list refreshed:
     // healing must never steal the selection back.
     if (!selected || !sameTask(selected, t)) return;
@@ -1974,6 +1937,11 @@
       return;
     }
     toast('打开「' + t.name + '」失败，请重试', 'error');
+    if (prevSelected && !sameTask(prevSelected, t)) {
+      selected = prevSelected; tx = prevTx; tx.opening = false;
+      try { localStorage.setItem(LS.chat, JSON.stringify(prevSelected)); } catch {}
+      renderTx(); renderAgentBar(); renderTasks(); schedulePoll();
+    } else if (tx) { tx.opening = false; renderTx(); }
   }
   async function readTx() {
     if (!selected) return;
@@ -1988,7 +1956,7 @@
       const r = await api('POST', '/api/session/read', { ...me, full: !myTx.messages.length });
       if (selected !== me || tx !== myTx) return;
       // Page moved to another conversation (remote user switched): keep the
-      // hub tab, mark showing=false; the sidebar ▶ shows where the page is.
+      // hub tab, mark showing=false; the sidebar ring shows where the page is.
       tx.showing = r.showing && !(urlIdOf(me.url) && urlIdOf(r.url) && urlIdOf(me.url) !== urlIdOf(r.url));
       tx.url = r.url || tx.url;
       tx.activity = r.showing ? r.activity || null : null;
@@ -2242,7 +2210,7 @@
     const input = d.querySelector('input'), list = d.querySelector('.plist');
     let items = [], sel = 0;
     const all = () => { const rest = allSiteKeys().flatMap((site) => (taskLists[site]?.tasks || []).map((task) => ({ site, name: task.name, id: task.id || '', url: task.url })));
-      const seen = new Set(); const head = [...focus.pinned, ...focus.recent].filter((t) => { const k = focusKey(t); if (seen.has(k)) return false; seen.add(k); return true; });
+      const seen = new Set(); const head = [...focus.recent].filter((t) => { const k = focusKey(t); if (seen.has(k)) return false; seen.add(k); return true; });
       return [...head, ...rest.filter((t) => !head.some((h) => sameFocus(h, t)))]; };
     const paint = () => {
       const q = input.value.trim().toLocaleLowerCase();
@@ -2670,7 +2638,7 @@
         if (connect[key]) return; // one trailing run at the interval boundary, never pushed back
         connect[key] = setTimeout(() => { connect[key] = null; connect[key + 'At'] = Date.now(); run(); }, ms - since);
       };
-      // Sidebar always mirrors the remote page (▶ mark + list); the chat tab
+      // Sidebar always mirrors the remote page (ring mark + list); the chat tab
       // is the hub user's focus and never follows a remote switch.
       gated('pageStatusTimer', 300, async () => {
         await loadStatus(true);

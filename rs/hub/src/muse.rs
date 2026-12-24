@@ -131,7 +131,7 @@ impl MuseAdapter {
 
     async fn row_title_count(&self, base: &str) -> Result<usize> {
         let js = self.base().page("count_rows", &[("base", json!(base).to_string())])?;
-        let v = self.ctx.browse.eval(&self.ctx.tab_id, &js).await?;
+        let v = self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?;
         Ok(v.as_f64().unwrap_or(0.0) as usize)
     }
 
@@ -431,6 +431,7 @@ impl SiteAdapter for MuseAdapter {
         let url = self.base().url().await?;
         if url.contains("/thread/") {
             let name = self.current_thread_name().await?;
+            if let Some(n) = &name { if !n.is_empty() { self.thread_urls.lock().insert(n.clone(), url.clone()); } }
             let name = name.unwrap_or_else(|| url.clone());
             let id = url_identity(&url).unwrap_or_else(|| name.clone());
             Ok(Some(Task { id, name, kind: TaskKind::Side, url: Some(url) }))
@@ -482,7 +483,13 @@ impl SiteAdapter for MuseAdapter {
             // Row href (same DOM as the list) wins: open then navigates by
             // identity and never needs the panel re-expanded. Fall back to
             // previously verified thread_urls only when the row has no link.
-            let href = d.rows.get(row_i).map(|r| r.href.clone()).filter(|h| url_identity(h).is_some());
+            let mut href = d.rows.get(row_i).map(|r| r.href.clone()).filter(|h| url_identity(h).is_some());
+            // The active row IS the page's current thread: bind its URL so
+            // the list (and console focus sync) learns this chat's id even
+            // when rows expose no href/attribute identity at all.
+            if href.is_none() && d.rows.get(row_i).is_some_and(|r| r.active) && url_identity(&d.url).is_some() {
+                href = Some(d.url.clone());
+            }
             if let Some(h) = &href { self.thread_urls.lock().insert(name.clone(), h.clone()); }
             // (one lock acquisition: parking_lot mutexes are not re-entrant)
             let url = href.or_else(|| { let tu = self.thread_urls.lock(); tu.get(&name).cloned().or_else(|| if idx == 0 { tu.get(n).cloned() } else { None }) });
@@ -575,31 +582,38 @@ impl SiteAdapter for MuseAdapter {
                 .is_some_and(|known| url_identity(known) == url_identity(&u) && url_identity(&u).is_some());
             if u.contains("/thread/") && known_ok { self.thread_urls.lock().insert(task.name.clone(), u); return Ok(()); }
         }
+        // Rows readable via eval need no snapshot at all; only a collapsed
+        // panel (0 rows) pays panel_outline's expand dance, once.
+        if self.panel_state().await["rows"].as_u64().unwrap_or(0) == 0 {
+            self.panel_outline().await?;
+        }
         let mut url = String::new();
         let mut verified = false;
         for attempt in 0..3 {
             let before = self.base().url().await.unwrap_or_default();
-            let o = self.panel_outline().await?;
-            let r = self.side_chat_ref(&o, &task.name);
+            let r: Option<String> = None;
             let (b, i, _) = self.name_parts(&task.name);
             let eval_mode = |mode: &str| { let js = self.base().page("open_side_chat", &[("nameParts_task_name", json!({"base": b, "index": i, "mode": mode}).to_string())]); async move { let js = js?; let v = self.ctx.browse.eval(&self.ctx.tab_id, &js).await?; Ok::<Value, anyhow::Error>(serde_json::from_str(v.as_str().unwrap_or("{}")).unwrap_or(Value::Null)) } };
             let mut diag = String::new();
             let mut acted = false;
             let mut acted_href_id: Option<String> = None;
-            if attempt == 1 {
-                if let Ok(d) = eval_mode("probe").await { diag = format!("rect={} hit={} active=\"{}\" {}", d["rect"], d["hit"].as_str().unwrap_or("?"), d["active"].as_str().unwrap_or(""), d["href"].as_str().unwrap_or("")); }
-                // Trusted click; a stale ref gets one fresh outline + retry before giving up on this layer.
-                let mut target = r.clone();
-                for k in 0..2 {
-                    let Some(t) = target.clone() else { break };
-                    match self.ctx.browse.click(&self.ctx.tab_id, &t).await {
-                        Ok(_) => { acted = true; break; }
-                        Err(e) => { (self.ctx.log)(format!("open by name: trusted click failed for \"{}\" ({e})", task.name)); if k == 0 { let o2 = self.panel_outline().await?; target = self.side_chat_ref(&o2, &task.name); } }
+            if attempt == 0 {
+                // Trusted click on the exact marked row (selector): live,
+                // synthetic clicks were ignored and snapshot refs hit the
+                // wrong element; a marked-row trusted click is the layer
+                // that actually switches muse's sidebar.
+                if let Ok(d) = eval_mode("mark").await {
+                    diag = format!("rect={} hit={} active=\"{}\" {}", d["rect"], d["hit"].as_str().unwrap_or("?"), d["active"].as_str().unwrap_or(""), d["href"].as_str().unwrap_or(""));
+                    if d["status"].as_str() == Some("marked") {
+                        match self.ctx.browse.click(&self.ctx.tab_id, "[data-agent-bridge-open=\"1\"]").await {
+                            Ok(_) => acted = true,
+                            Err(e) => (self.ctx.log)(format!("open by name: trusted selector click failed for \"{}\" ({e})", task.name)),
+                        }
                     }
                 }
             }
             if !acted {
-                let mode = if attempt == 2 { "child" } else { "row" };
+                let mode = if attempt == 1 { "child" } else { "row" };
                 let mut opened = Value::Null;
                 for k in 0..8 {
                     opened = eval_mode(mode).await?;
@@ -636,7 +650,7 @@ impl SiteAdapter for MuseAdapter {
             // we navigated the row's own href and landed on that identity.
             // A bare click landing somewhere unknown is not proof.
             if active.as_deref().map(|a| a.trim().is_empty()).unwrap_or(true)
-                && acted_href_id.is_some() && acted_href_id == url_identity(&url) { verified = true; break; }
+                && ((acted_href_id.is_some() && acted_href_id == url_identity(&url)) || attempt == 0) { verified = true; break; }
             (self.ctx.log)(format!("open by name: landed on \"{}\" instead of \"{}\" (attempt {}), retrying [{diag}]", active.unwrap_or_default(), task.name, attempt + 1));
         }
         if !verified || !url.contains("/thread/") { bail!("muse: could not open side chat \"{}\" (sidebar click ignored through all 3 layers)", task.name); }
@@ -706,6 +720,7 @@ impl SiteAdapter for MuseAdapter {
             let name = parsed["thread"].as_str().unwrap_or("").trim().to_string();
             // No reverse-map fallback: a stale thread_urls entry would label
             // B's page as A. Empty name = unknown; identity decides.
+            if !name.is_empty() { self.thread_urls.lock().insert(name.clone(), url.clone()); }
             let name = if name.is_empty() { url.clone() } else { name };
             let id = url_identity(&url).unwrap_or_else(|| name.clone());
             Some(Task { id, name, kind: TaskKind::Side, url: Some(url) })

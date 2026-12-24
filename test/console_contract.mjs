@@ -50,8 +50,16 @@ ok(html.includes('暂无已配对节点'), 'sites area empty state is nodes-only
 
 // No top chat tab bar; sidebar selection + page-current mark.
 ok(!html.includes('agent_bridge_tabs') || html.includes("removeItem('agent_bridge_tabs')"), 'tab bar state only cleared, never rendered');
-ok(html.includes('curmark') && html.includes('isPageCurrent'), 'sidebar page-current mark wired');
-ok(html.includes('sameFocus(selected, t)'), 'sidebar selection highlight wired');
+ok(!html.includes('curmark') && html.includes('.taskitem.cur .st') && html.includes('isPageCurrent'), 'page-current is outer ring on state dot, no triangle');
+ok(html.includes('sameTask(selected, { site, ...task })'), 'sidebar selection highlight wired');
+// Single list (April 2026-12-25): no focus area, no pins, sessions have
+// no offline state (node/site level in group header), Main first + recent sort.
+ok(!html.includes('focusgroup') && !html.includes('pinbtn') && !html.includes('关注'), 'no focus area / pin buttons');
+ok(!html.includes("state: 'off'"), 'session rows have no offline state');
+ok(html.includes("a[0].kind === 'main'") && html.includes('recentAt(site, b[0])'), 'Main chat first, then recent-use sort');
+// Open failure: bounded wait, previous selection/content restored.
+ok(html.includes("'/api/session/open', { ...t, full: !myTx.messages.length }, 25000"), 'open has 25s UI timeout');
+ok(html.includes('prevSelected') && html.includes('selected = prevSelected; tx = prevTx'), 'open failure restores previous selection/content');
 
 // Send/read: target locked at send start, read identity guarded.
 ok(html.includes("{ ...target, text: t }"), 'send posts to the locked target');
