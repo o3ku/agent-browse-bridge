@@ -37,7 +37,10 @@ claim tab**（非 manifest content script，非 claim 页不注入），文档�
 提交后重注入，claim 结束时停止；注入/停止按 tab 串行，SW 每代的
 generation token 种入两世界，新代替换扩展重载后的孤儿桥/观察器（继承
 指纹基线，事件不断流）且注入后校验两世界确实装上。SW 侧对 `page`
-事件限流合并（200 ms 窗口，伪造 postMessage 洪泛不钉 SW/hub）；
+事件限流合并（200 ms 窗口，伪造 postMessage 洪泛不钉 SW/hub）。信任层级
+说明：MAIN 世界与页面脚本同级，页面脚本可以伪造 page 事件、也可以发
+`__abPageObserverStop` 停掉观察器——两者都只是自损这条提示通道（hub
+收到事件只重读状态、轮询校准兜底），不构成越权；
 SW/hub 离线时事件直接丢弃不排队，hub 轮询校准兜底。注入状态见
 `status.observerSites`（注入失败不假报）。
 

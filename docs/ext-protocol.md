@@ -134,7 +134,7 @@
 | event | params | 说明 |
 |---|---|---|
 | `pong` | `{}` | 回 hub 的 `ping`（§7），必须回 |
-| `page` | `{site, kind}`，`kind ∈ {"transcript"（消息行/指纹变化）, "activity"（活动芯片/状态变化）, "navigated"（文档级导航提交）}` | 观察器指纹变化；hub 转发 `bus.page_event(<站点键>, kind)` → SSE / fed-events。只报「变了」，不带页面内容 |
+| `page` | `{site, kind}`，`kind ∈ {"transcript"（消息行/指纹变化）, "activity"（活动芯片/状态变化）, "navigated"（文档级导航提交或 SPA 路径变化，SW 对与 `tab navigated` 重叠部分去重）}` | 观察器指纹变化；hub 转发 `bus.page_event(<站点键>, kind)` → SSE / fed-events。只报「变了」，不带页面内容 |
 | `tabs` | `{tabs: [{tabId, url, title, active, lastAccessed, marked}]}` | 候选清单（仅 muse.ai / hark.com 域名）；`marked` = 是否在 `abTabs`。hello 后必发；变化触发只认 `changeInfo.url` / `status === "complete"` / `onCreated` / `onRemoved` / `onActivated`，合并后 500 ms 尾沿发送，内容相同不发 |
 | `tab` | `{site, tabId, change: "closed" \| "navigated", url}` | claim 的 tab 发生**任何**文档级导航（含 hub 发起的 `navigate`/`reload`、用户点链接）→ `navigated`（`url` 必填）；关闭 → `closed`（`url` 为该 tab 最后记录的 URL）；claim 被换页/导航站外/`close`/`close_tab`/`open fresh` 结束 claim 时同样发 `closed`。hub 收到 `navigated` 时同时发 `bus.page_event(<站点键>, "navigated")`。`site` 为族名 |
 | `attach` | `{site, attached: bool, reason?}` | debugger attach/detach 状态变化；`reason ∈ idle_detach \| devtools \| canceled_by_user \| tab_gone \| release`。`site` 为族名 |

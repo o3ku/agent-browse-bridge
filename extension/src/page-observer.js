@@ -6,7 +6,8 @@
 // document commit (webNavigation.onCommitted).
 //
 // Generation: the SW seeds window.__abPageGeneration (a fresh token per
-// SW lifetime) into this world immediately before injecting this file,
+// SW lifetime; page-readable, generation marker only, not a secret and
+// never used for authentication) into this world before injecting,
 // mirroring the ISOLATED bridge. Same generation re-injection is a
 // no-op; a different generation replaces the previous observer (e.g.
 // the one orphaned by an extension reload, whose guard used to block
@@ -72,8 +73,15 @@
   const fingerprint = () => {
     // Message rows: muse rows carry data-message-id (data-message-item on
     // older builds); hark rows do too, with the bubble nested inside, so
-    // bubble selectors are only a fallback when no row ids exist.
-    let items = document.querySelectorAll('[data-message-item], [data-message-id]');
+    // bubble selectors are only a fallback when no row ids exist. Scope
+    // to the transcript log first (as hub's muse signature does): sidebar
+    // or preview cards carrying the same attribute would otherwise land
+    // in items[last] and mask streaming growth when count is unchanged.
+    let items = document.querySelectorAll(
+      '[role="log"] [data-message-item], [role="log"] [data-message-id]');
+    if (!items.length) {
+      items = document.querySelectorAll('[data-message-item], [data-message-id]');
+    }
     if (!items.length) {
       items = document.querySelectorAll('[data-bubble-id], [data-testid="message-bubble"]');
     }

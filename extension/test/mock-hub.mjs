@@ -25,6 +25,14 @@ const flush = async () => {
   for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r));
 };
 
+// Observer inject/stop run in the background of claim/open/release
+// (PR #8 review): assertions on inject/stop calls await the per-tab
+// queue tails first.
+const observerIdle = async (tabs) => {
+  await Promise.all([...tabs.observerQueues.values()]);
+  await flush();
+};
+
 class FakeTimers {
   constructor() {
     this.now = 0;
@@ -1370,6 +1378,7 @@ function makeObserverPage(timers) {
     typing: false,
     read: false,
     askButtons: null, // null: no ask row; else [{label, disabled}]
+    sidebarCards: [], // data-message-id outside [role=log] (preview cards)
   };
   const el = (attrs, text, extra = {}) => ({
     textContent: text,
@@ -1386,7 +1395,10 @@ function makeObserverPage(timers) {
     },
     querySelectorAll(sel) {
       if (sel.includes('data-message-id')) {
-        return page.messages.map((m) => el({ 'data-message-id': m.id }, m.text));
+        const rows = sel.includes('[role="log"]')
+          ? page.messages
+          : [...page.messages, ...page.sidebarCards];
+        return rows.map((m) => el({ 'data-message-id': m.id }, m.text));
       }
       if (sel.includes('data-bubble-id')) return [];
       if (sel === 'button') return page.buttons.map(buttonEl);
@@ -1441,6 +1453,13 @@ await test('observer: fingerprint gate, 200ms coalescing, kind判定, stop/reins
   mutate(); mutate();
   await timers.advance(200);
   assert.deepEqual(kinds(), []);
+
+  // A data-message-id card outside [role=log] growing is not transcript
+  // activity (fingerprint scopes to the log first, PR #8 review).
+  page.sidebarCards.push({ id: 'card1', text: 'preview' });
+  mutate();
+  await timers.advance(200);
+  assert.deepEqual(kinds(), [], 'sidebar card outside role=log ignored');
 
   // Streaming growth + a new row inside one window coalesce into a
   // single transcript event at the trailing edge.
@@ -1595,8 +1614,10 @@ await test('observer lifecycle: claim-only inject, commit re-inject, switch/rele
   const pageEvents = () => events.filter((e) => e.event === 'page').map((e) => e.params);
 
   await tabs.claim({ site: 'muse', tabId: 71 });
+  await observerIdle(tabs);
   assert.deepEqual(adapter.injectCalls, [71], 'only the claim tab is injected');
   await tabs.claim({ site: 'muse', tabId: 71 }); // hub re-claim after tabs event
+  await observerIdle(tabs);
   assert.deepEqual(adapter.injectCalls, [71], 'idempotent claim does not re-inject same URL');
   assert.deepEqual((await tabs.status()).observerSites, ['muse']);
 
@@ -1619,6 +1640,7 @@ await test('observer lifecycle: claim-only inject, commit re-inject, switch/rele
 
   // Claim switch stops the old tab's observer; its late events drop.
   await tabs.claim({ site: 'muse', tabId: 72 });
+  await observerIdle(tabs);
   assert.deepEqual(adapter.stopCalls, [71]);
   assert.deepEqual(adapter.injectCalls, [71, 71, 72]);
   assert.equal(await tabs.onPageEvent(71, 'transcript'), false);
@@ -1631,15 +1653,18 @@ await test('observer lifecycle: claim-only inject, commit re-inject, switch/rele
 
   // Release stops the observer too.
   await tabs.release({ site: 'muse' });
+  await observerIdle(tabs);
   assert.deepEqual(adapter.stopCalls, [71, 72]);
   assert.deepEqual((await tabs.status()).observerSites, []);
 
   // Injection failure never fails the claim; the next re-claim retries.
   adapter.injectError = new Error('tab still loading');
   await tabs.claim({ site: 'hark', tabId: 73 });
+  await observerIdle(tabs);
   assert.deepEqual((await tabs.status()).observerSites, []);
   adapter.injectError = null;
   await tabs.claim({ site: 'hark', tabId: 73 });
+  await observerIdle(tabs);
   assert.deepEqual((await tabs.status()).observerSites, ['hark']);
   assert.equal(await tabs.onPageEvent(73, 'navigated'), true,
     'navigated with no recent tab event passes through');
@@ -1864,6 +1889,7 @@ await test('observer concurrency: force-fail retry, inject/stop serialised, floo
   const url = 'https://muse.ai/thread/a';
 
   await tabs.claim({ site: 'muse', tabId: 91 });
+  await observerIdle(tabs);
   assert.deepEqual(adapter.injectGenerations, ['gen-test'], 'generation seeded via adapter');
   assert.deepEqual((await tabs.status()).observerSites, ['muse']);
 
@@ -1876,6 +1902,7 @@ await test('observer concurrency: force-fail retry, inject/stop serialised, floo
   adapter.injectError = null;
   const injectsBeforeRetry = adapter.injectCalls.length;
   await tabs.claim({ site: 'muse', tabId: 91 });
+  await observerIdle(tabs);
   assert.equal(adapter.injectCalls.length, injectsBeforeRetry + 1, 're-claim retries injection');
   assert.deepEqual((await tabs.status()).observerSites, ['muse']);
 
@@ -1893,6 +1920,7 @@ await test('observer concurrency: force-fail retry, inject/stop serialised, floo
   releaseInject();
   await commit;
   await release;
+  await observerIdle(tabs);
   assert.deepEqual(adapter.observerOps.slice(-2), [['inject', 91], ['stop', 91]]);
   assert.deepEqual((await tabs.status()).observerSites, []);
   assert.equal(tabs.claimedTabId('muse'), null);
@@ -1901,6 +1929,7 @@ await test('observer concurrency: force-fail retry, inject/stop serialised, floo
   // claim before the release): queues behind the stop, then refuses
   // because the claim is gone. No observer leaks into the non-claim tab.
   await tabs.claim({ site: 'muse', tabId: 91 });
+  await observerIdle(tabs);
   let releaseStop;
   adapter.stopGate = new Promise((r) => { releaseStop = r; });
   const release2 = tabs.release({ site: 'muse' });
@@ -1913,6 +1942,7 @@ await test('observer concurrency: force-fail retry, inject/stop serialised, floo
   adapter.stopGate = null;
   releaseStop();
   await release2;
+  await observerIdle(tabs);
   assert.equal(await stale, false, 'stale inject refuses after claim ended');
   assert.equal(adapter.injectCalls.length, injectsBeforeStale, 'no injection into non-claim tab');
   assert.deepEqual((await tabs.status()).observerSites, []);
@@ -1920,6 +1950,7 @@ await test('observer concurrency: force-fail retry, inject/stop serialised, floo
   // Forged-event flood: 100 events in one tick -> one leading send,
   // one merged trailing send (highest-priority kind), nothing more.
   await tabs.claim({ site: 'muse', tabId: 91 });
+  await observerIdle(tabs);
   await timers.advance(1000); // clear the navigated dedupe window
   const pageBeforeFlood = pageEvents().length;
   const kinds = ['navigated', 'transcript', 'activity'];
@@ -2027,6 +2058,46 @@ await test('PR #7 review: detach race, attaching detach, reconcile, markers', as
     'debugger_busy',
   );
   connection.stop();
+});
+
+await test('observer work never blocks claim/open/release (PR #8 review)', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([
+    { id: 95, url: 'https://muse.ai/thread/a' },
+  ]);
+  const tabs = new TabManager(adapter, {
+    sendEvent: () => true, timers, now: () => timers.now,
+  });
+  // Inject gated (document_idle on a loading page): claim still returns.
+  let releaseInject;
+  adapter.injectGate = new Promise((r) => { releaseInject = r; });
+  await tabs.claim({ site: 'muse', tabId: 95 });
+  assert.equal(tabs.claimedTabId('muse'), 95, 'claim returns while inject in flight');
+  // open on the existing claim likewise; fresh open does not inject at
+  // all (about:blank), onDocumentCommitted covers it.
+  const opened = await tabs.open({ site: 'muse', url: 'https://muse.ai/thread/a' });
+  assert.equal(opened.tabId, 95);
+  adapter.injectGate = null;
+  releaseInject();
+  await observerIdle(tabs);
+  const injectsBeforeFresh = adapter.injectCalls.length;
+  const fresh = await tabs.open({ site: 'muse', url: 'https://muse.ai/thread/b', fresh: true });
+  await observerIdle(tabs);
+  assert.equal(adapter.injectCalls.length, injectsBeforeFresh,
+    'fresh open does not inject into about:blank');
+  await tabs.onDocumentCommitted(fresh.tabId, 'https://muse.ai/thread/b');
+  assert.equal(adapter.injectCalls.length, injectsBeforeFresh + 1,
+    'commit injects into the fresh tab');
+  // Stop gated (sendMessage to a document being replaced): release
+  // still returns, stop lands in the background.
+  let releaseStop;
+  adapter.stopGate = new Promise((r) => { releaseStop = r; });
+  await tabs.release({ site: 'muse' });
+  assert.equal(tabs.claimedTabId('muse'), null, 'release returns while stop in flight');
+  adapter.stopGate = null;
+  releaseStop();
+  await observerIdle(tabs);
+  assert.deepEqual((await tabs.status()).observerSites, []);
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

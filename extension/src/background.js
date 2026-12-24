@@ -107,9 +107,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
 // Page-event bridge (ISOLATED world, claim tab only) + options page.
 // The sender tab id is authoritative; TabManager re-checks it against the
 // current claims and drops the event when the hub is disconnected —
-// never queued (protocol §5). Deliberately no ensureConnected here:
-// page events can arrive in bursts and must not defeat the unauthorized
-// slow-retry cadence; alarms/backoff own reconnect.
+// never queued (protocol §5). No explicit ensureConnected here, but be
+// honest about the limit: a bridge sendMessage wakes a recycled SW and
+// the top-level connection.ensureConnected() at the bottom runs on every
+// cold start, so page events do indirectly trigger reconnect attempts.
+// What keeps that from defeating the unauthorized slow-retry cadence is
+// the SW's ~30 s idle recycling bounding cold starts, plus the
+// connection layer's own backoff; alarms/backoff own steady reconnect.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'ab-page-event') {
     if (sender.tab?.id != null) {

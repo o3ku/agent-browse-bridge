@@ -49,6 +49,9 @@ export class TabManager {
     // Fresh per SW lifetime: seeded into both page worlds on injection
     // so a new SW/extension generation replaces an orphaned bridge/
     // observer instead of being blocked by its guard (page-bridge.js).
+    // Math.random is fine: the token is page-readable in the MAIN world
+    // and only distinguishes SW generations — not a secret, never used
+    // for authentication.
     this.observerGeneration = opts.observerGeneration
       || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     this.observerQueues = new Map(); // tabId -> tail promise (inject/stop serialisation)
@@ -168,6 +171,17 @@ export class TabManager {
     return run;
   }
 
+  // Hub-facing claim/open/release must not await observer work: execute-
+  // Script defaults to document_idle, so injecting into a still-loading
+  // document waits for load (muse cold load 2-6 s) and would blow the
+  // §4 budgets (claim/release 5 s, open 15 s) for what is only a hint
+  // path. Fire-and-forget instead; the per-tab queue keeps inject/stop
+  // order, and the queued op re-checks the claim when it runs.
+  // onDocumentCommitted (no hub budget) may still await.
+  observerInBackground(op) {
+    op.catch((e) => this.log(`观察器操作失败：${e.message}`));
+  }
+
   ensureObserver(tabId, url, { force = false } = {}) {
     return this.enqueueObserver(tabId, async () => {
       await this.loadState();
@@ -285,7 +299,12 @@ export class TabManager {
         // already went out as a `tab` navigated event (onHistoryState-
         // Updated), which the hub turns into page_event("navigated").
         // Drop the duplicate; only a navigation webNavigation somehow
-        // missed reaches the hub through here.
+        // missed reaches the hub through here. Dedupe is one-way: if the
+        // route renders >200 ms before pushState, the observer event
+        // arrives first and the hub sees navigated twice (the tab event
+        // must be delivered, so it cannot be suppressed in return).
+        // Harmless — console trailing-throttle merges, a fed peer just
+        // re-reads once more.
         const recent = this.recentNav.get(tabId);
         if (recent && this.now() - recent.at < 1000) return false;
       }
@@ -342,8 +361,8 @@ export class TabManager {
     // Ending a claim ends its debugger session too (refs die with it, §6),
     // and stops the page observer unless the tab itself is closing (§5).
     await this.debugger.detachSite(site, detachReason);
-    if (!close) await this.stopObserver(tabId);
-    else await this.forgetObserver(tabId);
+    if (!close) this.observerInBackground(this.stopObserver(tabId));
+    else this.observerInBackground(this.forgetObserver(tabId));
     if (close) {
       await this.adapter.removeTab(tabId).catch(() => {});
     } else {
@@ -392,7 +411,9 @@ export class TabManager {
   // Called by the adapter glue for tab lifecycle changes. Returns nothing;
   // claim-tab close/navigation also emits the `tab` event (§5).
   async onTabRemoved(tabId) {
-    await this.forgetObserver(tabId);
+    // Not awaited: the forget queues behind any in-flight inject, which
+    // may be waiting on document_idle; claim cleanup must not wait on it.
+    this.observerInBackground(this.forgetObserver(tabId));
     this.cancelPendingPageEvent(tabId);
     this.pageEventGates.delete(tabId);
     await this.loadState();
@@ -454,7 +475,7 @@ export class TabManager {
       // event; do not re-mark or flap autoDiscardable. Still ensure the
       // observer: after an SW restart this re-claim is what restores it
       // (skipped when already injected at this URL).
-      await this.ensureObserver(tabId, tab.url);
+      this.observerInBackground(this.ensureObserver(tabId, tab.url));
       return { site, tabId };
     }
     if (previous != null) await this.dropClaim(site, previous);
@@ -462,7 +483,7 @@ export class TabManager {
     await this.saveClaims();
     await this.mark(tabId, site, tab.url);
     await this.setAutoDiscardable(tabId, false);
-    await this.ensureObserver(tabId, tab.url);
+    this.observerInBackground(this.ensureObserver(tabId, tab.url));
     this.scheduleTabs();
     return { site, tabId };
   }
@@ -489,7 +510,7 @@ export class TabManager {
     if (existingId != null && !fresh) {
       const existing = await this.adapter.getTab(existingId);
       if (existing && siteForUrl(existing.url) === site) {
-        await this.ensureObserver(existingId, existing.url);
+        this.observerInBackground(this.ensureObserver(existingId, existing.url));
         if (restoreWindow) await this.adapter.restoreWindow(existing.windowId);
         return { tabId: existingId };
       }
@@ -514,9 +535,9 @@ export class TabManager {
     await this.saveClaims();
     await this.mark(tab.id, site, url);
     await this.setAutoDiscardable(tab.id, false);
-    // Best effort: a fresh tab may not have committed yet, in which case
-    // onDocumentCommitted injects once the document lands.
-    await this.ensureObserver(tab.id, url);
+    // No immediate inject: a fresh tab is still on about:blank, so it
+    // would only log a failure; onDocumentCommitted injects once the
+    // real document lands.
     if (restoreWindow) await this.adapter.restoreWindow(tab.windowId);
     this.scheduleTabs();
     return { tabId: tab.id };
@@ -640,8 +661,11 @@ export class TabManager {
       tabs: await this.tabsPayload(),
       attachedSites: this.debugger.attachedSites(),
       evalVia: { ...this.evalVia }, // last eval path per site (§4)
-      // Sites whose claim tab the observer was last injected into (§5);
-      // diagnostics only, injection is best effort.
+      // Sites whose claim tab the observer was last injected into (§5),
+      // per this SW generation's injection records: between SW recycling
+      // and the hub re-claiming it reads empty even though the previous
+      // bridge/observer (content-script contexts outlive the SW) may
+      // still be working. Diagnostics only, injection is best effort.
       observerSites: [...this.claims]
         .filter(([, tabId]) => this.observerTabs.has(tabId))
         .map(([site]) => site),
