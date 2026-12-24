@@ -204,7 +204,16 @@ impl Sessions {
             task = tasks.iter().find(|t| strip(&t.name) == want).cloned();
         }
         if task.is_none() { if let Some(url) = usable_task_url(&r.site, &r.name, r.url.as_deref()) { task = Some(Task { id: url.clone(), name: r.name.clone(), kind: if family_of(&r.site) == "muse" { TaskKind::Side } else { TaskKind::Project }, url: Some(url) }); } }
-        let task = task.ok_or_else(|| anyhow!("[{}] 没有任务 \"{}\"", r.site, r.name))?;
+        let mut task = task.ok_or_else(|| anyhow!("[{}] 没有任务 \"{}\"", r.site, r.name))?;
+        // List and open must be same-source: a cached list entry without a
+        // URL would force open to re-find the row in a panel that may have
+        // collapsed since. Refresh the list once (same tab, same rows) to
+        // pick up the row href; failure keeps the cached task.
+        if task.url.is_none() && task.kind != TaskKind::Main {
+            if let Ok(fresh) = self.tasks(&r.site, true).await {
+                if let Some(t) = fresh.iter().find(|t| t.name == task.name && t.url.is_some()) { task = t.clone(); }
+            }
+        }
         Ok((task, adapter))
     }
 

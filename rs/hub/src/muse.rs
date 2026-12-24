@@ -38,6 +38,7 @@ struct ListRows {
 struct Row {
     #[serde(default)] title: String,
     #[serde(default)] active: bool,
+    #[serde(default)] href: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -455,7 +456,7 @@ impl SiteAdapter for MuseAdapter {
         let literal: std::collections::HashSet<&String> = names.iter().filter(|n| !n.is_empty() && n.as_str() != "Main chat").collect();
         let mut seen: HashMap<String, usize> = HashMap::new();
         let mut entries: Vec<(String, usize, Task)> = Vec::new();
-        for n in &names {
+        for (row_i, n) in names.iter().enumerate() {
             if n.is_empty() || n == "Main chat" { continue; }
             let idx = *seen.entry(n.clone()).or_insert(0);
             seen.insert(n.clone(), idx + 1);
@@ -469,8 +470,13 @@ impl SiteAdapter for MuseAdapter {
             if used.contains(&name) { continue; }
             used.insert(name.clone());
             if ordinal { ordinals.insert(name.clone(), (n.clone(), idx)); }
+            // Row href (same DOM as the list) wins: open then navigates by
+            // identity and never needs the panel re-expanded. Fall back to
+            // previously verified thread_urls only when the row has no link.
+            let href = d.rows.get(row_i).map(|r| r.href.clone()).filter(|h| url_identity(h).is_some());
+            if let Some(h) = &href { self.thread_urls.lock().insert(name.clone(), h.clone()); }
             // (one lock acquisition: parking_lot mutexes are not re-entrant)
-            let url = { let tu = self.thread_urls.lock(); tu.get(&name).cloned().or_else(|| if idx == 0 { tu.get(n).cloned() } else { None }) };
+            let url = href.or_else(|| { let tu = self.thread_urls.lock(); tu.get(&name).cloned().or_else(|| if idx == 0 { tu.get(n).cloned() } else { None }) });
             let t = Task { id: name.clone(), name: name.clone(), kind: TaskKind::Side, url };
             tasks.push(t.clone());
             entries.push((n.clone(), idx, t));
