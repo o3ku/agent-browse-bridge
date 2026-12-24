@@ -233,11 +233,23 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
     // The upgrade carries no bearer token by design (a page's WebSocket cannot set headers): the Origin must be
     // the extension's and the first frame is hello (token) or pair_request (see ext::session).
     if path == "/api/ext" || path.starts_with("/api/ext/") {
-        if path == "/api/ext" && req.headers().get("sec-websocket-version").is_some() {
+        // Any WebSocket-ish header routes to the upgrade handler (which validates Origin + upgrade and
+        // answers 403/400): a handshake must never fall through to console auth, whose 401 makes Chrome
+        // report "HTTP Authentication failed; no valid credentials available" and hides the real cause.
+        // Some virtual-NIC/proxy paths strip individual headers, so do not key on just one.
+        let h = req.headers();
+        let ws_like = h.get("sec-websocket-version").is_some() || h.get("sec-websocket-key").is_some()
+            || h.get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+            || h.get("connection").and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
+        if path == "/api/ext" && ws_like {
             let mut req = req;
             return Ok(match ext::ws_upgrade_response(&mut req) {
                 Ok((resp, ws_future)) => { let r = deps.ext.clone(); tokio::spawn(ext::session(r, ws_future, peer)); resp.map(|b| b.boxed()) }
-                Err((status, msg)) => eresp(status, msg),
+                Err((status, msg)) => {
+                    (deps.ext.log)(format!("ext: /api/ext 握手被拒（来源 {peer}，{status} {msg}，Origin {:?}）",
+                        req.headers().get("origin").and_then(|o| o.to_str().ok()).unwrap_or("")));
+                    eresp(status, msg)
+                }
             });
         }
         if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
