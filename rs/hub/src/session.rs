@@ -282,6 +282,18 @@ impl Sessions {
     /// or deleted on the site) refreshes the task list once and rebinds by
     /// URL identity or name instead of surfacing a bare mismatch error.
     pub async fn open(&self, r: &TaskRef) -> Result<ReadOut> {
+        let t0 = Instant::now();
+        let out = self.open_inner(r).await;
+        let ms = t0.elapsed().as_millis() as u64;
+        match &out {
+            Ok(o) => self.hub.bus.op("open", &r.site, r.id.as_deref(), &r.name, ms,
+                if o.superseded == Some(true) { "superseded" } else if o.showing { "showing" } else { "not_showing" }, None),
+            Err(e) => self.hub.bus.op("open", &r.site, r.id.as_deref(), &r.name, ms, "error", Some(&e.to_string())),
+        }
+        out
+    }
+
+    async fn open_inner(&self, r: &TaskRef) -> Result<ReadOut> {
         match self.open_once(r).await {
             Ok(out) => Ok(out),
             Err(e) => {
@@ -470,14 +482,24 @@ impl Sessions {
 
     /// Send only (fire and forget for the console, which polls the transcript itself).
     pub async fn send(&self, r: &TaskRef, text: &str, files: Vec<String>) -> Result<()> {
-        let (task, _) = self.resolve(r).await?;
-        self.hub.with_site(&r.site, |a| async move {
-            a.ensure_ready().await?;
-            a.open_task(&task).await?;
-            self.verify_page(&a, &task).await?;
-            if !files.is_empty() { a.upload_files(&task, &files).await?; }
-            a.send(text).await
-        }, None).await
+        let t0 = Instant::now();
+        let nfiles = files.len();
+        let out = async {
+            let (task, _) = self.resolve(r).await?;
+            self.hub.with_site(&r.site, |a| async move {
+                a.ensure_ready().await?;
+                a.open_task(&task).await?;
+                self.verify_page(&a, &task).await?;
+                if !files.is_empty() { a.upload_files(&task, &files).await?; }
+                a.send(text).await
+            }, None).await
+        }.await;
+        let ms = t0.elapsed().as_millis() as u64;
+        match &out {
+            Ok(()) => self.hub.bus.op("send", &r.site, r.id.as_deref(), &r.name, ms, &format!("sent files={nfiles}"), None),
+            Err(e) => self.hub.bus.op("send", &r.site, r.id.as_deref(), &r.name, ms, "error", Some(&e.to_string())),
+        }
+        out
     }
 
     /// Answer a pending authorization shown in the task's transcript (console buttons).
@@ -516,7 +538,11 @@ impl Sessions {
         let a = self.hub.adapter(site)?;
         if !a.caps().create { bail!("[{}] 不支持新建会话", site); }
         let first_text = first_text.to_string();
-        let task = self.hub.with_site(site, |a| async move { a.create_task(&first_text).await }, None).await?;
+        let t0 = Instant::now();
+        let task = match self.hub.with_site(site, |a| async move { a.create_task(&first_text).await }, None).await {
+            Ok(t) => { self.hub.bus.op("create", site, task_identity(&t).as_deref(), &t.name, t0.elapsed().as_millis() as u64, "created", None); t }
+            Err(e) => { self.hub.bus.op("create", site, None, "", t0.elapsed().as_millis() as u64, "error", Some(&e.to_string())); return Err(e); }
+        };
         self.task_cache.lock().remove(site);
         self.drop_current_cache();
         Ok(task)
@@ -525,7 +551,9 @@ impl Sessions {
         let (task, a) = self.resolve(r).await?;
         if !a.caps().rename { bail!("[{}] 不支持重命名", r.site); }
         if task.kind == TaskKind::Main { bail!("Main chat 不能重命名"); }
-        self.hub.with_site(&r.site, |a| async move { a.rename_task(&task, name).await }, None).await?;
+        let t0 = Instant::now();
+        if let Err(e) = self.hub.with_site(&r.site, |a| async move { a.rename_task(&task, name).await }, None).await { self.hub.bus.op("rename", &r.site, r.id.as_deref(), &r.name, t0.elapsed().as_millis() as u64, "error", Some(&e.to_string())); return Err(e); }
+        self.hub.bus.op("rename", &r.site, r.id.as_deref(), name, t0.elapsed().as_millis() as u64, "renamed", None);
         self.task_cache.lock().remove(&r.site);
         Ok(())
     }
@@ -533,7 +561,9 @@ impl Sessions {
         let (task, a) = self.resolve(r).await?;
         if !a.caps().archive { bail!("[{}] 不支持归档", r.site); }
         if task.kind == TaskKind::Main { bail!("Main chat 不能归档"); }
-        self.hub.with_site(&r.site, |a| async move { a.archive_task(&task).await }, None).await?;
+        let t0 = Instant::now();
+        if let Err(e) = self.hub.with_site(&r.site, |a| async move { a.archive_task(&task).await }, None).await { self.hub.bus.op("archive", &r.site, r.id.as_deref(), &r.name, t0.elapsed().as_millis() as u64, "error", Some(&e.to_string())); return Err(e); }
+        self.hub.bus.op("archive", &r.site, r.id.as_deref(), &r.name, t0.elapsed().as_millis() as u64, "archived", None);
         self.task_cache.lock().remove(&r.site);
         Ok(())
     }
@@ -550,7 +580,9 @@ impl Sessions {
         let (task, a) = self.resolve(r).await?;
         if !a.caps().del { bail!("[{}] 不支持删除", r.site); }
         if task.kind == TaskKind::Main { bail!("Main chat 不能删除"); }
-        self.hub.with_site(&r.site, |a| async move { a.delete_task(&task).await }, None).await?;
+        let t0 = Instant::now();
+        if let Err(e) = self.hub.with_site(&r.site, |a| async move { a.delete_task(&task).await }, None).await { self.hub.bus.op("remove", &r.site, r.id.as_deref(), &r.name, t0.elapsed().as_millis() as u64, "error", Some(&e.to_string())); return Err(e); }
+        self.hub.bus.op("remove", &r.site, r.id.as_deref(), &r.name, t0.elapsed().as_millis() as u64, "removed", None);
         self.task_cache.lock().remove(&r.site);
         Ok(())
     }
@@ -584,5 +616,228 @@ mod usable_url_tests {
             usable_task_url("muse", "Deploy updated Cloudflare worker", Some("https://muse.ai/thread/abc")).as_deref(),
             Some("https://muse.ai/thread/abc")
         );
+    }
+}
+
+/// Complex-scenario regressions (April 2026-12-24): frequent/concurrent
+/// switching, send-during-switch, disconnect/reconnect mid-switch,
+/// rename/delete then switch, old-extension refs (id only, no URL),
+/// home/collapsed-sidebar page state (name unreadable). A fake adapter
+/// stands in for the page; assertions are on identity: content must
+/// never land under another chat's name, and the last switch wins.
+#[cfg(test)]
+mod stress_tests {
+    use super::*;
+    use crate::adapter::{Caps, Probe};
+    use crate::hub::Bus;
+
+    #[derive(Default)]
+    struct FakeState {
+        tasks: Vec<Task>,
+        current: Option<Task>,
+        sent: Vec<(String, String)>, // (task id, text)
+        offline: bool,
+        name_unknown: bool, // sidebar collapsed / home: probe name = URL
+        open_delay_ms: u64,
+        opens: usize,
+    }
+    struct Fake {
+        site: SiteId,
+        st: Mutex<FakeState>,
+    }
+    fn task(id: &str, name: &str) -> Task {
+        Task { id: id.into(), name: name.into(), kind: TaskKind::Side,
+               url: Some(format!("https://muse.ai/thread/{id}")) }
+    }
+    fn make() -> (Arc<Sessions>, Arc<Fake>, Arc<Bus>) {
+        let fake = Arc::new(Fake { site: "muse@node".into(), st: Mutex::new(FakeState {
+            tasks: vec![task("aaa", "Alpha"), task("bbb", "Beta"), task("ccc", "Gamma")],
+            current: Some(task("aaa", "Alpha")), ..Default::default() }) });
+        let bus = Arc::new(Bus::default());
+        let mut adapters: HashMap<SiteId, Arc<dyn SiteAdapter>> = HashMap::new();
+        adapters.insert("muse@node".into(), fake.clone() as Arc<dyn SiteAdapter>);
+        let hub = Hub::new(adapters, TrackerOptions::default(), bus.clone());
+        (Sessions::with_prevent_sleep(hub, false), fake, bus)
+    }
+    fn r(id: &str, name: &str) -> TaskRef {
+        TaskRef { site: "muse@node".into(), name: name.into(), id: Some(id.into()), url: None, full: Some(true) }
+    }
+    #[async_trait::async_trait]
+    impl SiteAdapter for Fake {
+        fn site(&self) -> &SiteId { &self.site }
+        fn tab_id(&self) -> &str { "fake" }
+        async fn ensure_ready(&self) -> Result<()> {
+            if self.st.lock().offline { bail!("not_connected: extension offline"); } Ok(())
+        }
+        async fn activity(&self) -> Result<Activity> { Ok(Activity::default()) }
+        async fn recover(&self) -> Result<()> { Ok(()) }
+        async fn current_task(&self) -> Result<Option<Task>> {
+            let st = self.st.lock();
+            if st.offline { bail!("not_connected: extension offline"); }
+            Ok(st.current.clone().map(|mut t| {
+                if st.name_unknown { t.name = t.url.clone().unwrap_or_default(); } t
+            }))
+        }
+        async fn list_tasks(&self) -> Result<Vec<Task>> {
+            let st = self.st.lock();
+            if st.offline { bail!("not_connected: extension offline"); }
+            Ok(st.tasks.clone())
+        }
+        async fn open_task(&self, t: &Task) -> Result<()> {
+            let delay = { let mut st = self.st.lock();
+                if st.offline { bail!("not_connected: extension offline"); }
+                st.opens += 1; st.open_delay_ms };
+            if delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
+            let mut st = self.st.lock();
+            // Page lands on the task as the site knows it now (renamed
+            // name wins); a deleted task lands nowhere identifiable.
+            match st.tasks.iter().find(|x| task_identity(x) == task_identity(t)).cloned() {
+                Some(known) => { st.current = Some(known); Ok(()) }
+                None => { st.current = None; bail!("task not found on page"); }
+            }
+        }
+        async fn send(&self, text: &str) -> Result<()> {
+            let mut st = self.st.lock();
+            let cur = st.current.clone().ok_or_else(|| anyhow!("no current task"))?;
+            st.sent.push((task_identity(&cur).unwrap_or_default(), text.to_string()));
+            Ok(())
+        }
+        async fn read_state(&self, _u: &str) -> Result<PageState> {
+            Ok(PageState { url: String::new(), saw_user: false, after_user: String::new(),
+                           len: 0, busy: false, approval: None, sig: String::new() })
+        }
+        async fn signature(&self) -> Result<String> {
+            let st = self.st.lock();
+            Ok(format!("{}:{}", st.current.as_ref().map(|t| t.id.clone()).unwrap_or_default(), st.sent.len()))
+        }
+        async fn probe(&self) -> Result<Probe> {
+            Ok(Probe { task: self.current_task().await?, activity: Activity::default(),
+                       signature: self.signature().await? })
+        }
+        async fn read_transcript(&self) -> Result<Transcript> {
+            let st = self.st.lock();
+            let cur = st.current.clone().ok_or_else(|| anyhow!("no current task"))?;
+            let msg: TranscriptMessage = serde_json::from_value(json!({
+                "id": "m1", "role": "assistant", "text": format!("content of {}", cur.id) })).unwrap();
+            Ok(Transcript { messages: vec![msg], has_more_older: false })
+        }
+        async fn load_older(&self) -> Result<bool> { Ok(false) }
+        async fn shows_task(&self, t: &Task) -> Result<bool> {
+            Ok(self.current_task().await?.is_some_and(|c| page_task_matches(t, &c)))
+        }
+        async fn download_attachment(&self, _t: &Task, _n: &str) -> Result<DownloadedFile> { bail!("n/a") }
+        async fn upload_files(&self, _t: &Task, _p: &[String]) -> Result<()> { Ok(()) }
+        async fn decide(&self, _t: &Task, _m: &str, _o: &str) -> Result<String> { bail!("n/a") }
+        async fn last_messages(&self, _n: usize) -> Result<Vec<String>> { Ok(vec![]) }
+        async fn rename_task(&self, t: &Task, name: &str) -> Result<()> {
+            let mut st = self.st.lock();
+            for x in st.tasks.iter_mut() { if task_identity(x) == task_identity(t) { x.name = name.into(); } }
+            if let Some(c) = st.current.as_mut() { if task_identity(c) == task_identity(t) { c.name = name.into(); } }
+            Ok(())
+        }
+        async fn delete_task(&self, t: &Task) -> Result<()> {
+            let mut st = self.st.lock();
+            st.tasks.retain(|x| task_identity(x) != task_identity(t));
+            Ok(())
+        }
+        fn caps(&self) -> Caps { Caps { create: true, stop: true, rename: true, archive: true, unarchive: true, del: true } }
+    }
+
+    #[tokio::test]
+    async fn frequent_switching_never_crosses_content() {
+        let (s, _f, bus) = make();
+        let chats = [("aaa", "Alpha"), ("bbb", "Beta"), ("ccc", "Gamma")];
+        for i in 0..60 {
+            let (id, name) = chats[i % 3];
+            let out = s.open(&r(id, name)).await.unwrap();
+            assert!(out.showing, "switch {i} to {name} must show");
+            assert_eq!(out.messages[0].text, format!("content of {id}"), "switch {i} crossed content");
+        }
+        // Structured op log: every switch left an identifiable line.
+        let logs = bus.logs.lock();
+        let opens: Vec<_> = logs.iter().filter(|l| l["message"].as_str().unwrap_or("").starts_with("op=open ")).collect();
+        assert_eq!(opens.len(), 60);
+        assert!(opens.iter().all(|l| l["message"].as_str().unwrap().contains("result=showing")));
+    }
+
+    #[tokio::test]
+    async fn concurrent_switches_last_wins_no_cross() {
+        let (s, fake, _bus) = make();
+        fake.st.lock().open_delay_ms = 15;
+        let mut handles = Vec::new();
+        for (id, name) in [("bbb", "Beta"), ("ccc", "Gamma"), ("aaa", "Alpha"), ("bbb", "Beta")] {
+            let s2 = s.clone();
+            handles.push(tokio::spawn(async move { s2.open(&r(id, name)).await }));
+            tokio::time::sleep(Duration::from_millis(2)).await; // stagger: seq order = spawn order
+        }
+        let mut results = Vec::new();
+        for h in handles { results.push(h.await.unwrap()); }
+        // Every non-superseded result shows its own content; the last
+        // switch (Beta) is the page's final state.
+        for (out, (id, _)) in results.iter().zip([("bbb", ""), ("ccc", ""), ("aaa", ""), ("bbb", "")]) {
+            let out = out.as_ref().unwrap();
+            if out.superseded != Some(true) && out.showing {
+                assert_eq!(out.messages[0].text, format!("content of {id}"));
+            }
+        }
+        let last = results[3].as_ref().unwrap();
+        assert!(last.showing && last.messages[0].text == "content of bbb");
+        assert_eq!(fake.st.lock().current.as_ref().unwrap().id, "bbb");
+    }
+
+    #[tokio::test]
+    async fn send_during_switch_lands_on_locked_target() {
+        let (s, fake, _bus) = make();
+        fake.st.lock().open_delay_ms = 20;
+        let s2 = s.clone();
+        let switching = tokio::spawn(async move { s2.open(&r("ccc", "Gamma")).await });
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Send to Beta while the Gamma switch is in flight: site lock
+        // serializes, send must open+verify Beta before sending.
+        s.send(&r("bbb", "Beta"), "hello beta", vec![]).await.unwrap();
+        let _ = switching.await.unwrap();
+        assert_eq!(fake.st.lock().sent, vec![("bbb".to_string(), "hello beta".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn disconnect_mid_switch_errors_then_recovers() {
+        let (s, fake, bus) = make();
+        fake.st.lock().offline = true;
+        let err = s.open(&r("bbb", "Beta")).await.unwrap_err().to_string();
+        assert!(err.contains("not_connected") || err.contains("没有任务") || err.contains("Beta"), "{err}");
+        fake.st.lock().offline = false; // reconnect
+        let out = s.open(&r("bbb", "Beta")).await.unwrap();
+        assert!(out.showing && out.messages[0].text == "content of bbb");
+        let logs = bus.logs.lock();
+        assert!(logs.iter().any(|l| { let m = l["message"].as_str().unwrap_or("");
+            m.starts_with("op=open ") && m.contains("result=error") }), "error switch must be logged");
+    }
+
+    #[tokio::test]
+    async fn rename_then_switch_by_id_and_delete_then_switch() {
+        let (s, _f, _bus) = make();
+        s.open(&r("bbb", "Beta")).await.unwrap();
+        s.rename(&r("bbb", "Beta"), "Beta renamed").await.unwrap();
+        // Stale name + id (old tab / old extension ref): id wins.
+        let out = s.open(&r("bbb", "Beta")).await.unwrap();
+        assert!(out.showing && out.messages[0].text == "content of bbb");
+        s.remove(&r("ccc", "Gamma")).await.unwrap();
+        let err = s.open(&r("ccc", "Gamma")).await.unwrap_err().to_string();
+        assert!(err.contains("不存在") || err.contains("not found"), "{err}");
+        // Other chats unaffected after the delete.
+        let out = s.open(&r("aaa", "Alpha")).await.unwrap();
+        assert!(out.showing && out.messages[0].text == "content of aaa");
+    }
+
+    #[tokio::test]
+    async fn collapsed_sidebar_and_id_only_ref_still_switch() {
+        let (s, fake, _bus) = make();
+        fake.st.lock().name_unknown = true; // home / sidebar collapsed
+        fake.st.lock().current = None;      // page on muse.ai home
+        // Old extension: id only, no URL, stale display name.
+        let out = s.open(&r("ccc", "Gamma (old name)")).await.unwrap();
+        assert!(out.showing && out.messages[0].text == "content of ccc");
+        let out = s.open(&r("aaa", "Alpha")).await.unwrap();
+        assert!(out.showing && out.messages[0].text == "content of aaa");
     }
 }

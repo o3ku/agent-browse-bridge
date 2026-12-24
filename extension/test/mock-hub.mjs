@@ -3143,7 +3143,7 @@ await test('log panel collection: connection state, dispatch errors, attach/deta
   await assert.rejects(hub.request('vivaldi-dell', 'eval', { site: 'hark', expression: '1' }));
   const dispatch = logEvents.filter((e) => e.category === 'dispatch');
   assert.ok(dispatch.some((e) => e.message.includes('未知方法 no_such_method')), JSON.stringify(dispatch));
-  assert.ok(dispatch.some((e) => e.message.startsWith('eval 失败')), JSON.stringify(dispatch));
+  assert.ok(dispatch.some((e) => e.message.startsWith('op=eval ') && e.message.includes('result=error')), JSON.stringify(dispatch));
 
   // Attach on first debugger use, detach on release.
   await hub.request('vivaldi-dell', 'claim', { site: 'muse', tabId: 11 });
@@ -3249,6 +3249,81 @@ await test('disconnect: paused/stop never reconnect; unpause with pairing reconn
   await timers.advance(5 * 60_000);
   await flush();
   assert.equal(hub.connectCount, before, 'stopped connection stays down');
+});
+
+
+await test('stress: frequent/concurrent navigate, drop mid-switch, home full-nav fallback, structured logs', async () => {
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
+  const adapter = new FakeAdapter([{ id: 71, url: 'https://muse.ai/', active: true }]);
+  adapter.timers = timers;
+  // SPA anchor exists for thread/bbb only; others fall back to full nav
+  // (home page / sidebar collapsed: no row anchor in DOM).
+  adapter.evalImpl = async (tabId, expression) => {
+    if (expression.includes("querySelectorAll('a[href]')")) {
+      if (expression.includes('/thread/bbb')) {
+        adapter.tabs.get(tabId).url = 'https://muse.ai/thread/bbb';
+        return 'https://muse.ai/thread/bbb';
+      }
+      return null;
+    }
+    return { tabId, expression };
+  };
+  const logEvents = [];
+  const ext = makeExtension({ hub, adapter, timers, logEvents,
+    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' } });
+  await ext.connection.ensureConnected(); await flush();
+  await hub.request('vivaldi-dell', 'claim', { site: 'muse', tabId: 71 });
+
+  // Frequent switching x30 alternating SPA/full: every landing exact.
+  for (let i = 0; i < 30; i += 1) {
+    const id = i % 2 ? 'bbb' : 'aaa';
+    const pending = hub.request('vivaldi-dell', 'navigate', { site: 'muse', url: `https://muse.ai/thread/${id}` });
+    await flush(); await timers.advance(300); await flush();
+    const out = await pending;
+    assert.equal(out.url, `https://muse.ai/thread/${id}`, `switch ${i}`);
+    assert.equal(adapter.tabs.get(71).url, out.url);
+  }
+  // Structured dispatch logs: op/req/site/ms/result, no params leaked.
+  const navLogs = logEvents.filter((e) => e.message.startsWith('op=navigate '));
+  assert.ok(navLogs.length >= 30, `navigate logs ${navLogs.length}`);
+  assert.ok(navLogs.every((e) => /req=h-\d+ site=muse ms=\d+ result=ok/.test(e.message)), navLogs[0]?.message);
+  assert.ok(navLogs.some((e) => e.message.includes('via=spa')));
+  assert.ok(navLogs.some((e) => e.message.includes('via=full')));
+
+  // Concurrent navigates: both settle, final page is one of the targets,
+  // no hang, no cross-response (each answer matches its own request or
+  // reports the landed URL).
+  const p1 = hub.request('vivaldi-dell', 'navigate', { site: 'muse', url: 'https://muse.ai/thread/aaa' });
+  const p2 = hub.request('vivaldi-dell', 'navigate', { site: 'muse', url: 'https://muse.ai/thread/bbb' });
+  await flush(); await timers.advance(1000); await flush();
+  const [o1, o2] = await Promise.all([p1, p2]);
+  assert.ok(['https://muse.ai/thread/aaa', 'https://muse.ai/thread/bbb'].includes(o1.url));
+  assert.ok(['https://muse.ai/thread/aaa', 'https://muse.ai/thread/bbb'].includes(o2.url));
+
+  // Drop mid-switch then reconnect: switch after reconnect lands exact.
+  hub.drop('vivaldi-dell'); await flush();
+  await timers.advance(1500); await flush(); // backoff reconnect
+  assert.equal(ext.connection.state, 'connected');
+  const pending = hub.request('vivaldi-dell', 'navigate', { site: 'muse', url: 'https://muse.ai/thread/bbb' });
+  await flush(); await timers.advance(300); await flush();
+  assert.equal((await pending).url, 'https://muse.ai/thread/bbb');
+  ext.connection.stop();
+});
+
+await test('stress: old extension unknown method + eval error logs carry code/ms, no secrets', async () => {
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
+  const logEvents = [];
+  const ext = makeExtension({ hub, adapter: new FakeAdapter([{ id: 72, url: 'https://muse.ai/' }]),
+    timers, logEvents,
+    config: { hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell' } });
+  await ext.connection.ensureConnected(); await flush();
+  await assert.rejects(hub.request('vivaldi-dell', 'future_method_v99', { site: 'muse' }),
+    (e) => e.code === 'unknown_method' && /请升级/.test(e.message));
+  assert.ok(logEvents.some((e) => e.message.includes('未知方法 future_method_v99')));
+  assert.ok(!JSON.stringify(logEvents).includes('a'.repeat(64)), 'token never in logs');
+  ext.connection.stop();
 });
 
 

@@ -1,7 +1,7 @@
 # 系统测试矩阵
 
 CI 三层：`scripts/check-js.mjs`（语法+版本防漂移）、`extension/test/mock-hub.mjs`
-（扩展协议/状态机，48 组）、`test/console_contract.mjs`（控制台接线契约）、
+（扩展协议/状态机，51 组）、`test/console_contract.mjs`（控制台接线契约）、
 Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-12-24 要求
 覆盖的接口协议与状态变化流程；「缺口」是当前只能实机验证的部分，不假装已覆盖。
 
@@ -27,6 +27,31 @@ Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-
 | 协议帧（hello/welcome/ping/超大帧/未知方法） | ✅ | mock-hub；Rust handshake_* | — |
 | 上传（分块/跨机） | ✅ | mock-hub upload；Rust upload_* | 真实文件选择器 |
 | MCP 入口 | ✅ | Rust mcp tests | 真实 MCP 客户端 |
+| 频繁切换（60 次轮换）/并发切换 last-wins | ✅ | Rust stress_tests；mock-hub stress navigate×30+并发 | 真机页面加载时序 |
+| 切换中发送（目标锁定串行） | ✅ | Rust send_during_switch | 真实 composer |
+| 断开重连中切换 | ✅ | Rust disconnect_mid_switch；mock drop+reconnect navigate | SW 休眠真机时序 |
+| 改名/删除后切换（id 主键/已不存在报错） | ✅ | Rust rename_then_switch/delete | 页面真实菜单 |
+| 旧扩展版本（unknown_method 升级提示/id-only ref） | ✅ | mock stress old extension；Rust collapsed/id-only | 真机旧扩展 |
+| 侧栏收起/首页态（name 不可读、SPA 无锚点整页兜底） | ✅ | Rust collapsed_sidebar；mock home full-nav via=full | 真实 muse DOM |
+| 结构化日志（op/site/id/ms/result/err，脱敏） | ✅ | hub Bus::op + 扩展 dispatch op=；stress 断言日志行 | — |
 
 原则：能自动化的进 CI；页面 DOM 与真机时序类缺口靠 April 实机反馈，
 反馈后先补回归用例再修（2026-12-24 起的约定）。
+
+## 日志样例（结构化 op 行）
+
+```
+# hub 控制台诊断/日志（Bus::op，同时进 traces）
+op=open site=muse@116.vivaldi id=d2d0f334-… name="Deploy updated Cloudflare worker" ms=842 result=showing
+op=open site=muse@116.vivaldi id=003819dd-… name="Fix Word…" ms=120 result=superseded
+op=send site=muse@116.vivaldi id=d2d0f334-… name="Deploy…" ms=3100 result=sent files=0
+op=open site=muse@116.vivaldi id=ccc name="Gamma" ms=45 result=error err="[muse@116.vivaldi] 会话「Gamma」已不存在…"
+op=ext_connect site=116.vivaldi id=- name="ext 0.4.12 sites=muse,hark" ms=0 result=connected
+# 扩展选项页诊断日志（dispatch）
+op=navigate req=h-42 site=muse ms=318 result=ok via=spa
+op=navigate req=h-43 site=muse ms=1904 result=ok via=full
+op=eval req=h-44 site=muse ms=30012 result=timeout cap=32000
+op=eval req=h-45 site=hark ms=61 result=error code=not_claimed err="…"
+```
+
+不记录：消息正文、eval 表达式、token（脱敏：Bearer/token=/长 hex 掩码）。

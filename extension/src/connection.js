@@ -845,6 +845,12 @@ export class HubConnection {
     const hubMs = Number(frame.deadlineMs);
     const timeoutMs = Number.isFinite(hubMs) && hubMs > 0 ? Math.min(capMs, hubMs + 2000) : capMs;
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const t0 = this.now();
+    const site = typeof params.site === 'string' ? params.site : '-';
+    // Key state-changing methods get a success line too (April 2026-12-24:
+    // 日志要能定位频繁切换/断开问题): req id + site + ms + result, never
+    // params (eval expressions / message text stay out of the log).
+    const KEY_METHODS = new Set(['navigate', 'open', 'claim', 'release', 'close', 'close_tab', 'prune', 'click', 'fill', 'press']);
     const state = { abandoned: false };
     const context = {
       signal: controller?.signal,
@@ -860,7 +866,7 @@ export class HubConnection {
         resolve();
       };
       const timer = this.timers.setTimeout(() => {
-        this.emitLog('error', 'dispatch', `${method} 超时（${timeoutMs} ms）`);
+        this.emitLog('error', 'dispatch', `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=timeout cap=${timeoutMs}`);
         state.abandoned = true;
         try { controller?.abort(); } catch { /* ignore */ }
         finish({
@@ -873,8 +879,16 @@ export class HubConnection {
         .then(() => handler(params, context))
         .then(
           (result) => {
-            if (!state.abandoned) finish({ id, ok: true, result: result ?? {} });
-            else finish(null);
+            if (!state.abandoned) {
+              if (KEY_METHODS.has(method)) {
+                const via = result && typeof result === 'object' && result.via ? ` via=${result.via}` : '';
+                this.emitLog('info', 'dispatch', `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=ok${via}`);
+              }
+              finish({ id, ok: true, result: result ?? {} });
+            } else {
+              this.emitLog('warn', 'dispatch', `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=abandoned_late`);
+              finish(null);
+            }
           },
           (e) => {
             if (state.abandoned) { finish(null); return; }
@@ -882,7 +896,7 @@ export class HubConnection {
             // Routine protocol refusals (not_actionable / stale_ref / ...)
             // are warn; an unexpected internal throw is the error case.
             this.emitLog(e instanceof ExtError ? 'warn' : 'error', 'dispatch',
-              `${method} 失败 [${code}] ${truncateMessage(e?.message || String(e))}`);
+              `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=error code=${code} err="${truncateMessage(e?.message || String(e))}"`);
             finish({
               id,
               ok: false,

@@ -19,6 +19,8 @@ const opts = read('extension/options.js');
 const proto = read('extension/src/protocol.js');
 const manifest = JSON.parse(read('extension/manifest.json'));
 const web = read('rs/hub/src/web.rs');
+const sess = read('rs/hub/src/session.rs');
+const hubRs = read('rs/hub/src/hub.rs');
 
 let n = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); n += 1; console.log(`ok ${n} - ${msg}`); };
@@ -75,5 +77,19 @@ const optsHtml = read('extension/options.html');
 ok(optsHtml.includes('id="pair"') && optsHtml.includes('id="unpair"'),
   'options page has manual pair + disconnect buttons');
 ok(opts.includes('paused: true'), 'disconnect pauses the extension');
+
+// Structured op logs + complex-scenario stress coverage (2026-12-24).
+ok(hubRs.includes('pub fn op(') && hubRs.includes('op={op} site={site} id='), 'hub structured op log format');
+for (const op of ['"open"', '"send"', '"rename"', '"remove"', '"create"']) {
+  ok(sess.includes(`bus.op(${op}`), `session op log: ${op}`);
+}
+ok(conn.includes('op=${method} req=${id} site=${site} ms='), 'extension dispatch structured log');
+ok(sess.includes('frequent_switching_never_crosses_content')
+  && sess.includes('concurrent_switches_last_wins_no_cross')
+  && sess.includes('send_during_switch_lands_on_locked_target')
+  && sess.includes('disconnect_mid_switch_errors_then_recovers')
+  && sess.includes('rename_then_switch_by_id_and_delete_then_switch')
+  && sess.includes('collapsed_sidebar_and_id_only_ref_still_switch'),
+  'rust stress scenarios present');
 
 console.log(`console-contract: ${n} checks passed`);

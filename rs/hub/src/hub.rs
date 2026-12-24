@@ -33,6 +33,20 @@ impl Bus {
         let e = serde_json::json!({ "ts": Self::now(), "level": level, "message": redact_secrets(&message.into()) });
         self.push("log", e, &self.logs);
     }
+    /// Structured operation log (April 2026-12-24: 出现问题后要有足够日志
+    /// 分析). One line per key state change with op/site/id/name/ms/result
+    /// so a bug report can be followed end to end; also a trace entry for
+    /// the diagnostics drawer. Names/errors are truncated, secrets redacted
+    /// by log()/trace(); message text is never logged here.
+    pub fn op(&self, op: &str, site: &str, id: Option<&str>, name: &str, ms: u64, result: &str, err: Option<&str>) {
+        let name: String = name.chars().take(60).collect();
+        let level = if err.is_some() { "warn" } else { "info" };
+        let mut msg = format!("op={op} site={site} id={} name=\"{name}\" ms={ms} result={result}", id.unwrap_or("-"));
+        if let Some(e) = err { msg.push_str(&format!(" err=\"{}\"", e.chars().take(200).collect::<String>())); }
+        self.log(level, msg);
+        self.trace(serde_json::json!({ "ts": Self::now(), "tool": op, "site": site, "id": id, "name": name,
+            "ms": ms, "ok": err.is_none(), "result": result, "error": err.map(|e| e.chars().take(200).collect::<String>()) }));
+    }
     pub fn trace(&self, mut e: Value) {
         if let Some(err) = e.get_mut("error").and_then(|v| v.as_str().map(str::to_string)) { e["error"] = Value::String(redact_secrets(&err)); }
         self.push("trace", e, &self.traces);

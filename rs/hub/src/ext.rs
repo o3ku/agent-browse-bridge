@@ -1507,6 +1507,7 @@ impl ExtRegistry {
         if let Some(bus) = &self.bus {
             if fams.is_empty() { bus.log("warn", format!("ext: 浏览器 {} 已连接但没有站点使用它（config.yaml 的 tabs 没有解析到这个标签）", conn.browser_id)); }
             else { bus.log("info", format!("ext: 浏览器 {} 已连接（扩展 {}，站点 {}）", conn.browser_id, conn.ext_version, fams.join(","))); }
+            bus.op("ext_connect", &conn.browser_id, None, &format!("ext {} sites={}", conn.ext_version, fams.join(",")), 0, "connected", None);
         }
         *self.status_cache.lock() = None;
         if let Some(cb) = self.on_register.lock().clone() { cb(conn.browser_id.to_string()); }
@@ -1519,7 +1520,8 @@ impl ExtRegistry {
         // A superseded/revoked socket exiting late is not a disconnect of the
         // live browser: only log when this generation actually held the slot.
         if removed {
-            if let Some(bus) = &self.bus { bus.log("info", format!("ext: 浏览器 {} 已断开", conn.browser_id)); }
+            if let Some(bus) = &self.bus { bus.log("info", format!("ext: 浏览器 {} 已断开", conn.browser_id));
+                bus.op("ext_disconnect", &conn.browser_id, None, &format!("ext {}", conn.ext_version), 0, "disconnected", None); }
             *self.status_cache.lock() = None;
         }
     }
