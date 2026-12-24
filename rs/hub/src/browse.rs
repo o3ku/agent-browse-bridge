@@ -62,6 +62,10 @@ pub struct Browse {
     tab_chains: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     tab_opts: Arc<Mutex<HashMap<String, TabOpts>>>,
     tab_browser: Arc<Mutex<HashMap<String, String>>>,
+    /// tab slug -> site family (`muse`/`hark`). The slug of `muse@116.vivaldi` is
+    /// `muse-116-vivaldi`: the family is NOT recoverable by splitting the slug,
+    /// so it is recorded at registration / ensure_tab instead of derived.
+    tab_family: Arc<Mutex<HashMap<String, String>>>,
     default_browser: Arc<Mutex<Option<String>>>,
     stuck_since: Arc<Mutex<HashMap<String, Instant>>>,
     /// Last real (non-heartbeat) relay call per tab; the page heartbeat skips tabs used recently.
@@ -100,6 +104,7 @@ impl Browse {
             tab_chains: Arc::default(),
             tab_opts: Arc::default(),
             tab_browser: Arc::default(),
+            tab_family: Arc::default(),
             default_browser: Arc::default(),
             stuck_since: Arc::default(),
             last_call: Arc::default(),
@@ -132,7 +137,12 @@ impl Browse {
 
     async fn call_impl(&self, name: &str, args: Value, timeout_ms: u64, touch: bool) -> Result<Value> {
         let t0 = Instant::now();
-        let tab = args.get("tab").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        // `tabs new` addresses the tab by `id`, every other call by `tab`;
+        // missing the `id` form sent family "" to the extension
+        // (`unknown site: ` with an empty name).
+        let tab = args.get("tab").and_then(|t| t.as_str())
+            .or_else(|| args.get("id").and_then(|t| t.as_str()))
+            .unwrap_or("").to_string();
         if let Some(ext) = &self.ext { return self.ext_call(ext, name, args, timeout_ms, touch).await; }
         if touch && !tab.is_empty() { self.last_call.lock().insert(tab.clone(), Instant::now()); }
         // Scope every tab call to the browser that owns the tab id. Two browsers may use the same tab id
@@ -323,6 +333,27 @@ impl Browse {
         if let Some(b) = browser { self.tab_browser.lock().insert(tab.to_string(), b); }
     }
 
+    /// Record which site family a tab slug belongs to (main.rs knows the site
+    /// key; the slug alone does not — `muse@116.vivaldi` slugs to
+    /// `muse-116-vivaldi`, and splitting that on `@`/`-`/`.` guesses wrong).
+    pub fn register_family(&self, tab: &str, family: &str) {
+        self.tab_family.lock().insert(tab.to_string(), family.to_string());
+    }
+
+    /// Family for an extension call addressed by tab slug: the registered
+    /// mapping first, then the call's own URL host (`tabs new` / navigate),
+    /// then a bare `muse`/`hark` tab id. Never the slug itself — the
+    /// extension only accepts the family name (`unknown site: muse-116-vivaldi`).
+    fn family_for_tab(&self, tab: &str, args: &Value) -> String {
+        if let Some(f) = self.tab_family.lock().get(tab) { return f.clone(); }
+        let url = args.get("url").and_then(|u| u.as_str()).map(String::from)
+            .or_else(|| self.tab_opts.lock().get(tab).map(|o| o.url.clone()))
+            .unwrap_or_default();
+        if let Some(f) = family_for_url(&url) { return f.to_string(); }
+        let f = crate::types::family_of(tab);
+        if f == "muse" || f == "hark" { f.to_string() } else { String::new() }
+    }
+
     /// One tab per (browser, site). The relay keeps every tab the hub ever opened (a browser restart loses the
     /// ids, a config change renames them, a 0x0 reopen leaves the old one behind), so a browser accumulates
     /// `muse`, `muse-he` and `muse-helium-this-computer` for the same muse.ai. Close the ones this hub does not use:
@@ -332,7 +363,7 @@ impl Browse {
         if let Some(ext) = &self.ext {
             // Extension: `prune {site}` on the extension (it only ever closes pages it marked); before the browser
             // is connected there is nothing to prune and nobody to ask — the adapter's first ensure_ready prunes.
-            let browser = browser.map(String::from).or_else(|| self.tab_browser.lock().get(keep_tab).cloned()).or_else(|| ext.browser_for(crate::types::family_of(keep_tab)));
+            let browser = browser.map(String::from).or_else(|| self.tab_browser.lock().get(keep_tab).cloned()).or_else(|| ext.browser_for(&self.family_for_tab(keep_tab, &json!({}))));
             let Some(browser) = browser.filter(|b| ext.conn(b).is_some()) else { return Ok(0) };
             let r = self.call("prune", json!({"tab": keep_tab, "browser": browser}), 15_000).await?;
             return Ok(r.get("closed").and_then(|c| c.as_u64()).unwrap_or(0) as usize);
@@ -358,6 +389,9 @@ impl Browse {
         self.tab_opts.lock().insert(opts.id.clone(), opts.clone());
         if let Some(b) = &opts.browser {
             self.tab_browser.lock().insert(opts.id.clone(), b.clone());
+        }
+        if let Some(f) = family_for_url(&opts.url) {
+            self.tab_family.lock().insert(opts.id.clone(), f.to_string());
         }
         self.call("tabs", json!({"action":"new","id":opts.id,"url":opts.url,"keepVisible":opts.keep_visible,"keepOpen":opts.keep_open,"group":opts.group,"browser":opts.browser}), 60_000).await
     }
@@ -455,7 +489,12 @@ impl Browse {
     async fn ext_call(&self, ext: &Arc<crate::ext::ExtRegistry>, name: &str, args: Value, timeout_ms: u64, touch: bool) -> Result<Value> {
         let t0 = Instant::now();
         let deadline = t0 + Duration::from_millis(timeout_ms);
-        let tab = args.get("tab").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        // `tabs new` addresses the tab by `id`, every other call by `tab`;
+        // missing the `id` form sent family "" to the extension
+        // (`unknown site: ` with an empty name).
+        let tab = args.get("tab").and_then(|t| t.as_str())
+            .or_else(|| args.get("id").and_then(|t| t.as_str()))
+            .unwrap_or("").to_string();
         if touch && !tab.is_empty() { self.last_call.lock().insert(tab.clone(), Instant::now()); }
         let (method, params, mut idempotent) = match ext_request(name, &args) {
             Ok(Some(x)) => x,
@@ -465,7 +504,7 @@ impl Browse {
         // Protocol §7: an eval's idempotency is the call site's to declare. The hub's own heartbeat probe is the
         // read-only eval (touch = false); every other eval may carry side effects and is never repeated.
         if method == "eval" { idempotent = !touch; }
-        let family = crate::types::family_of(&tab).to_string();
+        let family = self.family_for_tab(&tab, &args);
         // `close_tab` is addressed by tab id (console "close leftover page"): no family routing, no waiting.
         let on_tab = (method == "close_tab").then(|| args.get("tab").and_then(|t| t.as_i64()).filter(|n| *n > 0)).flatten();
         let browser = match on_tab {
@@ -559,6 +598,12 @@ fn target_args(args: &Value) -> Value {
     }
 }
 
+/// Site family for a page URL host, or None off-site.
+fn family_for_url(url: &str) -> Option<&'static str> {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':', '?', '#']).next().unwrap_or("");
+    match host { "muse.ai" => Some("muse"), "hark.com" => Some("hark"), _ => None }
+}
+
 /// Relay tool call -> protocol method (docs/ext-protocol.md §4). `Ok(None)` = answer from the hub's own
 /// registry state (status / tabs list). The stage-3 primitives map 1:1; a pre-stage-3 extension
 /// answers them with unknown_method, which the adapters surface as a clear driver error.
@@ -616,6 +661,20 @@ mod ext_request_tests {
         let (_, p, _) = ext_request("upload", &json!({"tab":"muse","files":["C:/tmp/a.pdf"],"selector":"input[type=file]"})).unwrap().unwrap();
         assert_eq!(p, json!({ "files": ["C:/tmp/a.pdf"], "selector": "input[type=file]" }));
         assert!(ext_request("bogus", &json!({})).is_err());
+    }
+    #[test]
+    fn dotted_node_tab_slug_resolves_to_family_not_slug() {
+        // Regression: node `116.vivaldi` -> site `muse@116.vivaldi` -> tab
+        // slug `muse-116-vivaldi`; family_of(slug) returned the whole slug
+        // and the extension rejected every call `unknown site: muse-116-vivaldi`,
+        // while `tabs new` (addressed by `id`, not `tab`) sent family "".
+        let b = Browse::new("http://127.0.0.1:19988".into(), String::new(), None, false, Arc::new(|_| {}));
+        b.register_family("muse-116-vivaldi", "muse");
+        assert_eq!(b.family_for_tab("muse-116-vivaldi", &json!({})), "muse");
+        // Unregistered: the ensure_tab URL still identifies the family.
+        assert_eq!(b.family_for_tab("hark-116-vivaldi", &json!({"id":"hark-116-vivaldi","url":"https://hark.com/chat"})), "hark");
+        assert_eq!(family_for_url("https://muse.ai/thread/x"), Some("muse"));
+        assert_eq!(family_for_url("https://example.com/"), None);
     }
 }
 

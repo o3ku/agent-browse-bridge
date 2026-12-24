@@ -124,6 +124,7 @@ async fn run() -> Result<()> {
         // relay's default browser EXPLICITLY (resolved on first call), so that every tab call is scoped.
         let browser = cfg.browser_id_for(&site);
         browse.register_browser(&tab, browser.clone());
+        browse.register_family(&tab, family);
         let ctx = AdapterContext { browse: browse.clone(), pages: pages.clone(), group: cfg.group().to_string(), browser: browser.clone(), site: site.clone(), tab_id: tab.clone(), log: log.clone() };
         let a: Arc<dyn SiteAdapter> = match family { "hark" => hark::HarkAdapter::new(ctx), _ => muse::MuseAdapter::new(ctx) };
         adapters.insert(site.clone(), a);
