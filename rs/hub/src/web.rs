@@ -45,7 +45,8 @@ pub struct WebDeps {
     pub browse: Arc<crate::browse::Browse>,
     pub started_at: std::time::Instant,
     pub public_dir: PathBuf,
-    pub sites: Vec<(String, String, Option<String>)>, // (site, tab, browser)
+    pub sites: Arc<Mutex<Vec<(String, String, Option<String>)>>>, // (site, tab, browser), hot-reloaded
+    pub reload_sites: Arc<dyn Fn() + Send + Sync>,
     pub updater: Arc<crate::update::Updater>,
     pub ext: Arc<ext::ExtRegistry>,
     /// The port actually listened on (env override included); the ext console card and config reloads use it.
@@ -413,6 +414,8 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         if let Ok(cfg) = serde_json::from_value::<Config>(v.clone()) {
             deps.ext.init(&cfg, deps.cfg_path.clone(), *deps.port.lock(), if cfg.driver_is_extension() { "extension" } else { "browse" });
         }
+        // Site/driver changes hot-reload; only listen host/port need restart.
+        (deps.reload_sites)();
         return Ok(jresp(StatusCode::OK, json!({ "ok": true, "path": deps.cfg_path })));
     }
     if method == Method::POST && path == "/api/channels/reload" {
@@ -423,7 +426,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         let Ok(v) = serde_json::from_slice::<Value>(&body) else { return Ok(eresp(StatusCode::BAD_REQUEST, "bad json")) };
         // Integral floats accepted; fractions/strings/bools are a caller bug.
         let Some(tab) = crate::util::tab_id_of(v.get("tab")) else { return Ok(eresp(StatusCode::BAD_REQUEST, "tab must be a numeric tab id")) };
-        if tab <= 0 || deps.sites.iter().any(|(_, t, _)| t == &tab.to_string()) { return Ok(eresp(StatusCode::BAD_REQUEST, "refusing to close")); }
+        if tab <= 0 || deps.sites.lock().iter().any(|(_, t, _)| t == &tab.to_string()) { return Ok(eresp(StatusCode::BAD_REQUEST, "refusing to close")); }
         // Tab ids repeat across browsers: carry the browser when named.
         let browser = match v.get("browser") {
             None | Some(Value::Null) => None,
@@ -835,7 +838,7 @@ async fn status(deps: Arc<WebDeps>) -> Value {
     let activity: Value = serde_json::to_value(&activities).unwrap_or_else(|_| json!({}));
     let blocked: Value = activities.iter().map(|(k, v)| (k.clone(), json!(v.blocked.clone().unwrap_or_default()))).collect::<serde_json::Map<String, Value>>().into();
     let caps: Value = deps.hub.sites().iter().map(|s| { let c = deps.hub.adapter(s).map(|a| a.caps()).unwrap_or_default(); (s.clone(), json!({"create": c.create, "stop": c.stop, "rename": c.rename, "archive": c.archive, "unarchive": c.unarchive, "del": c.del})) }).collect::<serde_json::Map<String, Value>>().into();
-    let sites: Vec<Value> = deps.sites.iter().map(|(s, t, b)| json!({"site": s, "tab": t, "browser": b})).collect();
+    let sites: Vec<Value> = deps.sites.lock().iter().map(|(s, t, b)| json!({"site": s, "tab": t, "browser": b})).collect();
     let current: Value = serde_json::to_value(&current).unwrap_or_else(|_| json!({}));
     let auth_required: Value = serde_json::to_value(deps.hub.auth_required()).unwrap_or_else(|_| json!({}));
     let last_ping: Value = serde_json::to_value(deps.hub.last_ping()).unwrap_or_else(|_| json!({}));

@@ -62,6 +62,54 @@ fn log_fn() -> Arc<dyn Fn(String) + Send + Sync> {
     })
 }
 
+/// Build one adapter per config `tabs` entry. Called at startup and again
+/// on every site-set change (pairing/revoke/rename/config save) so sites
+/// hot-reload without a hub restart.
+fn build_adapters(cfg: &config::Config, browse: &Arc<browse::Browse>, pages: &Arc<pages::Pages>, log: &Arc<dyn Fn(String) + Send + Sync>) -> (HashMap<String, Arc<dyn SiteAdapter>>, Vec<(String, String, Option<String>)>) {
+let mut adapters: HashMap<String, Arc<dyn SiteAdapter>> = HashMap::new();
+let mut sites_out = Vec::new();
+// The relay keys its tab registry by tab id ALONE and only accepts slug ids: `tabs new {id: muse, browser:
+// edge-dell}` returns whatever tab owns `muse` in ANY browser (existed: true) and never creates one in Edge.
+// That is how the Edge sites ended up "relay error": an unscoped ensure_tab had created `muse` in Helium (the
+// relay's default browser) and Edge could never claim the id. Relay ids are therefore the slug of the site key
+// (unique by construction) and every call carries the browser from config (`defaultBrowser` / site suffix).
+let tab_ids = config::unique_site_slugs(cfg.tabs.keys().map(String::as_str));
+let paired_nodes: std::collections::HashSet<String> = cfg.extension.as_ref().map(|e| e.tokens.iter().filter_map(|t| t.browser.clone()).collect()).unwrap_or_default();
+for (site, tab) in tab_ids {
+    // Extension mode: sites exist only for paired nodes (extension
+    // initiated + hub confirmed). Config-only browsers are not nodes.
+    if cfg.driver_is_extension() {
+        match cfg.browser_id_for(&site) {
+            Some(b) if paired_nodes.contains(&b) => {}
+            _ => continue,
+        }
+    }
+    let family = types::family_of(&site);
+    if !config::valid_family(family) {
+        (log)(format!("site {site}: family {family} 不是 muse/hark，已跳过（检查 config.yaml tabs 键）"));
+        continue;
+    }
+    if let Some(b) = cfg.browser_id_for(&site) {
+        if !config::valid_browser_id(&b) {
+            (log)(format!("site {site}: 浏览器名 {b} 不合法（只能 [a-z0-9._-] 且 ≤64），已跳过"));
+            continue;
+        }
+    }
+    // Browser id for the relay: a config suffix `helium-this-computer` means "browser helium on this machine";
+    // the relay names browsers `<name>-<COMPUTERNAME lowercase>` (helium-dell). Sites without a suffix use the
+    // relay's default browser EXPLICITLY (resolved on first call), so that every tab call is scoped.
+    let browser = cfg.browser_id_for(&site);
+    browse.register_browser(&tab, browser.clone());
+    browse.register_family(&tab, family);
+    let ctx = AdapterContext { browse: browse.clone(), pages: pages.clone(), group: cfg.group().to_string(), browser: browser.clone(), site: site.clone(), tab_id: tab.clone(), log: log.clone() };
+    let a: Arc<dyn SiteAdapter> = match family { "hark" => hark::HarkAdapter::new(ctx), _ => muse::MuseAdapter::new(ctx) };
+    adapters.insert(site.clone(), a);
+    (log)(format!("site {site}: tab {tab}{}", browser.as_ref().map(|b| format!(" in browser {b}")).unwrap_or_default()));
+    sites_out.push((site.clone(), tab.clone(), browser));
+}
+    (adapters, sites_out)
+}
+
 async fn run() -> Result<()> {
     let root = std::env::var("AGENT_BRIDGE_ROOT").map(PathBuf::from).unwrap_or_else(|_| find_root());
     let cfg_path = root.join("config.yaml");
@@ -86,7 +134,7 @@ async fn run() -> Result<()> {
     // dedicated Edge profile over --remote-debugging-port) was removed in v0.3.65: an unauthenticated
     // loopback control port on a profile that Windows' Microsoft account signs into automatically did not
     // meet the bar. A dedicated extension speaking WebSocket to the hub is the planned replacement.
-    let mut browse = browse::Browse::with_trace(relay, token, cfg.browse_cli.clone(), true, log.clone(), Some(trace));
+    let browse = browse::Browse::with_trace(relay, token, cfg.browse_cli.clone(), true, log.clone(), Some(trace));
     // Dedicated-extension driver (issue #4): tokens + connection registry live for the whole process (the
     // console manages tokens, /api/ext registers browsers); with `driver: extension` every page call is routed
     // there instead of the relay, and the adapters do not change.
@@ -100,7 +148,7 @@ async fn run() -> Result<()> {
     }
     ext.init(&cfg, cfg_path.clone(), *listen_port.lock(), if cfg.driver_is_extension() { "extension" } else { "browse" });
     if cfg.driver_is_extension() {
-        browse.ext = Some(ext.clone());
+        browse.set_ext(Some(ext.clone()));
         (log)(format!("driver: extension（/api/ext，期望 Origin chrome-extension://{}）", ext::EXPECTED_EXT_ID));
     }
     let browse = Arc::new(browse);
@@ -121,49 +169,26 @@ async fn run() -> Result<()> {
     // Dead config sections (channels/notify/browsers/defaultTask/web.enabled) parse but do nothing; say so
     // once at startup instead of letting an old config.yaml look configured. See config::dead_key_warnings.
     for w in &cfg.dead_config_warnings { log(w.clone()); }
-    let mut adapters: HashMap<String, Arc<dyn SiteAdapter>> = HashMap::new();
-    let mut sites_out = Vec::new();
-    // The relay keys its tab registry by tab id ALONE and only accepts slug ids: `tabs new {id: muse, browser:
-    // edge-dell}` returns whatever tab owns `muse` in ANY browser (existed: true) and never creates one in Edge.
-    // That is how the Edge sites ended up "relay error": an unscoped ensure_tab had created `muse` in Helium (the
-    // relay's default browser) and Edge could never claim the id. Relay ids are therefore the slug of the site key
-    // (unique by construction) and every call carries the browser from config (`defaultBrowser` / site suffix).
-    let tab_ids = config::unique_site_slugs(cfg.tabs.keys().map(String::as_str));
-    let paired_nodes: std::collections::HashSet<String> = cfg.extension.as_ref().map(|e| e.tokens.iter().filter_map(|t| t.browser.clone()).collect()).unwrap_or_default();
-    for (site, tab) in tab_ids {
-        // Extension mode: sites exist only for paired nodes (extension
-        // initiated + hub confirmed). Config-only browsers are not nodes.
-        if cfg.driver_is_extension() {
-            match cfg.browser_id_for(&site) {
-                Some(b) if paired_nodes.contains(&b) => {}
-                _ => continue,
-            }
-        }
-        let family = types::family_of(&site);
-        if !config::valid_family(family) {
-            (log)(format!("site {site}: family {family} 不是 muse/hark，已跳过（检查 config.yaml tabs 键）"));
-            continue;
-        }
-        if let Some(b) = cfg.browser_id_for(&site) {
-            if !config::valid_browser_id(&b) {
-                (log)(format!("site {site}: 浏览器名 {b} 不合法（只能 [a-z0-9._-] 且 ≤64），已跳过"));
-                continue;
-            }
-        }
-        // Browser id for the relay: a config suffix `helium-this-computer` means "browser helium on this machine";
-        // the relay names browsers `<name>-<COMPUTERNAME lowercase>` (helium-dell). Sites without a suffix use the
-        // relay's default browser EXPLICITLY (resolved on first call), so that every tab call is scoped.
-        let browser = cfg.browser_id_for(&site);
-        browse.register_browser(&tab, browser.clone());
-        browse.register_family(&tab, family);
-        let ctx = AdapterContext { browse: browse.clone(), pages: pages.clone(), group: cfg.group().to_string(), browser: browser.clone(), site: site.clone(), tab_id: tab.clone(), log: log.clone() };
-        let a: Arc<dyn SiteAdapter> = match family { "hark" => hark::HarkAdapter::new(ctx), _ => muse::MuseAdapter::new(ctx) };
-        adapters.insert(site.clone(), a);
-        (log)(format!("site {site}: tab {tab}{}", browser.as_ref().map(|b| format!(" in browser {b}")).unwrap_or_default()));
-        sites_out.push((site.clone(), tab.clone(), browser));
-    }
+    let (adapters, sites_out) = build_adapters(&cfg, &browse, &pages, &log);
     let tracker = { let t = cfg.tracker(); types::TrackerOptions { poll_ms: t.poll_ms, quiet_polls: t.quiet_polls, timeout_ms: t.timeout_ms } };
     let hub = hub::Hub::new(adapters, tracker, bus.clone());
+    // Hot site reload: pairing/revoke/rename/config-save rebuild adapters
+    // from config.yaml and swap them in; driver switches browse<->extension
+    // live too. No hub restart for site add/remove.
+    let sites_shared: Arc<Mutex<Vec<(String, String, Option<String>)>>> = Arc::new(Mutex::new(sites_out.clone()));
+    let reload_sites: Arc<dyn Fn() + Send + Sync> = {
+        let (hub, browse, pages, log, cfg_path, ext, sites_shared) = (hub.clone(), browse.clone(), pages.clone(), log.clone(), cfg_path.clone(), ext.clone(), sites_shared.clone());
+        Arc::new(move || {
+            let Ok(cfg) = config::Config::load(&cfg_path) else { log("site reload: config.yaml 读取失败，保留旧站点".into()); return };
+            browse.set_ext(if cfg.driver_is_extension() { Some(ext.clone()) } else { None });
+            let (adapters, sites_out) = build_adapters(&cfg, &browse, &pages, &log);
+            let names: Vec<String> = { let mut v: Vec<_> = adapters.keys().cloned().collect(); v.sort(); v };
+            hub.replace_adapters(adapters);
+            *sites_shared.lock() = sites_out;
+            log(format!("sites hot-reloaded: {}", if names.is_empty() { "(none)".into() } else { names.join(", ") }));
+        })
+    };
+    *ext.on_sites_changed.lock() = Some(reload_sites.clone());
     // One tab per (browser, site) from the start: close the leftovers of earlier runs (old ids after a config
     // change, a browser restart, a 0x0 reopen) before the first request. The adapters' own prune (first
     // ensure_ready) stays as the per-site fallback.
@@ -291,7 +316,7 @@ async fn run() -> Result<()> {
     let host = web.host.clone().unwrap_or_else(|| "127.0.0.1".into());
     let port = std::env::var("AGENT_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).or(web.port).unwrap_or(3220);
     let web_token = web.token.clone().or_else(|| std::env::var("AGENT_BRIDGE_WEB_TOKEN").ok()).unwrap_or_else(|| format!("tk-{}", rand_suffix()));
-    let deps = Arc::new(web::WebDeps { cfg: cfg.clone(), cfg_path: cfg_path.clone(), token: web_token.clone(), hub: hub.clone(), sessions: sessions.clone(), browse: browse.clone(), started_at, public_dir: root.join("public"), sites: sites_out, updater: updater.clone(), ext: ext.clone(), port: listen_port.clone() });
+    let deps = Arc::new(web::WebDeps { cfg: cfg.clone(), cfg_path: cfg_path.clone(), token: web_token.clone(), hub: hub.clone(), sessions: sessions.clone(), browse: browse.clone(), started_at, public_dir: root.join("public"), sites: sites_shared.clone(), reload_sites: reload_sites.clone(), updater: updater.clone(), ext: ext.clone(), port: listen_port.clone() });
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
     (log)(format!("config: {}", cfg_path.display()));
     (log)(format!("web console: http://127.0.0.1:{port}/ (token 不入日志，从托盘复制 URL)"));

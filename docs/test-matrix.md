@@ -55,3 +55,5 @@ op=eval req=h-45 site=hark ms=61 result=error code=not_claimed err="…"
 ```
 
 不记录：消息正文、eval 表达式、token（脱敏：Bearer/token=/长 hex 掩码）。
+
+- 站点增删热生效：配对/吊销/改名/配置保存后适配器热重建、driver 热切换，无需重启 hub（ext 测试断言 restartNeeded=false；仅监听地址/端口变更仍需重启）。

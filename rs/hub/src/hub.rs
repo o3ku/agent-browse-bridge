@@ -68,7 +68,7 @@ impl Bus {
 }
 
 pub struct Hub {
-    adapters: HashMap<SiteId, Arc<dyn SiteAdapter>>,
+    adapters: Mutex<HashMap<SiteId, Arc<dyn SiteAdapter>>>,
     locks: Mutex<HashMap<SiteId, Arc<AsyncMutex<()>>>>,
     pub approvals: Mutex<HashMap<String, Pending>>,
     /// Site -> page looks like a login page (heartbeat ping: no composer + login-ish URL). Console banner only;
@@ -89,12 +89,21 @@ pub struct Pending {
 
 impl Hub {
     pub fn new(adapters: HashMap<SiteId, Arc<dyn SiteAdapter>>, tracker: crate::types::TrackerOptions, bus: Arc<Bus>) -> Arc<Self> {
-        Arc::new(Hub { adapters, locks: Mutex::new(HashMap::new()), approvals: Mutex::new(HashMap::new()), auth_required: Mutex::new(HashMap::new()), last_ping: Mutex::new(HashMap::new()), bus, tracker })
+        Arc::new(Hub { adapters: Mutex::new(adapters), locks: Mutex::new(HashMap::new()), approvals: Mutex::new(HashMap::new()), auth_required: Mutex::new(HashMap::new()), last_ping: Mutex::new(HashMap::new()), bus, tracker })
     }
-    pub fn adapters(&self) -> &HashMap<SiteId, Arc<dyn SiteAdapter>> { &self.adapters }
-    pub fn sites(&self) -> Vec<SiteId> { let mut v: Vec<_> = self.adapters.keys().cloned().collect(); v.sort(); v }
+    pub fn sites(&self) -> Vec<SiteId> { let mut v: Vec<_> = self.adapters.lock().keys().cloned().collect(); v.sort(); v }
     pub fn adapter(&self, site: &str) -> Result<Arc<dyn SiteAdapter>> {
-        self.adapters.get(site).cloned().ok_or_else(|| anyhow!("[{site}] unknown site"))
+        self.adapters.lock().get(site).cloned().ok_or_else(|| anyhow!("[{site}] unknown site"))
+    }
+    /// Hot-swap the site set (pairing/revoke/rename/config save): in-flight
+    /// calls keep their Arc adapter; new calls see the new sites at once,
+    /// no hub restart. Removed sites' locks/auth/ping state are dropped.
+    pub fn replace_adapters(&self, adapters: HashMap<SiteId, Arc<dyn SiteAdapter>>) {
+        let keep: std::collections::HashSet<&String> = adapters.keys().collect();
+        self.locks.lock().retain(|s, _| keep.contains(s));
+        self.auth_required.lock().retain(|s, _| keep.contains(s));
+        self.last_ping.lock().retain(|s, _| keep.contains(s));
+        *self.adapters.lock() = adapters;
     }
     fn lock(&self, site: &str) -> Arc<AsyncMutex<()>> {
         self.locks.lock().entry(site.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()

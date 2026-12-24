@@ -309,7 +309,7 @@ impl Conn {
 
 /// What one config write changed beyond the token list: pair approval auto-provisions sites/driver
 /// (unless an explicit non-extension `driver:` says otherwise), rollback/revoke undo exactly those
-/// auto items. `changed` = the running hub needs a restart for the config change to take effect.
+/// auto items. `changed` = config changed (sites hot-reload; kept for rollback bookkeeping).
 #[derive(Clone, Default)]
 struct Provision {
     changed: bool,
@@ -371,6 +371,9 @@ pub struct ExtRegistry {
     log_limiter: LogLimiter,
     /// Fired (browser) after a connection registers: deferred prune补跑.
     pub on_register: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
+    /// Fired after pairing/revoke/rename changed the site set: the hub
+    /// rebuilds adapters from config.yaml live (no restart).
+    pub on_sites_changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// init() ran once: later inits (config PUT) must not overwrite live
     /// tokens/provenance with the file's possibly-stale copy.
     initialized: Mutex<bool>,
@@ -389,7 +392,7 @@ impl ExtRegistry {
             status_cache: Arc::default(), generation: AtomicU64::new(1), ping_interval: Mutex::new(Duration::from_millis(PING_INTERVAL_MS)),
             pending_pairs: Mutex::new(Vec::new()), pair_attempts: Mutex::new(HashMap::new()), pair_ttl: Mutex::new(PAIR_TTL), pair_ack_timeout: Mutex::new(Duration::from_secs(8)),
             local_browsers: Mutex::new(Vec::new()), claim_retry: Mutex::new(HashMap::new()), log_limiter: LogLimiter::default(),
-            on_register: Mutex::new(None), initialized: Mutex::new(false),
+            on_register: Mutex::new(None), on_sites_changed: Mutex::new(None), initialized: Mutex::new(false),
         })
     }
 
@@ -467,6 +470,7 @@ impl ExtRegistry {
     pub fn extension_cfg(&self) -> ExtensionCfg {
         ExtensionCfg { tokens: self.tokens(), auto_tabs: self.auto_tabs.lock().clone(), auto_driver: *self.auto_driver.lock(), local_browsers: self.local_browsers.lock().clone() }
     }
+    fn fire_sites_changed(&self) { if let Some(f) = self.on_sites_changed.lock().clone() { f(); } }
     /// Live pending pair requests (restart guard: restarting drops them; they re-request after).
     pub fn pending_count(&self) -> usize {
         let now = Instant::now();
@@ -486,7 +490,7 @@ impl ExtRegistry {
     /// also removes `driver: extension` — back to Browse (driver unset, so a later pairing can
     /// auto-provision again) instead of an extension driver with nobody to drive. Under the
     /// registration lock so a hello that validated the token a moment ago cannot register after this.
-    /// Returns `{ok, restartNeeded, lastBrowser, browser}`; `ok:false` = no such token.
+    /// Returns `{ok, restartNeeded:false, lastBrowser, browser}` (hot reload); `ok:false` = no such token.
     pub async fn revoke_token(&self, id: &str) -> Result<Value> {
         let _g = self.register_lock.lock().await;
         let before = self.tokens.lock().clone();
@@ -506,14 +510,16 @@ impl ExtRegistry {
         };
         for c in doomed { c.fail_all(ExtError::disconnected(&c.browser_id)); c.close(CLOSE_UNAUTHORIZED, "token revoked"); }
         *self.status_cache.lock() = None;
-        Ok(json!({ "ok": true, "restartNeeded": out.changed, "lastBrowser": last, "browser": tok.browser }))
+        self.fire_sites_changed();
+        let _ = out;
+        Ok(json!({ "ok": true, "restartNeeded": false, "lastBrowser": last, "browser": tok.browser }))
     }
 
     /// Rename a paired node (console 站点列表). Token, tabs keys, autoTabs,
     /// localBrowsers and defaultBrowser move together in one config write;
     /// the old name stays as `prevBrowser` so the extension (online or
-    /// offline) syncs on its next hello via welcome.browserId. Sites are
-    /// built at startup, so restartNeeded is always true.
+    /// offline) syncs on its next hello via welcome.browserId. Sites
+    /// hot-reload, so no restart is needed.
     pub async fn rename_node(&self, old: &str, new: &str) -> std::result::Result<Value, (StatusCode, String)> {
         let old = old.trim().to_ascii_lowercase();
         let new = new.trim().to_ascii_lowercase();
@@ -557,8 +563,9 @@ impl ExtRegistry {
         if let Some(v) = self.last_urls.lock().remove(&old) { self.last_urls.lock().insert(new.clone(), v); }
         for b in self.sites.lock().iter_mut() { if b.browser == old { b.browser = new.clone(); b.site = format!("{}@{}", b.family, new); } }
         *self.status_cache.lock() = None;
-        (self.log)(format!("ext: 节点已改名 {old} -> {new}（重启 hub 后站点列表更新）"));
-        Ok(json!({ "ok": true, "browser": new, "oldBrowser": old, "restartNeeded": true }))
+        (self.log)(format!("ext: 节点已改名 {old} -> {new}（站点列表已热更新）"));
+        self.fire_sites_changed();
+        Ok(json!({ "ok": true, "browser": new, "oldBrowser": old, "restartNeeded": false }))
     }
 
     /// Startup migration: template ghost sites (bare muse/hark + a
@@ -841,7 +848,8 @@ impl ExtRegistry {
         self.pending_pairs.lock().retain(|x| x.id != pending.id && x.request_id != pending.request_id);
         *self.status_cache.lock() = None;
         (self.log)(format!("ext: 配对确认，节点 {name}（来源 {}）", pending.source_ip));
-        Ok(json!({ "ok": true, "browser": name, "restartNeeded": provision.changed,
+        self.fire_sites_changed();
+        Ok(json!({ "ok": true, "browser": name, "restartNeeded": false,
             "provisioned": provision.explicit_driver.is_none(), "explicitDriver": provision.explicit_driver,
             "addedTabs": provision.added_tabs, "removedTabs": provision.removed_tabs }))
     }
@@ -2331,7 +2339,7 @@ mod ws_tests {
         ext.pair_ack("req-1").await;
         let approved = approve.await.unwrap().unwrap();
         assert_eq!(approved["browser"], "edge-x");
-        assert_eq!(approved["restartNeeded"], true, "auto-provisioned tabs need a restart to appear");
+        assert_eq!(approved["restartNeeded"], false, "auto-provisioned tabs hot-reload, no restart");
         let yaml = std::fs::read_to_string(reg.cfg_path.lock().clone().unwrap()).unwrap();
         assert!(yaml.contains("muse@edge-x") && yaml.contains("hark@edge-x") && yaml.contains("driver: extension"), "pairing auto-provisions sites + driver: {yaml}");
         assert!(yaml.contains("autoTabs") && yaml.contains("autoDriver: true"), "provenance recorded: {yaml}");
@@ -2351,7 +2359,7 @@ mod ws_tests {
         let revoked = reg.revoke_token(&tok_id).await.unwrap();
         assert_eq!(revoked["ok"], true);
         assert_eq!(revoked["lastBrowser"], true);
-        assert_eq!(revoked["restartNeeded"], true);
+        assert_eq!(revoked["restartNeeded"], false);
         assert_eq!(ext.recv_close().await, CLOSE_UNAUTHORIZED);
         let yaml = cfg_yaml(&reg);
         assert!(!yaml.contains("muse@edge-x") && !yaml.contains("driver:") && !yaml.contains("autoTabs"),
@@ -2484,7 +2492,7 @@ mod ws_tests {
         let name = format!("edge-{}", machine_name());
         let approved = pair_and_approve(&reg, addr, &name).await;
         assert_eq!(approved["addedTabs"], json!([]), "bare tabs + defaultBrowser expansion covers both families");
-        assert_eq!(approved["restartNeeded"], true, "driver still auto-set, restart to switch");
+        assert_eq!(approved["restartNeeded"], false, "driver auto-set and hot-switched");
         let yaml = cfg_yaml(&reg);
         assert!(!yaml.contains(&format!("muse@{name}")) && yaml.contains("driver: extension"), "{yaml}");
         // Suffix form muse@edge / hark@edge-this-computer expands the same way.
@@ -2555,7 +2563,7 @@ mod ws_tests {
         let tok_x = reg.tokens().iter().find(|t| t.browser.as_deref() == Some("edge-x")).unwrap().id.clone();
         let revoked = reg.revoke_token(&tok_x).await.unwrap();
         assert_eq!(revoked["lastBrowser"], false);
-        assert_eq!(revoked["restartNeeded"], true);
+        assert_eq!(revoked["restartNeeded"], false);
         let yaml = cfg_yaml(&reg);
         assert!(!yaml.contains("muse@edge-x") && yaml.contains("muse@vivaldi-y") && yaml.contains("driver: extension"), "{yaml}");
         // Rename re-pair after revoking the last: old name's tabs never pile up.
@@ -2576,7 +2584,7 @@ mod ws_tests {
         assert_eq!(approved["restartNeeded"], false, "already provisioned by hand: nothing to restart for");
         let tok_id = reg.tokens()[0].id.clone();
         let revoked = reg.revoke_token(&tok_id).await.unwrap();
-        assert_eq!(revoked["restartNeeded"], true, "driver removal needs a restart");
+        assert_eq!(revoked["restartNeeded"], false, "driver removal hot-switches");
         let yaml = cfg_yaml(&reg);
         assert!(yaml.contains("muse@edge-x") && yaml.contains("hark@edge-x"), "hand-written tabs stay: {yaml}");
         assert!(!yaml.contains("driver:"), "last browser gone: back to Browse (driver unset): {yaml}");
@@ -2934,7 +2942,7 @@ mod ws_tests {
         reg.persist().unwrap();
         let addr = spawn_hub(reg.clone()).await;
         let r = reg.rename_node("edge-x", "node-b").await.unwrap();
-        assert_eq!(r["browser"], "node-b"); assert_eq!(r["restartNeeded"], true);
+        assert_eq!(r["browser"], "node-b"); assert_eq!(r["restartNeeded"], false);
         let yaml = std::fs::read_to_string(&path).unwrap();
         assert!(yaml.contains("muse@node-b") && yaml.contains("hark@node-b"), "{yaml}");
         assert!(!yaml.contains("defaultBrowser") && !yaml.contains("edge-x:"), "{yaml}");

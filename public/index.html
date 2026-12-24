@@ -2398,22 +2398,6 @@
     extInFlight = run;
     return run;
   }
-  // Restart is never automatic: name what is in flight (replying sites / MCP calls / pending pairs)
-  // and let the user choose now vs next restart. The server re-checks MCP/pending at restart time
-  // (409), so a call starting after this check still cannot be cut silently.
-  async function confirmRestart(reason) {
-    await loadStatus(true); await loadExt(true);
-    const busySites = (status?.sites || []).map((x) => x.site).filter((site) => status?.activity?.[site]?.busy);
-    const reasons = [
-      ...(busySites.length ? [busySites.join('/') + ' 回复中'] : []),
-      ...(status?.mcpInFlight ? ['MCP 调用 ' + status.mcpInFlight + ' 个进行中'] : []),
-      ...((extInfo?.pendingPairs || []).length ? ['待确认配对 ' + extInfo.pendingPairs.length + ' 个（重启后会重新请求；要改名重配可先取消，确认新配对后再重启一次）'] : []),
-    ];
-    const msg = reason + (reasons.length ? '\n检测到进行中：' + reasons.join('、') + '，重启会中断它们。' : '')
-      + '\n现在重启 hub？约 1 秒恢复；取消则下次重启时生效。';
-    if (!confirm(msg)) { toast('已取消重启，改动将在下次重启 hub 后生效'); return; }
-    restartHub(reasons.length > 0);
-  }
   async function approvePair(id, btn, requestId) {
     if (pairBusy.has(id)) return;
     const input = btn.closest('[data-pairbox]')?.querySelector(`[data-pairname="${CSS.escape(id)}"]`)
@@ -2426,10 +2410,7 @@
       const r = await api('POST', '/api/ext/pair/approve', { id, name, requestId });
       await loadExt(true);
       if (r.explicitDriver) {
-        setPairMsg('已配对：' + r.browser + '，但 driver 是显式设置，未自动生成站点', true); toast('已配对：' + r.browser + '，但 driver: ' + r.explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在设置「连接」改 driver 为 extension（或清空）并重启后生效', 'error');
-      } else if (r.restartNeeded) {
-        setPairMsg('已配对：' + r.browser + '，站点已写入配置'); toast('已配对：' + r.browser + '，站点已写入配置');
-        await confirmRestart('配对站点已写入配置，重启 hub 后绑定生效并出现在会话列表。');
+        setPairMsg('已配对：' + r.browser + '，但 driver 是显式设置，未自动生成站点', true); toast('已配对：' + r.browser + '，但 driver: ' + r.explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在设置「连接」改 driver 为 extension（或清空）保存后即生效', 'error');
       } else {
         setPairMsg('已配对：' + r.browser + '，站点已绑定，无需重启'); toast('已配对：' + r.browser + '，站点已绑定，无需重启');
       }
@@ -2448,8 +2429,8 @@
     if (!k) { toast('吊销失败：令牌列表已变化，正在刷新', 'error'); loadExt(true); return; }
     const last = (extInfo?.tokens || []).length <= 1;
     const warn = '吊销 ' + (k.label || id) + ' 的配对令牌？正在用它的浏览器会立即断开，重新配对需在扩展选项页手动点「配对/连接」。'
-      + (last ? '这是最后一个浏览器：它自动生成的站点会被移除，driver 回到未设置（Browse），重启后生效。'
-              : '它自动生成的站点会被移除（手写站点保留），重启后站点列表更新。');
+      + (last ? '这是最后一个浏览器：它自动生成的站点会被移除，driver 回到未设置（Browse），立即生效。'
+              : '它自动生成的站点会被移除（手写站点保留），立即生效。');
     // Custom dialog, not native confirm(): confirm can be suppressed or
     // hidden behind the settings modal, which reads as "click did nothing".
     confirmDialog({ title: '吊销配对', text: warn, ok: '吊销', danger: true, onOk: async () => {
@@ -2458,9 +2439,6 @@
         if (!r || r.ok !== true) throw new Error('hub 未确认吊销');
         toast('已吊销' + (r.lastBrowser ? '，已回到 Browse（driver 未设置）' : ''));
         await loadExt(true); renderSites();
-        if (r.restartNeeded) await confirmRestart(r.lastBrowser
-          ? '最后一个浏览器已撤销，自动站点已移除、driver 已回到 Browse（未设置），重启 hub 后生效。'
-          : '该浏览器的自动站点已移除，重启 hub 后站点列表更新。');
       } catch (e) { toast('吊销失败：' + e.message, 'error'); await loadExt(true); }
     } });
   }
@@ -2749,7 +2727,7 @@
     }
   }
   function renameNode(old) {
-    askDialog({ title: '改节点名', text: '节点 ' + old + ' 的站点引用（muse@' + old + ' 等）会同步改名，重启 hub 后生效；扩展下次连接自动同步新名。', value: old, ok: '改名', onOk: async (v) => {
+    askDialog({ title: '改节点名', text: '节点 ' + old + ' 的站点引用（muse@' + old + ' 等）会同步改名并立即生效；扩展下次连接自动同步新名。', value: old, ok: '改名', onOk: async (v) => {
       const name = String(v || '').trim().toLowerCase();
       if (!name || name === old) return;
       siteBusy = true; renderSites();
@@ -2759,7 +2737,6 @@
         await loadExt(true);
         try { const g = await api('GET', '/api/config'); cfg = g.config; renderForm(); } catch (_) {}
         renderSites();
-        if (r.restartNeeded) await confirmRestart('节点已改名为 ' + r.browser + '，重启 hub 后站点列表更新。');
       } catch (e) { toast('改名失败：' + e.message, 'error'); }
       finally { siteBusy = false; renderSites(); }
     } });

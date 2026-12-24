@@ -82,7 +82,7 @@ pub struct Browse {
     pub log: Arc<dyn Fn(String) + Send + Sync>,
     /// Dedicated-extension driver (issue #4): when set, every call is translated to the protocol's method on
     /// the (browser, family) owning the tab instead of going to the relay. main.rs sets it from `driver:`.
-    pub ext: Option<Arc<crate::ext::ExtRegistry>>,
+    pub ext: parking_lot::Mutex<Option<Arc<crate::ext::ExtRegistry>>>,
     /// Prunes deferred because the extension browser was not connected yet;
     ///补跑 on register (main wires ExtRegistry::on_register to this).
     deferred_prunes: Arc<Mutex<Vec<(String, Option<String>, String, String)>>>,
@@ -121,7 +121,7 @@ impl Browse {
             on_call: trace,
             on_relay_up: None,
             log,
-            ext: None,
+            ext: parking_lot::Mutex::new(None),
             deferred_prunes: Arc::default(),
         }
     }
@@ -156,7 +156,7 @@ impl Browse {
         let tab = args.get("tab").and_then(|t| t.as_str())
             .or_else(|| args.get("id").and_then(|t| t.as_str()))
             .unwrap_or("").to_string();
-        if let Some(ext) = &self.ext { return self.ext_call(ext, name, args, timeout_ms, touch).await; }
+        if let Some(ext) = self.ext() { return self.ext_call(&ext, name, args, timeout_ms, touch).await; }
         if touch && !tab.is_empty() { self.last_call.lock().insert(tab.clone(), Instant::now()); }
         // Scope every tab call to the browser that owns the tab id. Two browsers may use the same tab id
         // (`muse` in Edge, `muse-he` in Helium is the convention, but after a browser restart the relay resolves a bare
@@ -299,7 +299,7 @@ impl Browse {
 
     /// Resolve once the relay answers; spawn it first if needed. Concurrent callers share one attempt.
     pub async fn ensure_relay(&self) -> Result<()> {
-        if let Some(ext) = &self.ext { return ext.wait_connected(Duration::from_secs(30)).await; }
+        if let Some(ext) = self.ext() { return ext.wait_connected(Duration::from_secs(30)).await; }
         if self.call_inner("status", &json!({}), 5_000).await.is_ok() {
             return Ok(());
         }
@@ -313,7 +313,7 @@ impl Browse {
 
     /// ensure_relay for one tab's browser: other offline browsers don't stall it.
     pub async fn ensure_relay_for(&self, tab: &str) -> Result<()> {
-        if let Some(ext) = &self.ext {
+        if let Some(ext) = self.ext() {
             let browser = self.tab_browser.lock().get(tab).cloned()
                 .or_else(|| ext.browser_for(&self.family_for_tab(tab, &json!({}))));
             return match browser {
@@ -325,7 +325,7 @@ impl Browse {
     }
     /// Is this tab's browser connected (extension driver)? Relay driver: unknown = true.
     pub fn tab_browser_connected(&self, tab: &str) -> bool {
-        let Some(ext) = &self.ext else { return true };
+        let Some(ext) = self.ext() else { return true };
         let browser = self.tab_browser.lock().get(tab).cloned()
             .or_else(|| ext.browser_for(&self.family_for_tab(tab, &json!({}))));
         browser.is_some_and(|b| ext.browser_connected(&b))
@@ -373,6 +373,9 @@ impl Browse {
         id
     }
 
+    /// Current extension driver, if driver=extension (hot-switchable).
+    pub fn ext(&self) -> Option<Arc<crate::ext::ExtRegistry>> { self.ext.lock().clone() }
+    pub fn set_ext(&self, ext: Option<Arc<crate::ext::ExtRegistry>>) { *self.ext.lock() = ext; }
     pub fn register_browser(&self, tab: &str, browser: Option<String>) {
         if let Some(b) = browser {
             let mut m = self.tab_browser.lock();
@@ -414,7 +417,7 @@ impl Browse {
     /// in our group, in the same browser, on a page of the same site (by host), with another id. The user's own
     /// tabs (no group, or lent) are never touched. Called once per site before its ensure_tab.
     pub async fn prune_duplicates(&self, keep_tab: &str, browser: Option<&str>, host: &str, group: &str) -> Result<usize> {
-        if let Some(ext) = &self.ext {
+        if let Some(ext) = self.ext() {
             // Extension: `prune {site}` on the extension (it only ever closes pages it marked); before the browser
             // is connected there is nothing to prune and nobody to ask — the adapter's first ensure_ready prunes.
             let browser = browser.map(String::from).or_else(|| self.tab_browser.lock().get(keep_tab).cloned()).or_else(|| ext.browser_for(&self.family_for_tab(keep_tab, &json!({}))));
@@ -469,7 +472,7 @@ impl Browse {
         // open/claim round trip would only re-confirm what we just used.
         // A stale claim surfaces as not_claimed on the next call, which
         // reallocates and retries (ext_call).
-        if let Some(ext) = &self.ext {
+        if let Some(ext) = self.ext() {
             if self.recently_ok(&opts.id, 30) {
                 if let (Some(browser), Some(family)) = (&opts.browser, family_for_url(&opts.url)) {
                     if ext.claimed_tab(browser, family).is_some() {
@@ -495,7 +498,7 @@ impl Browse {
     pub async fn reopen(&self, opts: TabOpts) -> Result<()> {
         // Extension: remember the claimed tab so we can verify the reopen
         // actually produced a FRESH tab, not the same hung one re-claimed.
-        let ext_before = self.ext.as_ref().and_then(|ext| {
+        let ext_before = self.ext().as_ref().and_then(|ext| {
             let browser = opts.browser.clone().or_else(|| self.tab_browser.lock().get(&opts.id).cloned())?;
             let family = self.family_for_tab(&opts.id, &json!({}));
             ext.claimed_tab(&browser, &family).map(|id| (browser, family, id))
@@ -503,7 +506,7 @@ impl Browse {
         let _ = self.call("tabs", json!({"action":"close","tab":opts.id}), 15_000).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         self.ensure_tab(opts).await?;
-        if let (Some(ext), Some((browser, family, old))) = (&self.ext, ext_before) {
+        if let (Some(ext), Some((browser, family, old))) = (self.ext(), ext_before) {
             let mut fresh = false;
             for _ in 0..12 {
                 match ext.claimed_tab(&browser, &family) {
@@ -591,7 +594,7 @@ impl Browse {
 
     /// Relay / extension / browsers state for the console's status card.
     pub async fn status(&self) -> Value {
-        if let Some(ext) = &self.ext { return ext.status_json(); }
+        if let Some(ext) = self.ext() { return ext.status_json(); }
         if let Some((at, v)) = self.status_cache.lock().as_ref() {
             if at.elapsed() < Duration::from_secs(5) { return v.clone(); }
         }
