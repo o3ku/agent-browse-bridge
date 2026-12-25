@@ -83,19 +83,7 @@ impl MuseAdapter {
     /// checked so rapid switching only navigates to the final target.
     /// Failure only logs: addressing never depends on the page landing.
     fn sync_page_async(&self, url: String) {
-        let seq = self.nav_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let nav_seq = self.nav_seq.clone();
-        let browse = self.ctx.browse.clone();
-        let tab = self.ctx.tab_id.clone();
-        let log = self.ctx.log.clone();
-        let site = self.ctx.site.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-            if nav_seq.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
-            if let Err(e) = browse.navigate(&tab, &url).await {
-                log(format!("{site}: 远端页面异步同步失败（不影响 hub 读/发）：{e}"));
-            }
-        });
+        crate::adapter::spawn_remote_sync(&self.ctx, self.nav_seq.clone(), url);
     }
     fn activity_from(v: &Value) -> Activity {
         Activity {

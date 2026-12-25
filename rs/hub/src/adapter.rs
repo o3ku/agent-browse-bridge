@@ -18,6 +18,85 @@ pub struct AdapterContext {
     pub log: Arc<dyn Fn(String) + Send + Sync>,
 }
 
+
+/// Remote page sync with verification (April: hark remote page never
+/// switched project despite the async navigate claim — failure was
+/// only a soft log). Navigate, then poll the page URL until its
+/// identity matches the target (conversation/thread id, or Main =
+/// no id); log one structured op line either way so a non-switch is
+/// visible in diagnostics, never silent. Skips navigation entirely
+/// when the page already shows the target (a needless reload reboots
+/// the app and breaks in-flight borrowed-connection calls).
+pub fn spawn_remote_sync(ctx: &AdapterContext, nav_seq: Arc<std::sync::atomic::AtomicU64>, url: String) {
+    let seq = nav_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let browse = ctx.browse.clone();
+    let tab = ctx.tab_id.clone();
+    let log = ctx.log.clone();
+    let site = ctx.site.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        if nav_seq.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
+        let t0 = std::time::Instant::now();
+        let want = url_identity(&url);
+        let page_url = |browse: Arc<Browse>, tab: String| async move {
+            browse.eval_timeout(&tab, "location.href", 8_000).await
+                .ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+        };
+        let before = page_url(browse.clone(), tab.clone()).await;
+        if remote_matches(&before, want.as_deref()) {
+            log(format!("op=remote_sync site={site} id={} ms={} result=ok via=already", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+            return;
+        }
+        let nav = browse.navigate(&tab, &url).await;
+        if let Err(e) = &nav {
+            log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"navigate {url} 失败: {e}\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+            return;
+        }
+        let via = nav.ok().and_then(|v| v["via"].as_str().map(String::from)).unwrap_or_default();
+        let mut last = String::new();
+        for _ in 0..12 {
+            if nav_seq.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
+            last = page_url(browse.clone(), tab.clone()).await;
+            if remote_matches(&last, want.as_deref()) {
+                log(format!("op=remote_sync site={site} id={} ms={} result=ok via={via}", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"远端页面未切到 {url}，仍在 {last}（via={via}）\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+    });
+}
+
+/// Page URL shows the wanted conversation: id equality, or Main
+/// (want None) = a site page with no conversation id in the URL.
+pub fn remote_matches(page_url: &str, want: Option<&str>) -> bool {
+    if page_url.is_empty() { return false; }
+    match want {
+        Some(id) => url_identity(page_url).as_deref() == Some(id),
+        None => url_identity(page_url).is_none()
+            && (page_url.contains("hark.com") || page_url.contains("muse.ai")),
+    }
+}
+
+#[cfg(test)]
+mod remote_sync_tests {
+    use super::remote_matches;
+    #[test]
+    fn remote_sync_verifies_current_id() {
+        // April: hark remote never switched project; verification must
+        // compare the remote current id, not trust navigate's return.
+        let id = "51745c5b-dcee-4cd1-9818-40b746f65ed3";
+        assert!(remote_matches(&format!("https://hark.com/project/{id}"), Some(id)));
+        assert!(!remote_matches("https://hark.com/chat", Some(id)), "still on Main is not switched");
+        assert!(!remote_matches("https://hark.com/project/21478e80-eed4-4434-9315-86f94d5f1746", Some(id)));
+        assert!(remote_matches("https://hark.com/chat", None));
+        assert!(!remote_matches(&format!("https://hark.com/project/{id}"), None));
+        assert!(remote_matches(&format!("https://muse.ai/thread/{id}"), Some(id)));
+        assert!(!remote_matches("", Some(id)));
+        assert!(!remote_matches("https://example.com/chat", None));
+    }
+}
+
 /// One round trip of what the console polls (see SiteAdapter::probe).
 #[derive(Debug, Clone, Default)]
 pub struct Probe {

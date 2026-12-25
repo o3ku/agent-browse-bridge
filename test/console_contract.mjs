@@ -106,4 +106,31 @@ ok(sess.includes('frequent_switching_never_crosses_content')
   && sess.includes('collapsed_sidebar_and_id_only_ref_still_switch'),
   'rust stress scenarios present');
 
+// Assistant markdown rendering (April: muse display_text shown raw
+// with "- " lists and "**bold**"). Extract the renderer and run it.
+{
+  const m = html.match(/\[md-renderer\][\s\S]*?(function mdInline[\s\S]*?)\/\/ \[\/md-renderer\]/);
+  ok(!!m, 'md renderer present');
+  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const mdToHtml = new Function('esc', m[1] + '; return mdToHtml;')(esc);
+  const sample = '结论如下：\n\n- 第一项 **加粗**\n- 第二项 `code`\n\n1. 步骤一\n2. 步骤二\n\n| 列 | 值 |\n|---|---|\n| a | **b** |\n\n```js\nconst x = 1 < 2;\n```\n\n[链接](https://example.com) 和 <script>alert(1)</script>';
+  const out = mdToHtml(sample);
+  ok(out.includes('<ul><li>第一项 <strong>加粗</strong></li>'), 'md list + bold rendered');
+  ok(out.includes('<code>code</code>'), 'md inline code rendered');
+  ok(out.includes('<ol><li>步骤一</li><li>步骤二</li></ol>'), 'md ordered list rendered');
+  ok(out.includes('<table>') && out.includes('<td><strong>b</strong></td>'), 'md table rendered');
+  ok(out.includes('<pre><code>const x = 1 &lt; 2;</code></pre>'), 'md fenced code escaped');
+  ok(out.includes('<a href="https://example.com"'), 'md link rendered');
+  ok(!out.includes('<script>') && out.includes('&lt;script&gt;'), 'md XSS escaped');
+  ok(!mdToHtml('[x](javascript:alert(1))').includes('href="javascript:'), 'md javascript: link rejected');
+  ok(html.includes("body.innerHTML = mdToHtml(m.text)"), 'assistant text goes through md renderer');
+}
+// Remote sync verification + muse runtime candidates.
+{
+  const adapter = read('rs/hub/src/adapter.rs');
+  ok(adapter.includes('op=remote_sync') && adapter.includes('remote_matches'), 'remote sync verifies current id + op log');
+  const museApi = read('page/muse/api.js');
+  ok(museApi.includes('runtimeCandidates') && museApi.includes('readyState='), 'muse runtime multi-candidate + diagnostics');
+}
+
 console.log(`console-contract: ${n} checks passed`);

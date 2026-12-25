@@ -69,29 +69,68 @@
     };
     return snap;
   };
-  const snapshotNow = () => {
+  // Runtime lookup, multi-candidate (April: still "gateway runtime
+  // not found" on a loaded page). Candidates in order: last good
+  // runtime, the known early-gateway global, __HATCH_GATEWAY_INIT__,
+  // then any hatch/gateway-named window global carrying activeRuntime
+  // or getSnapshot (same scan the probe used). A candidate only
+  // counts if getSnapshot() yields a sendRequest.
+  const runtimeCandidates = () => {
+    const out = [];
+    const seen = new Set();
+    const push = (rt, via) => {
+      if (rt && typeof rt === 'object' && typeof rt.getSnapshot === 'function' && !seen.has(rt)) {
+        seen.add(rt); out.push([rt, via]);
+      }
+    };
+    push(window.__abMuseRuntime, 'cached');
     const g = window.__hatchEarlyGatewayRuntimeState;
-    const rt = g && g.activeRuntime;
-    if (!rt || typeof rt.getSnapshot !== 'function') {
-      throw new Error('muse api: gateway runtime not found (__hatchEarlyGatewayRuntimeState.activeRuntime missing; page not loaded/logged in?)');
-    }
-    // Wrap getSnapshot once so snapshots the page re-takes later also
-    // feed the capture tap (page sends / node.register / subscribe).
-    if (!rt.__abCtxWrapped) {
-      const origGet = rt.getSnapshot;
-      rt.__abCtxWrapped = true;
-      rt.getSnapshot = function () { return wrapSnapshot(origGet.call(this)); };
-    }
-    const snap = wrapSnapshot(rt.getSnapshot());
-    if (!snap || typeof snap.sendRequest !== 'function') {
-      throw new Error('muse api: gateway snapshot has no sendRequest');
-    }
-    return snap;
+    if (g) push(g.activeRuntime, '__hatchEarlyGatewayRuntimeState.activeRuntime');
+    const init = window.__HATCH_GATEWAY_INIT__;
+    if (init && typeof init === 'object') { push(init.activeRuntime, '__HATCH_GATEWAY_INIT__.activeRuntime'); push(init, '__HATCH_GATEWAY_INIT__'); }
+    try {
+      for (const k of Object.keys(window)) {
+        if (!/hatch|gateway/i.test(k)) continue;
+        let v; try { v = window[k]; } catch { continue; }
+        if (!v || typeof v !== 'object') continue;
+        push(v.activeRuntime, k + '.activeRuntime');
+        push(v, k);
+      }
+    } catch { /* window enumeration blocked */ }
+    return out;
   };
-  // After a page (re)load the gateway runtime appears seconds later;
-  // wait bounded instead of failing the first op (v0.3.109 open
-  // timeout: navigate -> runtime missing -> verify retry -> 25 s).
-  const waitSnapshot = async (ms = 6000) => {
+  const diagPage = () => {
+    let keys = [];
+    try { keys = Object.keys(window).filter((k) => /hatch|gateway/i.test(k)).slice(0, 12); } catch { /* ignore */ }
+    return 'url=' + location.href + ' readyState=' + document.readyState +
+      ' globals=[' + keys.join(',') + ']';
+  };
+  const snapshotNow = () => {
+    let lastErr = null;
+    for (const [rt, via] of runtimeCandidates()) {
+      try {
+        if (!rt.__abCtxWrapped) {
+          const origGet = rt.getSnapshot;
+          rt.__abCtxWrapped = true;
+          rt.getSnapshot = function () { return wrapSnapshot(origGet.call(this)); };
+        }
+        const snap = wrapSnapshot(rt.getSnapshot());
+        if (snap && typeof snap.sendRequest === 'function') {
+          window.__abMuseRuntime = rt;
+          window.__abMuseRuntimeVia = via;
+          return snap;
+        }
+        lastErr = new Error('snapshot has no sendRequest via ' + via);
+      } catch (e) { lastErr = e; }
+    }
+    throw new Error('muse api: gateway runtime not found (' + diagPage() +
+      (lastErr ? '; last candidate error: ' + lastErr.message : '; no runtime candidate') +
+      '; page not loaded/logged in?)');
+  };
+  // After a page (re)load / remote-sync navigation the gateway
+  // runtime appears seconds later; poll within the op budget instead
+  // of failing the first call. 10 s fits the 15 s history budget.
+  const waitSnapshot = async (ms = 10000) => {
     const t0 = Date.now();
     for (;;) {
       try { return snapshotNow(); } catch (e) {
