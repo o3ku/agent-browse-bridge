@@ -3845,4 +3845,69 @@ await test('muse api script: borrowed-connection list/history/send/create/decide
   assert.ok(bad.error.includes('shape unrecognised') && bad.error.includes('unexpected'), bad.error);
 });
 
+await test('muse api script: idle-released runtime woken via INIT, retained, diag shapes', async () => {
+  const code = readFileSync(new URL('../../page/muse/api.js', import.meta.url), 'utf8');
+  const run = async (req, win) => {
+    const sandbox = {
+      window: win, location: { href: 'https://muse.ai/' },
+      document: { readyState: 'complete' },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      crypto: { randomUUID: () => 'hint-uuid-1' },
+      setTimeout, clearTimeout,
+    };
+    const out = await vm.runInNewContext(code.replace('{{=req}}', JSON.stringify(req)), sandbox);
+    return JSON.parse(out);
+  };
+  const mkRuntime = (flags) => ({
+    getSnapshot: () => ({
+      isConnected: true, connectionState: 'connected',
+      sendRequest: async () => ({ sessions: [{ session_id: 'main-1', title: 'Main chat', is_primary: true }] }),
+      onEvent: () => {},
+    }),
+    prepare: async () => { flags.prepared = true; },
+    retainForDocument: () => { flags.retained = true; },
+  });
+  // April v0.3.112: homepage complete, globals present, activeRuntime
+  // null (idle-released), INIT a function. Calling INIT installs it.
+  {
+    const flags = {};
+    const win = {
+      __hatch_store__: { getState: () => ({}) },
+      __hatchEarlyGatewayRuntimeState: { activeRuntime: null, activeTargetKey: 'tk-1', started: true },
+      __HATCH_GATEWAY_INIT_AT__: 123,
+    };
+    win.__HATCH_GATEWAY_INIT__ = () => {
+      flags.initCalled = (flags.initCalled || 0) + 1;
+      win.__hatchEarlyGatewayRuntimeState.activeRuntime = mkRuntime(flags);
+    };
+    const list = await run({ op: 'list' }, win);
+    assert.equal(list.sessions.length, 1, 'list succeeds after INIT wake');
+    assert.equal(flags.initCalled, 1, 'INIT called once');
+    assert.equal(flags.retained, true, 'runtime retained for document');
+  }
+  // INIT returning the runtime directly (promise) also counts.
+  {
+    const flags = {};
+    const win = {
+      __hatchEarlyGatewayRuntimeState: { activeRuntime: null, started: false },
+      __HATCH_GATEWAY_INIT__: async () => mkRuntime(flags),
+    };
+    const list = await run({ op: 'list' }, win);
+    assert.equal(list.sessions.length, 1, 'INIT() result runtime used');
+  }
+  // Nothing wakeable: error diag carries activeRuntime / INIT shapes.
+  {
+    const win = {
+      __hatchEarlyGatewayRuntimeState: { activeRuntime: null, started: true },
+      __HATCH_GATEWAY_INIT__: () => { throw new Error('nope'); },
+    };
+    const out = await run({ op: 'list', waitMs: 300 }, win);
+    assert.ok(out.error.includes('gateway runtime not found'), out.error);
+    assert.ok(out.error.includes('activeRuntime=null'), out.error);
+    assert.ok(out.error.includes('INIT=function/0'), out.error);
+    assert.ok(out.error.includes('started=true'), out.error);
+    assert.ok(out.error.includes('wakeAttempts='), out.error);
+  }
+});
+
 console.log(`mock-hub: ${passed} test groups passed`);

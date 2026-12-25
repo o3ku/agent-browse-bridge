@@ -131,6 +131,7 @@ ok(sess.includes('frequent_switching_never_crosses_content')
   ok(adapter.includes('op=remote_sync') && adapter.includes('remote_matches'), 'remote sync verifies current id + op log');
   const museApi = read('page/muse/api.js');
   ok(museApi.includes('runtimeCandidates') && museApi.includes('readyState='), 'muse runtime multi-candidate + diagnostics');
+  ok(museApi.includes('wakeRuntime') && museApi.includes('retainForDocument') && museApi.includes('activeRuntime='), 'muse idle-released runtime wake + retain + shape diag');
 }
 
 console.log(`console-contract: ${n} checks passed`);

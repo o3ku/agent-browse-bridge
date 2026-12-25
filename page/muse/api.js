@@ -75,35 +75,113 @@
   // then any hatch/gateway-named window global carrying activeRuntime
   // or getSnapshot (same scan the probe used). A candidate only
   // counts if getSnapshot() yields a sendRequest.
+  // v0.3.112 live failure: homepage readyState=complete, globals all
+  // present (__hatchEarlyGatewayRuntimeState/__HATCH_GATEWAY_INIT__/
+  // __HATCH_GATEWAY_INIT_AT__...) yet no candidate — i.e.
+  // activeRuntime was null (idle-released: the runtime exposes
+  // isIdle/prepare/retain/retainForDocument and the state a
+  // releaseDocument) and __HATCH_GATEWAY_INIT__ is not a plain
+  // object carrying a runtime (function-valued globals were skipped
+  // by the typeof==='object' checks). So: accept function globals,
+  // wake via INIT / prepare / retain when no candidate exists, and
+  // retainForDocument once found so idle release stops recurring.
   const runtimeCandidates = () => {
     const out = [];
     const seen = new Set();
     const push = (rt, via) => {
-      if (rt && typeof rt === 'object' && typeof rt.getSnapshot === 'function' && !seen.has(rt)) {
+      if (rt && (typeof rt === 'object' || typeof rt === 'function')
+        && typeof rt.getSnapshot === 'function' && !seen.has(rt)) {
         seen.add(rt); out.push([rt, via]);
       }
     };
     push(window.__abMuseRuntime, 'cached');
+    push(window.__abMuseInitResult, '__HATCH_GATEWAY_INIT__() result');
+    if (window.__abMuseInitResult) push(window.__abMuseInitResult.activeRuntime, '__HATCH_GATEWAY_INIT__().activeRuntime');
     const g = window.__hatchEarlyGatewayRuntimeState;
     if (g) push(g.activeRuntime, '__hatchEarlyGatewayRuntimeState.activeRuntime');
     const init = window.__HATCH_GATEWAY_INIT__;
-    if (init && typeof init === 'object') { push(init.activeRuntime, '__HATCH_GATEWAY_INIT__.activeRuntime'); push(init, '__HATCH_GATEWAY_INIT__'); }
+    if (init && (typeof init === 'object' || typeof init === 'function')) {
+      push(init.activeRuntime, '__HATCH_GATEWAY_INIT__.activeRuntime');
+      push(init, '__HATCH_GATEWAY_INIT__');
+    }
     try {
       for (const k of Object.keys(window)) {
         if (!/hatch|gateway/i.test(k)) continue;
         let v; try { v = window[k]; } catch { continue; }
-        if (!v || typeof v !== 'object') continue;
+        if (!v || (typeof v !== 'object' && typeof v !== 'function')) continue;
         push(v.activeRuntime, k + '.activeRuntime');
         push(v, k);
       }
     } catch { /* window enumeration blocked */ }
     return out;
   };
+  const shapeOf = (v) => {
+    if (v === null) return 'null';
+    if (v === undefined) return 'undefined';
+    if (typeof v === 'function') return 'function/' + v.length + ' keys=[' + Object.keys(v).slice(0, 8).join(',') + ']';
+    if (typeof v === 'object') return 'object keys=[' + Object.keys(v).slice(0, 12).join(',') + ']';
+    return typeof v;
+  };
   const diagPage = () => {
     let keys = [];
     try { keys = Object.keys(window).filter((k) => /hatch|gateway/i.test(k)).slice(0, 12); } catch { /* ignore */ }
-    return 'url=' + location.href + ' readyState=' + document.readyState +
-      ' globals=[' + keys.join(',') + ']';
+    const g = window.__hatchEarlyGatewayRuntimeState;
+    let diag = 'url=' + location.href +
+      ' readyState=' + (typeof document !== 'undefined' ? document.readyState : '?') +
+      ' globals=[' + keys.join(',') + ']' +
+      ' activeRuntime=' + shapeOf(g ? g.activeRuntime : undefined) +
+      ' INIT=' + shapeOf(window.__HATCH_GATEWAY_INIT__);
+    if (g && typeof g === 'object') diag += ' started=' + String(g.started);
+    const wake = window.__abMuseWake;
+    if (wake) diag += ' wakeAttempts=' + wake.attempts + (wake.lastError ? ' wakeError=' + wake.lastError : '');
+    return diag;
+  };
+  // Wake a released / not-yet-started gateway. Throttled to one
+  // attempt per second; every step guarded by typeof so an absent
+  // or differently-shaped hook is a no-op, never a guessed RPC.
+  const wakeRuntime = async () => {
+    const now = Date.now();
+    const wake = window.__abMuseWake || (window.__abMuseWake = { attempts: 0, at: 0, lastError: '' });
+    if (now - wake.at < 1000) return;
+    wake.at = now;
+    wake.attempts += 1;
+    const attempt = async (label, fn) => {
+      try {
+        const r = fn();
+        const v = r && typeof r.then === 'function' && typeof setTimeout === 'function'
+          ? await Promise.race([r, new Promise((res) => setTimeout(() => res(undefined), 3000))])
+          : await r;
+        if (v && (typeof v === 'object' || typeof v === 'function')) window.__abMuseInitResult = v;
+        return true;
+      } catch (e) {
+        wake.lastError = label + ': ' + String(e && e.message || e).slice(0, 120);
+        return false;
+      }
+    };
+    const init = window.__HATCH_GATEWAY_INIT__;
+    if (typeof init === 'function') await attempt('INIT()', () => init());
+    const g = window.__hatchEarlyGatewayRuntimeState;
+    if (g && typeof g === 'object') {
+      for (const m of ['start', 'prepare', 'retain', 'activate']) {
+        if (typeof g[m] === 'function') await attempt('state.' + m + '()', () => g[m]());
+      }
+      const rt = g.activeRuntime || window.__abMuseRuntime;
+      if (rt && typeof rt === 'object') {
+        if (typeof rt.prepare === 'function') await attempt('runtime.prepare()', () => rt.prepare());
+        if (typeof rt.retainForDocument === 'function') await attempt('runtime.retainForDocument()', () => rt.retainForDocument());
+        else if (typeof rt.retain === 'function') await attempt('runtime.retain()', () => rt.retain());
+      }
+    }
+  };
+  // Keep a found runtime alive for this document so the page's idle
+  // release does not drop activeRuntime between hub calls.
+  const retainRuntime = (rt) => {
+    if (!rt || rt.__abRetained) return;
+    rt.__abRetained = true;
+    try {
+      if (typeof rt.retainForDocument === 'function') rt.retainForDocument();
+      else if (typeof rt.retain === 'function') window.__abMuseRelease = rt.retain();
+    } catch { /* retain is best-effort */ }
   };
   const snapshotNow = () => {
     let lastErr = null;
@@ -118,6 +196,10 @@
         if (snap && typeof snap.sendRequest === 'function') {
           window.__abMuseRuntime = rt;
           window.__abMuseRuntimeVia = via;
+          retainRuntime(rt);
+          if (snap.isConnected === false && typeof snap.ensureLiveConnection === 'function') {
+            try { snap.ensureLiveConnection(); } catch { /* sendRequest will surface it */ }
+          }
           return snap;
         }
         lastErr = new Error('snapshot has no sendRequest via ' + via);
@@ -130,10 +212,15 @@
   // After a page (re)load / remote-sync navigation the gateway
   // runtime appears seconds later; poll within the op budget instead
   // of failing the first call. 10 s fits the 15 s history budget.
-  const waitSnapshot = async (ms = 10000) => {
+  const waitSnapshot = async (ms = req.waitMs || 10000) => {
     const t0 = Date.now();
     for (;;) {
       try { return snapshotNow(); } catch (e) {
+        if (Date.now() - t0 >= ms) throw e;
+        // Idle-released runtime will not reappear by polling alone:
+        // actively wake it (INIT / prepare / retain, throttled).
+        await wakeRuntime().catch(() => { /* diag carries the error */ });
+        try { return snapshotNow(); } catch { /* keep waiting */ }
         if (Date.now() - t0 >= ms) throw e;
         await new Promise((r) => setTimeout(r, 250));
       }
@@ -425,10 +512,10 @@
         // Tolerant: during a page reboot the runtime may be missing;
         // store activity (or empty) still answers instead of erroring
         // every poll behind the navigation.
-        try { tapEvents(snapshotNow()); } catch { /* runtime not up yet */ }
+        try { tapEvents(snapshotNow()); } catch { wakeRuntime().catch(() => {}); /* wake for next call */ }
         return JSON.stringify(activityOf());
       case 'probe': {
-        try { tapEvents(snapshotNow()); } catch { /* runtime not up yet */ }
+        try { tapEvents(snapshotNow()); } catch { wakeRuntime().catch(() => {}); /* wake for next call */ }
         const st = store() || {};
         const titles = (st.chat && st.chat.threadTitlesBySession) || {};
         return JSON.stringify({
