@@ -726,7 +726,6 @@
     #set-ext .linkrow code { flex:1 1 100%; order:3; font-size:12px; }
     /* Diagnostics drawer */
     .diag-head { padding-top:calc(10px + env(safe-area-inset-top, 0px)); padding-left:calc(14px + env(safe-area-inset-left, 0px)); padding-right:calc(14px + env(safe-area-inset-right, 0px)); }
-    #diagClose { width:40px; height:40px; }
     .diag-body { padding-left:calc(14px + env(safe-area-inset-left, 0px)); padding-right:calc(14px + env(safe-area-inset-right, 0px)); padding-bottom:calc(16px + env(safe-area-inset-bottom, 0px)); }
     #tabs { display:block; overflow-x:auto; -webkit-overflow-scrolling:touch; }
     #tabs th, #tabs td { white-space:nowrap; }
@@ -856,7 +855,7 @@
 </main>
 
 <aside id="diagDrawer" aria-label="诊断" hidden>
-  <div class="diag-head"><b>诊断</b><button class="icon" id="diagClose" title="关闭（Esc）" aria-label="关闭诊断">×</button></div>
+  <div class="diag-head"><b>诊断</b></div>
   <div class="diag-body">
   <h3>Hub</h3>
   <div id="relay" class="mono">…</div>
@@ -1054,7 +1053,6 @@
     if (open) loadStatus();
   };
   $('#diagBtn').onclick = () => setDiag($('#diagDrawer').hidden);
-  $('#diagClose').onclick = () => { setDiag(false); $('#diagBtn').focus(); };
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#diagDrawer').hidden && !settingsOpen) { setDiag(false); $('#diagBtn').focus(); } });
   // Status dot menu: version/update, diagnostics, notify, theme, long-message collapse — everything
   // that used to crowd the header lives here; the dot alone stays visible (red + text when broken).

@@ -792,6 +792,34 @@ export class TabManager {
     return (await this.adapter.getTab(tab.id)) || tab;
   }
 
+  // Keep one tab per site open (April 2026-12-25): if muse/hark has no
+  // tab at all, open its home page in the background and claim it.
+  // Called by background glue only while paired (token present, not
+  // paused) — on connect, on the 1-minute alarm, and after a tab
+  // removal. Per-site cooldown so a page that immediately redirects
+  // off-site (login) or a user repeatedly closing cannot loop opens.
+  async ensureSiteTabs() {
+    if (this.ensuringTabs) return this.ensuringTabs;
+    this.ensuringTabs = (async () => {
+      await this.loadState();
+      const homes = { muse: 'https://muse.ai/', hark: 'https://hark.com/chat' };
+      const tabs = await this.adapter.listTabs();
+      for (const [site, url] of Object.entries(homes)) {
+        if (tabs.some((t) => siteForUrl(t.url) === site)) continue;
+        const last = this.ensureCooldown?.get(site) || 0;
+        if (this.now() - last < 10_000) continue;
+        (this.ensureCooldown ??= new Map()).set(site, this.now());
+        try {
+          await this.open({ site, url, active: false });
+          this.logEvent?.('info', 'tabs', `${site} 无标签页，已自动打开并 claim`);
+        } catch (e) {
+          this.logEvent?.('warn', 'tabs', `${site} 自动打开失败：${e.message}`);
+        }
+      }
+    })().finally(() => { this.ensuringTabs = null; });
+    return this.ensuringTabs;
+  }
+
   // ---- eval / navigate / reload / status (protocol §4) ----
 
   async eval({ site, expression }, context) {
@@ -804,7 +832,14 @@ export class TabManager {
       outcome = await this.raceEval(tab.id, this.adapter.executeScript(tab.id, expression), context);
     } catch (e) {
       if (e?.via) this.evalVia[site] = e.via;
-      throw classifyEvalFailure(e);
+      const classified = classifyEvalFailure(e);
+      if (/cannot access contents of the page|missing host permission|cannot access a chrome/i.test(classified.message)) {
+        // Self-heal the claim so the next call re-opens/re-claims a
+        // real site tab instead of repeating the host-permission error.
+        await this.dropClaim(site, tab.id, { detachReason: 'tab_gone' }).catch(() => {});
+        this.scheduleTabs();
+      }
+      throw classified;
     }
     if (outcome?.via) this.evalVia[site] = outcome.via;
     return { value: serializeEvalResult(outcome?.value) };
@@ -1050,6 +1085,13 @@ export function classifyEvalFailure(e) {
   if (e instanceof ExtError) return e;
   const message = e?.message || String(e);
   if (/no tab with id/i.test(message)) return new ExtError('tab_gone', message);
+  // Tab navigated off-site (new-tab/settings page) between the claim
+  // check and executeScript: host permission no longer covers it.
+  // tab_gone so the hub re-claims/opens instead of eval_error spam
+  // (April 2026-12-25).
+  if (/cannot access contents of the page|missing host permission|cannot access a chrome/i.test(message)) {
+    return new ExtError('tab_gone', message);
+  }
   if (/frame with id \d+ was removed|target closed|renderer|is busy|discard/i.test(message)) {
     const tagged = /target closed|renderer|is busy/i.test(message)
       ? message

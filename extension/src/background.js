@@ -66,6 +66,15 @@ const tabs = new TabManager(createChromeAdapter(), {
   logEvent,
 });
 
+// Keep one muse + one hark tab open while paired (April 2026-12-25):
+// a closed site tab reopens in the background and is claimed. Never
+// while unpaired/paused — manual pairing stays manual.
+async function ensureSiteTabs() {
+  const stored = await chrome.storage.local.get(['token', 'paused']);
+  if (!stored.token || stored.paused) return;
+  await tabs.ensureSiteTabs();
+}
+
 const handlers = tabs.handlers();
 const baseStatus = handlers.status;
 handlers.status = async () => {
@@ -127,6 +136,7 @@ const connection = new HubConnection({
     tabs.setPolicy(welcome?.policy);
     // hello succeeded: the first tabs event triggers hub claim allocation.
     tabs.sendTabs(true).catch((e) => log(`tabs 上报失败：${e.message}`));
+    ensureSiteTabs().catch((e) => log(e.message));
   },
 });
 
@@ -136,7 +146,9 @@ const connection = new HubConnection({
 
 chrome.tabs.onCreated.addListener(() => tabs.scheduleTabs());
 chrome.tabs.onRemoved.addListener((tabId) => {
-  tabs.onTabRemoved(tabId).catch((e) => log(e.message));
+  tabs.onTabRemoved(tabId)
+    .then(() => ensureSiteTabs())
+    .catch((e) => log(e.message));
 });
 chrome.tabs.onActivated.addListener((info) => { tabs.onTabActivated(info.tabId).catch((e) => log(e.message)); });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -189,6 +201,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     // muse gateway keepalive: background page releases its runtime;
     // retain/INIT-poke the claim tab so hub calls work unfocused.
     tabs.keepaliveMuse().catch((e) => log(e.message));
+    ensureSiteTabs().catch((e) => log(e.message));
   }
 });
 

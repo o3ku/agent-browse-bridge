@@ -877,6 +877,7 @@ await test('eval error classification (§9)', async () => {
   assert.match(frame.message, /target closed/);
   assert.equal(classifyEvalFailure(new Error('The tab was discarded')).code, 'internal');
   assert.equal(classifyEvalFailure(new Error('ReferenceError: x is not defined')).code, 'eval_error');
+  assert.equal(classifyEvalFailure(new Error('Cannot access contents of the page. Extension manifest must request permission to access the respective host.')).code, 'tab_gone', 'host-permission race is tab_gone, not eval_error');
 
   const timers = new FakeTimers();
   const adapter = new FakeAdapter([{ id: 51, url: 'https://muse.ai/' }]);
@@ -4048,6 +4049,22 @@ await test('discarded claim tab: eval reload-wakes, payload reports sleep state'
   assert.equal(reloaded, true, 'eval reload-wakes discarded tab first');
   assert.ok(out.value);
   assert.ok(logs.some((m) => m.includes('已休眠')), logs.join(';'));
+});
+
+await test('ensureSiteTabs: opens+claims missing muse/hark tabs, cooldown prevents loops', async () => {
+  const adapter = new FakeAdapter([{ id: 51, url: 'https://hark.com/chat' }]);
+  const tabs = new TabManager(adapter, { sendEvent: () => true });
+  await tabs.ensureSiteTabs();
+  const all = await adapter.listTabs();
+  assert.ok(all.some((t) => t.url.startsWith('https://muse.ai')), 'muse tab opened');
+  assert.equal(all.filter((t) => t.url.includes('hark.com')).length, 1, 'hark not duplicated');
+  assert.ok(tabs.claimedTabId('muse') != null, 'muse claimed');
+  // Close muse again: cooldown blocks immediate reopen loop.
+  const museId = tabs.claimedTabId('muse');
+  await adapter.removeTab(museId);
+  await tabs.onTabRemoved(museId);
+  await tabs.ensureSiteTabs();
+  assert.ok(!(await adapter.listTabs()).some((t) => t.url.startsWith('https://muse.ai')), 'cooldown holds');
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

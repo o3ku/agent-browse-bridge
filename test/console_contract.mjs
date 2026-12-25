@@ -53,6 +53,7 @@ ok(!html.includes('无需重启') && !html.includes('不用重启'), 'pairing su
 ok(html.includes("site.endsWith('@' + node)") && html.includes('showOverview();'), 'revoke drops node sites and clears selection');
 ok(html.includes('loadTasks(true); loadStatus(true);'), 'revoke refetches sidebar lists');
 // Options pairing progress: waiting/authorized/rejected/timeout all update.
+ok(!html.includes('diagClose'), 'diagnostics drawer has no close button (top icon/Esc toggle)');
 ok(opts.includes('已发送配对请求，等待 hub 授权') && opts.includes('配对成功，已连接 hub')
   && opts.includes('配对被拒绝') && opts.includes('配对超时'), 'options pairing progress states');
 
