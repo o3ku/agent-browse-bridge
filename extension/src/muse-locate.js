@@ -36,6 +36,24 @@
 // messages actually load / on subscribe changes. Id-like object
 // keys (uuid/long hex) are redacted to ":id" everywhere.
 //
+// Phase 4 (v0.3.106): April's phase-3 log found the write entry —
+// activeRuntime.getSnapshot() carries sendRequest anon/3, onEvent
+// anon/2, onClientInvoke anon/2, ensureLiveConnection, isConnected,
+// connectionState — and descriptors holds only onboarding.pages.start
+// + chat.history. But the send method name / params shape are still
+// unknown and chat stayed empty (no populated sample). This phase
+// wraps sendRequest/onEvent/onClientInvoke transparently (in place
+// on the snapshot object, plus getSnapshot/subscribe interception
+// on activeRuntime so re-fetched snapshots are wrapped too, plus a
+// poll in case the runtime object is replaced) and records each
+// call's argument skeleton: method/event name (short enum, the
+// point of the probe), params keys, third-arg shape, result shape.
+// Callback arguments (onEvent subscriptions) are wrapped so event
+// payload shapes are recorded when they fire. Populated sampling
+// is loosened: longer poll, shorter throttle, also sampled after
+// sendRequest settles and on store changes, plus a periodic
+// empty-chat slice-size summary so an empty chat is diagnosable.
+//
 // Lines go through the same bridge channel as api-probe.js
 // ({__abApiProbe:1, line}, "[locate] ..." prefix). Because this runs
 // at document_start, the ISOLATED bridge may not be listening yet:
@@ -324,7 +342,7 @@
   let lastPopulatedAt = 0;
   const dumpPopulated = (reason) => {
     try {
-      if (populatedDumps >= 6 || Date.now() - lastPopulatedAt < 15000) return false;
+      if (populatedDumps >= 10 || Date.now() - lastPopulatedAt < 5000) return false;
       const store = window.__hatch_store__;
       if (!store || typeof store.getState !== 'function') return false;
       const st = store.getState() || {};
@@ -359,6 +377,165 @@
     } catch { return false; }
   };
 
+  // ---- Phase 4: wrap snapshot.sendRequest / onEvent / onClientInvoke ----
+  // Transparent wrappers: same this/args/return/throw. Records
+  // method/event name + argument/result skeletons only.
+  const wrappedOriginals = []; // [obj, key, original, wrapper] for stop()
+  const callCounts = new Map(); // signature -> count (cap noisy repeats)
+  const shouldReportCall = (sig) => {
+    const n = (callCounts.get(sig) || 0) + 1;
+    callCounts.set(sig, n);
+    return n <= 3 || n % 20 === 0 ? n : 0;
+  };
+  // Method/event name may be arg0 string, arg0.method, arg0.request.method,
+  // arg0.type/name/event. Short enum only; anything else is a length.
+  const nameOf = (a) => {
+    try {
+      if (typeof a === 'string') return enumStr(a);
+      if (a && typeof a === 'object') {
+        for (const v of [a.method, a.request && a.request.method, a.type, a.name, a.event]) {
+          if (typeof v === 'string') return enumStr(v);
+        }
+      }
+    } catch { /* ignore */ }
+    return '-';
+  };
+  const paramsKeysOf = (args) => {
+    try {
+      const cand = [args[1], args[0] && args[0].params, args[0] && args[0].request && args[0].request.params];
+      for (const c of cand) {
+        if (c && typeof c === 'object' && !Array.isArray(c)) {
+          return Object.keys(c).map(safeKey).join(',').slice(0, 200);
+        }
+      }
+    } catch { /* ignore */ }
+    return '';
+  };
+  const argsShape = (args) => args.slice(0, 4).map((a, i) => `a${i}=${skel(a, 3, '')}`).join(' ');
+  const wrapCallback = (label, name, fn) => {
+    if (typeof fn !== 'function' || fn.__abProbeWrapped) return fn;
+    const wrapped = function (...cbArgs) {
+      try {
+        const sig = `${label}-cb:${name}:${cbArgs.map((a) => typeof a).join(',')}`;
+        const n = shouldReportCall(sig);
+        if (n) reportChunked(`[store] ${label} cb#${n} name=${name} `, argsShape(cbArgs));
+        // An event may mean messages just landed in the store.
+        setTimeout(() => dumpPopulated('event'), 300);
+      } catch { /* ignore */ }
+      return fn.apply(this, cbArgs);
+    };
+    wrapped.__abProbeWrapped = true;
+    return wrapped;
+  };
+  const wrapSnapshotFn = (snap, key) => {
+    try {
+      const orig = snap[key];
+      if (typeof orig !== 'function' || orig.__abProbeWrapped) return;
+      const wrapped = function (...args) {
+        const name = nameOf(args[0]);
+        let result;
+        try {
+          result = orig.apply(this, args.map((a) => (
+            typeof a === 'function' ? wrapCallback(key, name, a) : a)));
+        } catch (e) {
+          try {
+            const n = shouldReportCall(`${key}:${name}:throw`);
+            if (n) {
+              reportChunked(`[store] ${key}#${n} name=${name} paramsKeys=[${paramsKeysOf(args)}] `,
+                `${argsShape(args)} threw=${String(e && e.name || 'error').slice(0, 40)}`);
+            }
+          } catch { /* ignore */ }
+          throw e;
+        }
+        try {
+          const sig = `${key}:${name}:${paramsKeysOf(args)}:${args.map((a) => typeof a).join(',')}`;
+          const n = shouldReportCall(sig);
+          if (n) {
+            reportChunked(`[store] ${key}#${n} name=${name} paramsKeys=[${paramsKeysOf(args)}] `,
+              `${argsShape(args)} ret=${skel(result, 2, '')}`);
+          }
+          if (result && typeof result.then === 'function') {
+            result.then(
+              (v) => {
+                try {
+                  const m = shouldReportCall(`${key}-result:${name}`);
+                  if (m) reportChunked(`[store] ${key} result#${m} name=${name} `, skel(v, 4, ''));
+                  setTimeout(() => dumpPopulated('sendRequest'), 300);
+                } catch { /* ignore */ }
+              },
+              (e) => {
+                try {
+                  const m = shouldReportCall(`${key}-reject:${name}`);
+                  if (m) report(`[store] ${key} reject#${m} name=${name} err=${String(e && e.name || 'error').slice(0, 40)}`);
+                } catch { /* ignore */ }
+              },
+            );
+          }
+        } catch { /* ignore */ }
+        return result;
+      };
+      wrapped.__abProbeWrapped = true;
+      snap[key] = wrapped;
+      wrappedOriginals.push([snap, key, orig, wrapped]);
+    } catch { /* frozen snapshot etc. */ }
+  };
+  const wrapSnapshot = (snap) => {
+    if (!snap || typeof snap !== 'object') return snap;
+    for (const key of ['sendRequest', 'onEvent', 'onClientInvoke']) wrapSnapshotFn(snap, key);
+    return snap;
+  };
+  let hookedRuntime = null;
+  let lastHookCheckAt = 0;
+  const installGatewayHooks = () => {
+    try {
+      const g = window.__hatchEarlyGatewayRuntimeState;
+      const rt = g && g.activeRuntime;
+      if (!rt || typeof rt !== 'object') return false;
+      if (rt === hookedRuntime) {
+        // Same runtime: snapshot object may have been replaced.
+        if (Date.now() - lastHookCheckAt < 5000) return true;
+        lastHookCheckAt = Date.now();
+        if (typeof rt.getSnapshot === 'function') wrapSnapshot(rt.getSnapshot());
+        return true;
+      }
+      lastHookCheckAt = Date.now();
+      hookedRuntime = rt;
+      // Intercept future snapshots the page fetches.
+      if (typeof rt.getSnapshot === 'function' && !rt.getSnapshot.__abProbeWrapped) {
+        const origGet = rt.getSnapshot;
+        const wrappedGet = function (...args) { return wrapSnapshot(origGet.apply(this, args)); };
+        wrappedGet.__abProbeWrapped = true;
+        try {
+          rt.getSnapshot = wrappedGet;
+          wrappedOriginals.push([rt, 'getSnapshot', origGet, wrappedGet]);
+        } catch { /* ignore */ }
+      }
+      // Intercept snapshots delivered via subscribe callbacks.
+      if (typeof rt.subscribe === 'function' && !rt.subscribe.__abProbeWrapped) {
+        const origSub = rt.subscribe;
+        const wrappedSub = function (...args) {
+          return origSub.apply(this, args.map((a) => (typeof a === 'function'
+            ? function (...cbArgs) {
+              return a.apply(this, cbArgs.map((x) => (
+                x && typeof x === 'object' && typeof x.sendRequest === 'function'
+                  ? wrapSnapshot(x) : x)));
+            }
+            : a)));
+        };
+        wrappedSub.__abProbeWrapped = true;
+        try {
+          rt.subscribe = wrappedSub;
+          wrappedOriginals.push([rt, 'subscribe', origSub, wrappedSub]);
+        } catch { /* ignore */ }
+      }
+      // Wrap the current snapshot in place: if the page already
+      // holds this same object, its calls go through the wrappers.
+      if (typeof rt.getSnapshot === 'function') wrapSnapshot(rt.getSnapshot());
+      report('[store] gateway hooks installed (sendRequest/onEvent/onClientInvoke)');
+      return true;
+    } catch { return false; }
+  };
+
   let storeSubscribed = false;
   let storeUnsub = null;
   let changeTimer = null;
@@ -373,6 +550,7 @@
           for (const k of Object.keys(next)) {
             if (next[k] !== prev[k]) pendingChanged.add(k);
           }
+          dumpPopulated('change-imm');
           if (!pendingChanged.size || changeTimer) return;
           changeTimer = setTimeout(() => {
             changeTimer = null;
@@ -424,6 +602,7 @@
         }
       } catch { /* ignore */ }
       dumpGateway();
+      installGatewayHooks();
       dumpPopulated('dump');
       return true;
     } catch { return false; }
@@ -435,14 +614,34 @@
     setTimeout(dumpStore, 8000),
     setTimeout(dumpStore, 30000),
   ];
+  // Phase 4: install gateway hooks as soon as the runtime appears
+  // (document_start: ideally before the page's first sendRequest).
+  installGatewayHooks();
   let storePolls = 0;
   const storePoll = setInterval(() => {
     storePolls += 1;
     const store = window.__hatch_store__;
     if (store && typeof store.getState === 'function') subscribeStore(store);
-    // Phase 3: chat was empty at the 8s/30s dumps; keep watching
-    // until messages actually load (up to ~3min), then sample once.
-    if (dumpPopulated('poll') || storePolls >= 180) clearInterval(storePoll);
+    installGatewayHooks();
+    // Phase 4: chat was still empty in April's phase-3 log and no
+    // populated sample fired; watch up to ~10min, sample as soon as
+    // messageIds>0, and once a minute report slice sizes so an
+    // empty chat slice is diagnosable (messages may live elsewhere).
+    if (dumpPopulated('poll')) { /* keep polling: later switches re-sample */ }
+    else if (storePolls % 60 === 0) {
+      try {
+        const st = store && typeof store.getState === 'function' ? store.getState() || {} : {};
+        const sizes = Object.keys(st).map((k) => {
+          const v = st[k];
+          const n = Array.isArray(v) ? v.length
+            : v && typeof v === 'object' ? Object.keys(v).length : '-';
+          return `${k}:${n}`;
+        }).join(' ');
+        const chat = st.chat || {};
+        reportChunked(`[store] empty-chat t=${storePolls}s messageIds=${Array.isArray(chat.messageIds) ? chat.messageIds.length : '?'} slices: `, sizes);
+      } catch { /* ignore */ }
+    }
+    if (storePolls >= 600) clearInterval(storePoll);
   }, 1000);
 
   const stop = () => {
@@ -454,6 +653,11 @@
     for (const t of scanTimers) clearTimeout(t);
     for (const t of storeTimers) clearTimeout(t);
     try { if (typeof storeUnsub === 'function') storeUnsub(); } catch { /* ignore */ }
+    for (const [obj, key, orig, wrapped] of wrappedOriginals) {
+      try { if (obj[key] === wrapped) obj[key] = orig; } catch { /* ignore */ }
+    }
+    wrappedOriginals.length = 0;
+    hookedRuntime = null;
     window.removeEventListener('message', onMessage);
     try { if (window.WebSocket === WrappedWS) window.WebSocket = OrigWS; } catch { /* ignore */ }
     try { if (window.fetch === wrappedFetch) window.fetch = origFetch; } catch { /* ignore */ }

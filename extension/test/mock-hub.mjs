@@ -3490,10 +3490,25 @@ await test('muse locate+store probe: ws stacks, store structure, changed keys, n
     composer: { inputValue: '', pendingAttachments: [], pendingSend: null },
   };
   win.__hatch_store__.getState = () => storeState;
+  // Phase 4: shared snapshot with sendRequest/onEvent/onClientInvoke;
+  // page holds this reference before the probe loads.
+  let eventCb = null;
+  const snap = {
+    status: 'ready',
+    isConnected: true,
+    connectionState: 'connected',
+    client: { request: function request(method) { return method; } },
+    sendRequest: async (method, params, opts) => ({ ok: true, echo: params && params.text, id: MSG_ID }),
+    onEvent: (name, cb) => { eventCb = cb; return () => {}; },
+    onClientInvoke: (name, cb) => () => {},
+    ensureLiveConnection: () => {},
+  };
+  const origSendRequest = snap.sendRequest;
   win.__hatchEarlyGatewayRuntimeState = {
     activeRuntime: {
       send: function send() {},
-      getSnapshot: () => ({ status: 'ready', client: { request: function request(method) { return method; } } }),
+      getSnapshot: () => snap,
+      subscribe: (cb) => { cb(snap); return () => {}; },
     },
     descriptors: new Map([['k1', {
       version: 2, queryKey: ['chat', MSG_ID], staleTimeMs: 5000,
@@ -3541,9 +3556,31 @@ await test('muse locate+store probe: ws stacks, store structure, changed keys, n
   assert.ok(lines().some((l) => l.includes('[store] changed keys=[currentThreadId,busy]')), lines().join(' | '));
   assert.ok(!lines().join(' ').includes('other-id'), 'no ids in changed lines');
 
+  // Phase 4: sendRequest/onEvent wrapping. Call through the
+  // pre-held snapshot reference (in-place wrap) and a re-fetched one.
+  assert.ok(lines().some((l) => l.includes('gateway hooks installed')), lines().join(' | '));
+  const res = await snap.sendRequest('chat.send', { session_id: MSG_ID, text: 'SECRET-BODY' }, { timeoutMs: 5000 });
+  assert.equal(res.ok, true, 'sendRequest result passes through');
+  const snap2 = win.__hatchEarlyGatewayRuntimeState.activeRuntime.getSnapshot();
+  await snap2.sendRequest({ method: 'session.create', params: { title: 'SECRET-TITLE' } }, null, { flag: true });
+  snap.onEvent('chat.event', () => {});
+  assert.equal(typeof eventCb, 'function', 'onEvent callback registered');
+  eventCb({ type: 'message', body: 'SECRET-BODY', session_id: MSG_ID });
+  await new Promise((r) => setTimeout(r, 50));
+  const p4 = lines().filter((l) => l.includes('[store]'));
+  assert.ok(p4.some((l) => l.includes('sendRequest#1 name=chat.send') && l.includes('paramsKeys=[session_id,text]')), p4.join(' | '));
+  assert.ok(p4.some((l) => l.includes('sendRequest result#1 name=chat.send') && l.includes('ok:boolean')), p4.join(' | '));
+  assert.ok(p4.some((l) => l.includes('name=session.create') && l.includes('paramsKeys=[title]')), p4.join(' | '));
+  assert.ok(p4.some((l) => l.includes('onEvent#1 name=chat.event')), p4.join(' | '));
+  assert.ok(p4.some((l) => l.includes('onEvent cb#1 name=chat.event')), p4.join(' | '));
+  assert.ok(!lines().join(' ').includes('SECRET-BODY'), 'no bodies in phase-4 lines');
+  assert.ok(!lines().join(' ').includes('SECRET-TITLE'), 'no titles in phase-4 lines');
+  assert.ok(!lines().join(' ').includes(MSG_ID), 'no uuid ids in phase-4 lines');
+
   win.dispatch('message', { source: win, origin: 'https://muse.ai', data: { __abApiProbeStop: 1 } });
   assert.equal(win.WebSocket, FakeWS, 'WebSocket restored');
   assert.equal(win.fetch, origFetch, 'fetch restored');
+  assert.equal(snap.sendRequest, origSendRequest, 'sendRequest unwrapped on stop');
 });
 
 await test('hark api script: list/send/history shapes via fake fetch, errors surface', async () => {
