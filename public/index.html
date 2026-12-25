@@ -2116,7 +2116,7 @@
     const me = selected, myTx = tx;
     const busy = !!tx.activity?.busy || tx.activity?.awaiting || awaiting.has(chatKeyOf(selected));
     const eventDriven = Date.now() - (pageEventAt.get(selected.site) || 0) < 10000;
-    const base = tx.opening ? 1000 : familyOf(selected.site) === 'hark' ? (busy ? 5000 : 15000) : busy ? (eventDriven ? 5000 : 400) : 5000; // hark history 429: poll transcript only when busy at >=5 s; idle is a 15 s status calibration (hub history budget merges the rest)
+    const base = tx.opening ? 1000 : familyOf(selected.site) === 'hark' ? (busy ? 5000 : 15000) : busy ? (eventDriven ? 3000 : 400) : 3000; // hark history 429: poll transcript only when busy at >=5 s; idle is a 15 s status calibration (hub history budget merges the rest)
     const delay = tx.readFails ? Math.min(30000, base * 2 ** tx.readFails) : base; // failure backoff (C11)
     pollTimer = setTimeout(() => {
       pollTimer = 0;

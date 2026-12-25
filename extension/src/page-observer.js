@@ -86,6 +86,7 @@
   // pokes the claim tab once a minute (tabs.keepaliveMuse).
   const keepaliveMuse = () => {
     if (state.stopped || window[KEY] !== state) return;
+    tapGatewayEvents();
     try {
       const g = window.__hatchEarlyGatewayRuntimeState;
       const rt = g && typeof g === 'object' ? g.activeRuntime : null;
@@ -119,6 +120,40 @@
     } catch { /* keepalive is best-effort, never break the page */ }
   };
   state.keepaliveMuse = keepaliveMuse;
+
+  // Event-driven transcript updates (April 2026-12-25: muse new
+  // messages not reaching hub chat promptly). The DOM fingerprint
+  // misses messages in a session the page is not showing, and its
+  // 200 ms setTimeout throttles to ~1/min in background tabs. The
+  // gateway's own onEvent push has neither problem: tap it once per
+  // snapshot and post the same page-event kinds, leading-edge
+  // throttled by wall clock (no timers). Only the kind crosses.
+  let lastEventPost = 0;
+  const postKind = (kind) => {
+    const now = Date.now();
+    if (now - lastEventPost < 250) return;
+    lastEventPost = now;
+    if (!state.stopped && window[KEY] === state) {
+      window.postMessage({ __abPageEvent: 1, kind }, location.origin);
+    }
+  };
+  const tapGatewayEvents = () => {
+    try {
+      const g = window.__hatchEarlyGatewayRuntimeState;
+      const rt = g && typeof g === 'object' ? g.activeRuntime : null;
+      if (!rt || typeof rt.getSnapshot !== 'function') return;
+      const snap = rt.getSnapshot();
+      if (!snap || typeof snap.onEvent !== 'function' || snap.__abObserverTapped) return;
+      snap.__abObserverTapped = true;
+      for (const name of ['delta.presentation', 'message.assistant', 'message.user', 'sessions.updated']) {
+        try { snap.onEvent(name, () => postKind('transcript')); } catch { /* name may not exist */ }
+      }
+      for (const name of ['activity.updated', 'approvals.snapshot', 'agent.status']) {
+        try { snap.onEvent(name, () => postKind('activity')); } catch { /* name may not exist */ }
+      }
+    } catch { /* tap is best-effort; DOM fingerprint remains */ }
+  };
+  state.tapGatewayEvents = tapGatewayEvents;
 
   const fingerprint = () => {
     // Message rows: muse rows carry data-message-id (data-message-item on

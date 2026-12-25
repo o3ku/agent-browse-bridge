@@ -4025,6 +4025,23 @@ await test('observer keepalive: retain muse runtime, INIT-wake when released, st
   assert.equal(flags.init, 1, 'stop clears keepalive heartbeat');
 });
 
+await test('observer: gateway onEvent tap posts transcript/activity kinds', async () => {
+  const timers = new FakeTimers();
+  const { win, install, kinds, keepalive } = makeObserverPage(timers);
+  const handlers = {};
+  const snap = { onEvent: (name, fn) => { handlers[name] = fn; } };
+  win.__hatchEarlyGatewayRuntimeState = {
+    activeRuntime: { getSnapshot: () => snap, retainForDocument: () => {} },
+  };
+  install();
+  assert.ok(handlers['delta.presentation'], 'delta tapped at install');
+  assert.ok(handlers['message.assistant'], 'message tapped');
+  handlers['message.assistant']({ session_id: 'other-session' });
+  assert.deepEqual(kinds(), ['transcript'], 'new message in non-shown session still fires');
+  keepalive(); // re-tap is a no-op per snapshot
+  assert.ok(snap.__abObserverTapped);
+});
+
 await test('muse api script: completes with setTimeout fully throttled (background tab)', async () => {
   // April 2026-12-25 13:41: muse evals timed out at cap while hark
   // was fine; focusing the muse window fixed it. Intensive timer

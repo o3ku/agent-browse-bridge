@@ -11,7 +11,7 @@ export const PROTO_VERSION = 2;
 // with this literal still at 0.4.7). The literal is only the node-test
 // fallback; scripts/check-js.mjs fails CI if it drifts from the manifest.
 export const EXT_VERSION =
-  globalThis.chrome?.runtime?.getManifest?.()?.version || '0.4.28';
+  globalThis.chrome?.runtime?.getManifest?.()?.version || '0.4.29';
 export const DEFAULT_HUB_URL = 'ws://127.0.0.1:3220/api/ext';
 
 // Frame caps are asymmetric (protocol §1): hub -> extension carries only
