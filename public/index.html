@@ -1114,14 +1114,20 @@
     const src = reported || ('/favicon/' + fam + '.svg');
     return '<span class="provider ' + fam + (off ? ' off' : '') + '" aria-hidden="true">' +
       '<img src="' + esc(src) + '" alt="" onerror="this.onerror=null;this.src=\'/favicon/' + fam + '.svg\'"></span>'; };
-  // Group by provider, with unavailable browsers last in each group.
+  // Sidebar order (April 2026-12-25): available sites first, grouped
+  // by node with muse before hark inside a node; offline/failed
+  // sites sink to the end, still node-grouped muse-before-hark.
+  const siteUnavailable = (k) => {
+    if ((taskLists[k] || {}).error) return 1;
+    try { return agentStateOf(k).kind === 'offline' ? 1 : 0; } catch { return 0; }
+  };
   const siteOrder = (a, b) => {
+    const u = siteUnavailable(a) - siteUnavailable(b); if (u) return u;
+    const na = siteBrowserId(a) || '', nb = siteBrowserId(b) || '';
+    const n = na.localeCompare(nb); if (n) return n;
     const f = (k) => { const i = ['muse', 'hark'].indexOf(familyOf(k)); return i < 0 ? 9 : i; };
     const d = f(a) - f(b); if (d) return d;
-    const off = (k) => ((status?.blocked || {})[k] ? 1 : 0);
-    const o = off(a) - off(b); if (o) return o;
-    const ba = a.includes('@') ? 1 : 0, bb = b.includes('@') ? 1 : 0;
-    return ba - bb || a.localeCompare(b);
+    return a.localeCompare(b);
   };
   const allSiteKeys = () => { const ks = new Set(Object.keys(taskLists || {})); for (const x of status?.sites || []) if (x.site) ks.add(x.site); return [...ks].sort(siteOrder); };
   const siteKeys = allSiteKeys;
@@ -1433,7 +1439,9 @@
         const e = document.createElement('div'); e.className = 'curhint'; e.title = cn;
         e.textContent = cn.startsWith('https://') || /^[0-9a-f-]{36}$/i.test(cn) ? '页面当前会话未在列表中' : '页面当前显示：' + cn; g.appendChild(e);
       }
-      if (!offline && t.error) { const e = document.createElement('div'); e.className = 'hint'; e.style.padding = '4px 8px'; e.textContent = t.error; g.appendChild(e); }
+      // One short status line only; full error in tooltip/diagnostics,
+      // never a paragraph in the sidebar (April 2026-12-25).
+      if (!offline && t.error) { const e = document.createElement('div'); e.className = 'hint'; e.style.padding = '4px 8px'; e.textContent = '会话加载失败'; e.title = t.error; g.appendChild(e); }
       list.appendChild(g);
     }
     if (!siteKeys().length) list.innerHTML = '<div class="list-empty">' + esc(NO_SITES_HINT) + '</div>';

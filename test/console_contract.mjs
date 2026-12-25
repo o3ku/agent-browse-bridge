@@ -148,4 +148,15 @@ ok(sess.includes('frequent_switching_never_crosses_content')
   ok(museApi.includes('wakeRuntime') && museApi.includes('retainForDocument') && museApi.includes('activeRuntime='), 'muse idle-released runtime wake + retain + shape diag');
 }
 
+// Sidebar order + short error line (April 2026-12-25): available
+// first grouped by node muse-before-hark; offline/failed sink,
+// still muse-before-hark; full error only in tooltip.
+{
+  ok(html.includes('siteUnavailable') && html.includes("agentStateOf(k).kind === 'offline'"),
+    'unavailable sites sink in sidebar order');
+  ok(html.includes("e.textContent = '会话加载失败'") && html.includes('e.title = t.error'),
+    'sidebar error is one short line, detail in tooltip');
+  ok(!html.includes('e.textContent = t.error'), 'no full error paragraph in sidebar');
+}
+
 console.log(`console-contract: ${n} checks passed`);
