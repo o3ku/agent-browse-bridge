@@ -3699,57 +3699,125 @@ await test('hark api script: list/send/history shapes via fake fetch, errors sur
 });
 
 
-await test('muse api script: borrowed-connection list/history/activity, send unconfirmed errors', async () => {
+await test('muse api script: borrowed-connection list/history/send/create/decide/delete, ctx capture', async () => {
   const code = readFileSync(new URL('../../page/muse/api.js', import.meta.url), 'utf8');
   const calls = [];
   const events = {};
-  const run = async (req, handler) => {
-    const win = {
-      __hatchEarlyGatewayRuntimeState: {
-        activeTargetKey: 'tk-1',
-        activeRuntime: {
-          getSnapshot: () => ({
-            isConnected: true, connectionState: 'connected',
-            sendRequest: async (name, params, opts) => { calls.push([name, params, opts]); return handler(name, params); },
-            onEvent: (name, fn) => { events[name] = fn; },
-          }),
-        },
-      },
-      __hatch_store__: {
-        getState: () => ({
-          chat: { isStreaming: true, isExpectingBotResponse: false, messageIds: ['m1'], threadTitlesBySession: { s1: 'Deploy' } },
-          activity: { agentActivityText: 'working', snapshotPendingApprovalsById: { a1: {} }, currentChatSessionId: 's1' },
-          composer: { pendingSend: null },
+  const storage = {};
+  // One shared window across runs: capture tap + localStorage persist
+  // like a real page that stays loaded between hub evals.
+  const win = {
+    __hatchEarlyGatewayRuntimeState: {
+      activeTargetKey: 'tk-1',
+      activeRuntime: {
+        getSnapshot: () => ({
+          isConnected: true, connectionState: 'connected',
+          sendRequest: async (name, params, opts) => { calls.push([name, params, opts]); return handler(name, params); },
+          onEvent: (name, fn) => { events[name] = fn; },
         }),
       },
+    },
+    __hatch_store__: {
+      getState: () => ({
+        chat: { isStreaming: true, isExpectingBotResponse: false, messageIds: ['m1'], threadTitlesBySession: { s1: 'Deploy' } },
+        activity: { agentActivityText: 'working', snapshotPendingApprovalsById: { a1: {} }, currentChatSessionId: 's1' },
+        composer: { pendingSend: null },
+      }),
+    },
+  };
+  let handler = () => ({});
+  const run = async (req, h) => {
+    handler = h;
+    const sandbox = {
+      window: win, location: { href: 'https://muse.ai/thread/s1' },
+      localStorage: {
+        getItem: (k) => (k in storage ? storage[k] : null),
+        setItem: (k, v) => { storage[k] = String(v); },
+      },
+      crypto: { randomUUID: () => 'hint-uuid-1' },
     };
-    const sandbox = { window: win, location: { href: 'https://muse.ai/thread/s1' } };
     const out = await vm.runInNewContext(code.replace('{{=req}}', JSON.stringify(req)), sandbox);
-    return { res: JSON.parse(out), win };
+    return JSON.parse(out);
   };
   const list = await run({ op: 'list' }, () => ({ sessions: [
-    { id: 's1', title: 'Deploy' }, { session_id: 's2', name: 'Fix Word' }, { id: 's3', title: 'Old', archived: true },
+    { session_id: 'main-1', title: 'Main chat', is_primary: true, is_thread: false, status: 'idle' },
+    { session_id: 's1', title: 'Deploy', is_thread: true, unread_count: 2 },
+    { session_id: 's2', title: 'Fix Word', is_thread: true },
+    { session_id: 's3', title: 'Old', archived: true },
   ] }));
-  assert.equal(list.res.sessions.length, 3);
-  assert.equal(list.res.sessions[1].title, 'Fix Word');
+  assert.equal(list.sessions.length, 4);
+  assert.equal(list.sessions[0].isPrimary, true);
+  assert.equal(list.sessions[1].unreadCount, 2);
   assert.equal(calls[0][1].include_peer_sidechats, true);
   assert.equal(calls[0][2].expectedGatewayTargetKey, 'tk-1');
-  const hist = await run({ op: 'history', sessionId: 's1', limit: 50 }, () => ({ messages: [
-    { message_id: 'm1', role: 'user', display_text: 'hi', occurred_at_ms: 1700000000000 },
-    { id: 'm2', role: 'assistant', fallback_text: 'hello', kind: 'delta.presentation', data: { images: [{ label: 'a.png' }] } },
-  ], has_more: true }));
-  assert.equal(hist.res.messages[0].text, 'hi');
-  assert.equal(hist.res.messages[1].attachments[0].name, 'a.png');
-  assert.equal(hist.res.hasMore, true);
-  assert.equal(calls[1][1].session_id, 's1');
+  const hist = await run({ op: 'history', sessionId: 's1', limit: 50 }, () => ({ channel: 'web', chat_events: [
+    { message_id: 'm1', agent_id: null, display_text: 'hi', event_name: 'message.created', chat_context: { chat_id: 's1', chat_kind: 'thread' } },
+    { message_id: 'm2', agent_id: 'agent-1', fallback_text: 'hello', event_name: 'delta.presentation', data: { images: [{ label: 'a.png' }] } },
+  ], has_more: true, transcript_revision: 7 }));
+  assert.equal(hist.messages[0].role, 'user', 'agent_id null + display_text = user event');
+  assert.equal(hist.messages[0].text, 'hi');
+  assert.equal(hist.messages[1].role, 'assistant');
+  assert.equal(hist.messages[1].attachments[0].name, 'a.png');
+  assert.equal(hist.hasMore, true);
   const act = await run({ op: 'activity' }, () => ({}));
-  assert.equal(act.res.busy, true);
-  assert.equal(act.res.awaiting, 'approval');
+  assert.equal(act.busy, true);
+  assert.equal(act.awaiting, 'approval');
   assert.equal(typeof events['delta.presentation'], 'function', 'event tap subscribed');
-  const send = await run({ op: 'send' }, () => ({}));
-  assert.ok(send.res.error.includes('not yet confirmed'), send.res.error);
+  // Page's own calls feed the capture tap (node.register + subscribe +
+  // a page chat.stream), exactly as April's logs showed them.
+  const snap = win.__hatchEarlyGatewayRuntimeState.activeRuntime.getSnapshot();
+  handler = () => ({ node_id: 'node-1', status: 'registered' });
+  await snap.sendRequest('node.register', { node_id: 'node-1', display_name: 'x', platform: 'browser', commands_v2: { ping: {} } });
+  handler = () => ({ subscribed: true });
+  await snap.sendRequest('chat.subscribe', { after_stream_seq: 0, after_chat_event_seq: 0, capabilities: ['cap-a', 'cap-b'], session_id: 's1' });
+  handler = () => ({ channel: 'web', is_thread: true, message_id: 'pm1', session_id: 's1' });
+  await snap.sendRequest('chat.stream', { message: 'page msg', node_id: 'node-1', capabilities: ['cap-a'], session_id: 's1', timezone: 'Asia/Shanghai' });
+  assert.ok(storage.__abMuseSendCtx.includes('node-1'), 'ctx persisted');
+  assert.ok(!storage.__abMuseSendCtx.includes('page msg'), 'no message body persisted');
+  // Hub send reuses captured node_id/capabilities verbatim.
+  calls.length = 0;
+  const send = await run({ op: 'send', text: 'hello hub', sessionId: 's1' },
+    () => ({ channel: 'web', is_thread: true, message_id: 'm9', reply_to_message_id: 'm8', session_id: 's1' }));
+  assert.equal(send.messageId, 'm9');
+  assert.equal(send.hadNodeId, true);
+  assert.equal(calls[0][0], 'chat.stream');
+  assert.equal(calls[0][1].node_id, 'node-1');
+  assert.deepEqual(calls[0][1].capabilities, ['cap-a'], 'stream caps verbatim, not subscribe caps');
+  assert.equal(calls[0][1].session_id, 's1');
+  assert.equal(calls[0][1].timezone, 'Asia/Shanghai');
+  assert.equal(calls[0][1].message_hint_id, 'hint-uuid-1');
+  // Send to Main resolves the primary session_id first.
+  calls.length = 0;
+  const sendMain = await run({ op: 'send', text: 'hi main' }, (name) => name === 'sessions.list'
+    ? { sessions: [{ session_id: 'main-1', is_primary: true, is_thread: false }] }
+    : { channel: 'web', is_thread: false, message_id: 'mm1', session_id: 'main-1' });
+  assert.equal(sendMain.sessionId, 'main-1');
+  assert.equal(calls[1][1].session_id, 'main-1');
+  // Create: chat.stream without session_id; landing on Main errors.
+  const created = await run({ op: 'create', text: 'new chat please' }, (name) => name === 'sessions.list'
+    ? { sessions: [{ session_id: 'main-1', is_primary: true, is_thread: false }] }
+    : { channel: 'web', is_thread: true, message_id: 'cm1', session_id: 's-new' });
+  assert.equal(created.sessionId, 's-new');
+  const createMain = await run({ op: 'create', text: 'oops' }, (name) => name === 'sessions.list'
+    ? { sessions: [{ session_id: 'main-1', is_primary: true, is_thread: false }] }
+    : { channel: 'web', is_thread: false, message_id: 'cm2', session_id: 'main-1' });
+  assert.ok(createMain.error.includes('没有创建 side chat'), createMain.error);
+  const createEmpty = await run({ op: 'create', text: '  ' }, () => ({}));
+  assert.ok(createEmpty.error.includes('首条消息'), createEmpty.error);
+  // Decide sends the option text via chat.stream.
+  calls.length = 0;
+  const decided = await run({ op: 'decide', text: 'Option B', sessionId: 's1' },
+    () => ({ channel: 'web', is_thread: true, message_id: 'dm1', session_id: 's1' }));
+  assert.equal(decided.messageId, 'dm1');
+  assert.equal(calls[0][1].message, 'Option B');
+  // Delete via session.delete, verified result.
+  const del = await run({ op: 'delete', sessionId: 's2' },
+    () => ({ deleted: true, root_agent_id: 'r1', session_id: 's2' }));
+  assert.equal(del.deleted, true);
+  const delBad = await run({ op: 'delete', sessionId: 's2' }, () => ({ deleted: false }));
+  assert.ok(delBad.error.includes('未确认删除'), delBad.error);
   const bad = await run({ op: 'list' }, () => ({ unexpected: 1 }));
-  assert.ok(bad.res.error.includes('shape unrecognised') && bad.res.error.includes('unexpected'), bad.res.error);
+  assert.ok(bad.error.includes('shape unrecognised') && bad.error.includes('unexpected'), bad.error);
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

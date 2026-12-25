@@ -1,21 +1,88 @@
 (async () => {
-  // muse borrowed-page-connection adapter (2026-12-25 probe phase 4).
-  // Read path only: sessions.list / chat.history via the page's own
-  // gateway snapshot sendRequest, activity from __hatch_store__, events
-  // via onEvent. The send method was NOT observed in April's logs
-  // (chat.stream is BotArk-documented but unmeasured here), so `send`
-  // errors explicitly instead of guessing params at a real account;
-  // hub send/create/rename/archive/delete/decide stay on the DOM path
-  // until the probe records them. No DOM fallback for reads: a shape we
-  // do not recognise errors with its top-level keys, never empty-ok.
+  // muse borrowed-page-connection adapter (2026-12-25, probe phases 1-6
+  // + April's send logs). Everything goes through the page's own gateway
+  // snapshot sendRequest; no DOM anywhere, no fallback: a shape we do
+  // not recognise errors with its top-level keys, never empty-ok.
+  // Confirmed by probe logs:
+  //   sessions.list{include_peer_sidechats,view?}
+  //     -> {sessions:[{session_id,title,status,is_primary,is_thread,
+  //          archived,pinned,unread_count,updated_at_ms,snippet,...}]}
+  //   chat.history{limit,transcript_mode,session_id}
+  //     -> {channel,chat_events:[{message_id,display_text,event_name,
+  //          chat_context:{chat_id,chat_kind},...}],has_more,
+  //          transcript_revision}
+  //   chat.stream{message,node_id,capabilities,session_id,timezone,
+  //          metadata,message_hint_id}
+  //     -> {channel,is_thread,message_id,reply_to_message_id,session_id}
+  //   session.delete -> {deleted,root_agent_id,session_id}
+  //   widgets.state.set{base_version,mutation_id,state,widget_id}
+  // node_id / capabilities values are NOT guessed: a capture tap wraps
+  // sendRequest and records them verbatim from the page's own
+  // chat.stream / node.register / chat.subscribe calls (persisted in
+  // localStorage, non-secret). Until captured, chat.stream is attempted
+  // without them and a rejection surfaces with that hint.
   const req = {{=req}};
+  const str = (...vals) => {
+    for (const v of vals) if (typeof v === 'string' && v) return v;
+    return '';
+  };
+  const topKeys = (v) => (v && typeof v === 'object' ? Object.keys(v).slice(0, 20).join(',') : typeof v);
+
+  // ---- send-context capture (node_id / capabilities / timezone) ----
+  const CTX_KEY = '__abMuseSendCtx';
+  const loadCtx = () => {
+    if (window.__abMuseCtx) return window.__abMuseCtx;
+    let ctx = {};
+    try { ctx = JSON.parse(localStorage.getItem(CTX_KEY) || '{}') || {}; } catch { ctx = {}; }
+    window.__abMuseCtx = ctx;
+    return ctx;
+  };
+  const saveCtx = () => {
+    try { localStorage.setItem(CTX_KEY, JSON.stringify(window.__abMuseCtx || {})); } catch { /* storage unavailable */ }
+  };
+  const capture = (name, params, result) => {
+    const ctx = loadCtx();
+    let changed = false;
+    const set = (k, v) => { if (v && JSON.stringify(ctx[k]) !== JSON.stringify(v)) { ctx[k] = v; changed = true; } };
+    if (name === 'chat.stream' && params) {
+      set('nodeId', str(params.node_id));
+      if (Array.isArray(params.capabilities) && params.capabilities.length) set('streamCaps', params.capabilities);
+      set('timezone', str(params.timezone));
+    }
+    if (name === 'node.register') {
+      set('nodeId', str(params && params.node_id, result && result.node_id));
+    }
+    if (name === 'chat.subscribe' && params && Array.isArray(params.capabilities) && params.capabilities.length) {
+      set('subscribeCaps', params.capabilities);
+    }
+    if (changed) saveCtx();
+  };
+  const wrapSnapshot = (snap) => {
+    if (!snap || typeof snap.sendRequest !== 'function' || snap.__abCtxWrapped) return snap;
+    const orig = snap.sendRequest;
+    snap.__abCtxWrapped = true;
+    snap.sendRequest = async function (name, params, opts) {
+      capture(name, params, null);
+      const r = await orig.call(this, name, params, opts);
+      capture(name, params, r);
+      return r;
+    };
+    return snap;
+  };
   const snapshot = () => {
     const g = window.__hatchEarlyGatewayRuntimeState;
     const rt = g && g.activeRuntime;
     if (!rt || typeof rt.getSnapshot !== 'function') {
       throw new Error('muse api: gateway runtime not found (__hatchEarlyGatewayRuntimeState.activeRuntime missing; page not loaded/logged in?)');
     }
-    const snap = rt.getSnapshot();
+    // Wrap getSnapshot once so snapshots the page re-takes later also
+    // feed the capture tap (page sends / node.register / subscribe).
+    if (!rt.__abCtxWrapped) {
+      const origGet = rt.getSnapshot;
+      rt.__abCtxWrapped = true;
+      rt.getSnapshot = function () { return wrapSnapshot(origGet.call(this)); };
+    }
+    const snap = wrapSnapshot(rt.getSnapshot());
     if (!snap || typeof snap.sendRequest !== 'function') {
       throw new Error('muse api: gateway snapshot has no sendRequest');
     }
@@ -51,7 +118,6 @@
     if (g && g.activeTargetKey) opts.expectedGatewayTargetKey = g.activeTargetKey;
     return snap.sendRequest(name, params, opts);
   };
-  const topKeys = (v) => (v && typeof v === 'object' ? Object.keys(v).slice(0, 20).join(',') : typeof v);
   const findArray = (v, keys) => {
     if (Array.isArray(v)) return v;
     if (!v || typeof v !== 'object') return null;
@@ -64,9 +130,41 @@
     }
     return null;
   };
-  const str = (...vals) => {
-    for (const v of vals) if (typeof v === 'string' && v) return v;
-    return '';
+  const listSessions = async () => {
+    // view enum value unobserved (string(8)); omit rather than guess.
+    const r = await call('sessions.list', { include_peer_sidechats: true });
+    const arr = findArray(r, ['sessions', 'items', 'chats', 'threads', 'data', 'results']);
+    if (!arr) throw new Error(`muse api: sessions.list shape unrecognised (top keys: ${topKeys(r)})`);
+    const sessions = [];
+    for (const s of arr) {
+      if (!s || typeof s !== 'object') continue;
+      const id = str(s.session_id, s.id, s.chat_id, s.thread_id, s.root_agent_id);
+      if (!id) continue;
+      sessions.push({
+        id,
+        title: str(s.title, s.name, s.display_name, s.thread_title),
+        status: str(s.status),
+        isPrimary: !!s.is_primary,
+        isThread: !!s.is_thread,
+        pinned: !!s.pinned,
+        unreadCount: typeof s.unread_count === 'number' ? s.unread_count : 0,
+        canSend: s.can_send_messages !== false,
+        updatedAtMs: s.updated_at_ms || s.last_activity_at_ms || s.activity_at_ms || s.updatedAtMs || null,
+        archived: !!(s.archived || s.archived_at_ms || s.archivedAt),
+      });
+    }
+    if (!sessions.length && arr.length) {
+      throw new Error(`muse api: sessions.list entries have no id field (entry keys: ${topKeys(arr[0])})`);
+    }
+    return sessions;
+  };
+  // Main chat has a real session_id too (is_primary in sessions.list);
+  // the page always passes session_id to chat.history / chat.stream.
+  const primarySessionId = async () => {
+    const sessions = await listSessions();
+    const primary = sessions.find((s) => s.isPrimary) || sessions.find((s) => !s.isThread);
+    if (!primary) throw new Error('muse api: sessions.list has no primary (Main) session');
+    return primary.id;
   };
   const activityOf = () => {
     const st = store() || {};
@@ -92,57 +190,86 @@
     const deltas = tap ? Object.values(tap.lastDelta).map((d) => `${d.id}:${d.seq}`).join(',') : '';
     return `${ids.length}|${ids[ids.length - 1] || ''}|${chat.isStreaming ? 1 : 0}|${deltas}`;
   };
+  const uuid = () => {
+    try { if (crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID(); } catch { /* fall through */ }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+    });
+  };
+  // chat.stream: the one confirmed send method. sessionId null = create
+  // (no session_id param; caller verifies it did not land on Main).
+  const stream = async (text, sessionId) => {
+    const ctx = loadCtx();
+    const params = { message: text };
+    if (ctx.nodeId) params.node_id = ctx.nodeId;
+    const caps = ctx.streamCaps || ctx.subscribeCaps;
+    if (Array.isArray(caps) && caps.length) params.capabilities = caps;
+    if (sessionId) params.session_id = sessionId;
+    let tz = ctx.timezone || '';
+    if (!tz) { try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { tz = ''; } }
+    if (tz) params.timezone = tz;
+    params.message_hint_id = uuid();
+    let r;
+    try {
+      r = await call('chat.stream', params);
+    } catch (e) {
+      const hint = (!ctx.nodeId || !caps)
+        ? '（尚未捕获页面自己的 node_id/capabilities；先在 muse 页面里手动发一条消息，扩展会捕获并持久化，之后 hub 发送即可用）'
+        : '';
+      throw new Error(`muse api: chat.stream failed: ${String(e && e.message || e)}${hint}`);
+    }
+    if (!r || typeof r !== 'object' || !str(r.message_id)) {
+      throw new Error(`muse api: chat.stream result shape unrecognised (top keys: ${topKeys(r)})`);
+    }
+    return {
+      messageId: str(r.message_id),
+      replyToMessageId: str(r.reply_to_message_id),
+      sessionId: str(r.session_id),
+      isThread: !!r.is_thread,
+      channel: str(r.channel),
+      hadNodeId: !!ctx.nodeId,
+      hadCaps: !!caps,
+    };
+  };
   try {
     switch (req.op) {
       case 'ping': {
         const snap = snapshot();
         tapEvents(snap);
+        const ctx = loadCtx();
         return JSON.stringify({
           ok: true,
           connected: snap.isConnected !== false,
           connectionState: str(snap.connectionState),
           hasStore: !!store(),
+          hasNodeId: !!ctx.nodeId,
+          hasCaps: !!(ctx.streamCaps || ctx.subscribeCaps),
         });
       }
-      case 'list': {
-        // view enum value unobserved (string(8)); omit rather than guess.
-        const r = await call('sessions.list', { include_peer_sidechats: true });
-        const arr = findArray(r, ['sessions', 'items', 'chats', 'threads', 'data', 'results']);
-        if (!arr) throw new Error(`muse api: sessions.list shape unrecognised (top keys: ${topKeys(r)}); probe result skeleton needed`);
-        const sessions = [];
-        for (const s of arr) {
-          if (!s || typeof s !== 'object') continue;
-          const id = str(s.id, s.session_id, s.chat_id, s.thread_id, s.root_agent_id);
-          if (!id) continue;
-          sessions.push({
-            id,
-            title: str(s.title, s.name, s.display_name, s.thread_title),
-            kind: str(s.kind, s.chat_kind, s.type),
-            updatedAtMs: s.updated_at_ms || s.last_activity_at_ms || s.activity_at_ms || s.updatedAtMs || null,
-            archived: !!(s.archived || s.archived_at_ms || s.archivedAt),
-          });
-        }
-        if (!sessions.length && arr.length) {
-          throw new Error(`muse api: sessions.list entries have no id field (entry keys: ${topKeys(arr[0])})`);
-        }
-        return JSON.stringify({ sessions });
-      }
+      case 'list':
+        return JSON.stringify({ sessions: await listSessions() });
       case 'history': {
-        const params = { limit: req.limit || 200 };
-        if (req.sessionId) params.session_id = req.sessionId;
+        const sessionId = req.sessionId || await primarySessionId();
+        const params = { limit: req.limit || 200, session_id: sessionId };
         // transcript_mode enum unobserved (string(8)); omit rather than guess.
         const r = await call('chat.history', params);
-        const arr = findArray(r, ['messages', 'items', 'events', 'chat_events', 'history', 'data']);
-        if (!arr) throw new Error(`muse api: chat.history shape unrecognised (top keys: ${topKeys(r)}); probe result skeleton needed`);
+        const arr = findArray(r, ['chat_events', 'messages', 'items', 'events', 'history', 'data']);
+        if (!arr) throw new Error(`muse api: chat.history shape unrecognised (top keys: ${topKeys(r)})`);
         const messages = [];
         for (const m of arr) {
           if (!m || typeof m !== 'object') continue;
           const payload = m.payload && typeof m.payload === 'object' ? m.payload : {};
           const roleRaw = str(m.role, m.author, payload.role);
-          const role = /user|human/i.test(roleRaw) ? 'user' : 'assistant';
+          const kind = str(m.kind, m.event_name, m.type);
+          // chat_events carry no role in the observed skeleton: user
+          // events name themselves or have no agent_id (assistant
+          // delta.presentation always carries one).
+          const role = /user|human/i.test(roleRaw) || /user|human/i.test(kind)
+            || (!roleRaw && (m.agent_id === null || m.agent_id === undefined) && !/system|notice/i.test(kind))
+            ? 'user' : 'assistant';
           const text = str(m.display_text, m.fallback_text, m.text, payload.display_text, payload.text,
             typeof m.content === 'string' ? m.content : '');
-          const kind = str(m.kind, m.event_name, m.type);
           if (!text && !/presentation|widget|card/i.test(kind)) continue;
           const images = (m.data && Array.isArray(m.data.images)) ? m.data.images : [];
           messages.push({
@@ -160,7 +287,7 @@
           });
         }
         const hasMore = !!(r && (r.has_more || r.hasMore || r.has_older));
-        return JSON.stringify({ messages, hasMore });
+        return JSON.stringify({ messages, hasMore, sessionId });
       }
       case 'activity':
         tapEvents(snapshot());
@@ -176,8 +303,40 @@
           titles,
         });
       }
-      case 'send':
-        throw new Error('muse api: send method not yet confirmed by probe (chat.stream unmeasured); hub DOM send remains the path — send one message in the page with the probe on to record it');
+      case 'send': {
+        const text = str(req.text);
+        if (!text.trim()) throw new Error('muse api: send text is empty（附件发送方法未确认，muse 暂不支持只发附件）');
+        const sessionId = req.sessionId || await primarySessionId();
+        return JSON.stringify(await stream(text, sessionId));
+      }
+      case 'create': {
+        const text = str(req.text);
+        if (!text.trim()) throw new Error('muse api: 新建会话需要首条消息（空 side chat 的创建方法未确认，不猜）');
+        const primaryId = await primarySessionId();
+        const r = await stream(text, null);
+        if (!r.sessionId || r.sessionId === primaryId || !r.isThread) {
+          throw new Error(`muse api: chat.stream 无 session_id 没有创建 side chat（落到 session=${r.sessionId || '?'} is_thread=${r.isThread}，消息可能已发到 Main chat）；新建方法待探针确认`);
+        }
+        return JSON.stringify(r);
+      }
+      case 'decide': {
+        // Observed widget-option flow: chat.stream with the option text
+        // (+ widgets.state.set for widget state). Without widget ids we
+        // send the option text exactly as the composer path did.
+        const text = str(req.text);
+        if (!text.trim()) throw new Error('muse api: decide option is empty');
+        const sessionId = req.sessionId || await primarySessionId();
+        return JSON.stringify(await stream(text, sessionId));
+      }
+      case 'delete': {
+        const sessionId = str(req.sessionId);
+        if (!sessionId) throw new Error('muse api: delete needs sessionId');
+        const r = await call('session.delete', { session_id: sessionId });
+        if (!r || typeof r !== 'object' || r.deleted !== true) {
+          throw new Error(`muse api: session.delete 未确认删除（result top keys: ${topKeys(r)}）`);
+        }
+        return JSON.stringify({ deleted: true, sessionId: str(r.session_id, sessionId) });
+      }
       default:
         throw new Error(`muse api: unknown op ${req.op}`);
     }

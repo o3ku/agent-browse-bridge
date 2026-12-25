@@ -1,1 +1,0 @@
-(() => { const rx = new RegExp({{=src}}, 'i'); const it = [...document.querySelectorAll('[role="menuitem"]')].find((e) => rx.test((e.textContent || '').trim())); if (!it) return 'no'; it.click(); return 'ok'; })()

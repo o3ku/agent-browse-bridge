@@ -1,1 +1,0 @@
-(() => { const i = document.querySelector('[data-testid="hatch-thread-rename-input"]'); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(i, {{=want}}); i.dispatchEvent(new Event('input', { bubbles: true })); i.focus(); return i.value; })()
