@@ -34,6 +34,13 @@ pub struct HarkAdapter {
     hist_cache: Mutex<std::collections::HashMap<String, HistCache>>,
     /// After a 429, no history request until this instant.
     hist_backoff_until: Mutex<Option<std::time::Instant>>,
+    /// Global history budget gate: single-flight across ALL callers
+    /// (open pre-read + final read, console busy poll, wait_reply
+    /// read_state at poll_ms, load_older) — concurrent callers merge
+    /// onto one fetch and re-check the cache after acquiring.
+    hist_gate: tokio::sync::Mutex<()>,
+    /// Last actual history fetch (any conversation): global spacing.
+    hist_last_fetch: Mutex<Option<std::time::Instant>>,
 }
 #[derive(Clone)]
 struct HistCache {
@@ -55,6 +62,8 @@ impl HarkAdapter {
             nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             hist_cache: Mutex::new(std::collections::HashMap::new()),
             hist_backoff_until: Mutex::new(None),
+            hist_gate: tokio::sync::Mutex::new(()),
+            hist_last_fetch: Mutex::new(None),
         })
     }
     fn base(&self) -> Base<'_> { Base { ctx: &self.ctx, family: "hark" } }
@@ -106,44 +115,80 @@ impl HarkAdapter {
     }
 
     async fn history_page(&self, id: &str, before: Option<&(String, i64)>) -> Result<(Vec<TranscriptMessage>, bool, Option<(String, i64)>)> {
-        // Throttle + cache + 429 backoff (April: history 429 "Too many
-        // chat history reloads" — busy polling at 400 ms plus open
-        // retries hammered the endpoint). Same conversation reuses a
-        // <3 s page; during 429 backoff serve stale cache, never retry.
-        if before.is_none() {
-            let cached = self.hist_cache.lock().get(id).cloned();
-            let backoff_ms = self.hist_backoff_until.lock()
-                .map(|t| t.saturating_duration_since(std::time::Instant::now()).as_millis() as u64).unwrap_or(0);
-            match history_decision(cached.as_ref().map(|c| c.at.elapsed().as_millis() as u64), backoff_ms) {
-                HistoryDecision::Cached => {
-                    let c = cached.unwrap();
-                    return Ok((c.msgs, c.has_more, c.cursor));
+        // Global history budget (April v0.3.110: Main chat open still
+        // 429). Audit of callers: open_once pre-read + final read,
+        // console busy poll (was 3 s vs 3 s cache — borderline, nearly
+        // every poll fetched), wait_reply read_state every poll_ms
+        // (1.5 s), load_older bypassed the cache entirely, and no
+        // single-flight so concurrent callers each fetched. Now: one
+        // gate for every history fetch, per-conversation 5 s cache
+        // reuse, 2 s global spacing between actual fetches, and 429
+        // waits out a short backoff and retries ONCE (log line is the
+        // waiting hint) instead of failing the open outright.
+        let _gate = self.hist_gate.lock().await;
+        let mut retried_429 = false;
+        let v = loop {
+            if before.is_none() {
+                let cached = self.hist_cache.lock().get(id).cloned();
+                let backoff_ms = self.hist_backoff_until.lock()
+                    .map(|t| t.saturating_duration_since(std::time::Instant::now()).as_millis() as u64).unwrap_or(0);
+                match history_decision(cached.as_ref().map(|c| c.at.elapsed().as_millis() as u64), backoff_ms) {
+                    HistoryDecision::Cached => {
+                        let c = cached.unwrap();
+                        return Ok((c.msgs, c.has_more, c.cursor));
+                    }
+                    HistoryDecision::WaitBackoff(ms) => {
+                        (self.ctx.log)(format!("{}: hark history 限流退避中，等待约 {}s 后自动重试一次…", self.ctx.site, ms.div_ceil(1000)));
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                        retried_429 = true;
+                        continue;
+                    }
+                    HistoryDecision::Fetch => {}
                 }
-                HistoryDecision::BackoffError => {
-                    bail!("hark api history 限流退避中（429，约 {}s 后重试）；无缓存可显示", backoff_ms.div_ceil(1000));
+            } else {
+                // load_older shares the budget: during backoff it waits
+                // the same way instead of hammering past the gate.
+                let backoff_ms = self.hist_backoff_until.lock()
+                    .map(|t| t.saturating_duration_since(std::time::Instant::now()).as_millis() as u64).unwrap_or(0);
+                if backoff_ms > 0 && !retried_429 {
+                    (self.ctx.log)(format!("{}: hark history 限流退避中，等待约 {}s 后自动重试一次…", self.ctx.site, backoff_ms.div_ceil(1000)));
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    retried_429 = true;
                 }
-                HistoryDecision::Fetch => {}
             }
-        }
-        let mut req = json!({"op": "history", "id": id});
-        if let Some((bid, bts)) = before {
-            req["before"] = json!(bid);
-            req["beforeCreatedAt"] = json!(bts);
-        }
-        let v = match self.api(req).await {
-            Ok(v) => v,
-            Err(e) => {
-                if e.to_string().contains("429") {
-                    *self.hist_backoff_until.lock() = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            // Global spacing between actual fetches (any conversation).
+            let spacing = self.hist_last_fetch.lock()
+                .map(|t| HIST_GLOBAL_SPACING_MS.saturating_sub(t.elapsed().as_millis() as u64)).unwrap_or(0);
+            if spacing > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(spacing)).await;
+            }
+            let mut req = json!({"op": "history", "id": id});
+            if let Some((bid, bts)) = before {
+                req["before"] = json!(bid);
+                req["beforeCreatedAt"] = json!(bts);
+            }
+            *self.hist_last_fetch.lock() = Some(std::time::Instant::now());
+            match self.api(req).await {
+                Ok(v) => break v,
+                Err(e) if e.to_string().contains("429") => {
+                    *self.hist_backoff_until.lock() = Some(std::time::Instant::now() + std::time::Duration::from_millis(HIST_BACKOFF_MS));
                     if before.is_none() {
                         if let Some(c) = self.hist_cache.lock().get(id).cloned() {
-                            (self.ctx.log)(format!("{}: hark history 429，退避 30s 并显示缓存", self.ctx.site));
+                            (self.ctx.log)(format!("{}: hark history 429，退避并显示缓存", self.ctx.site));
                             return Ok((c.msgs, c.has_more, c.cursor));
                         }
                     }
-                    bail!("hark api history 限流（429 Too many chat history reloads），已退避 30s 不重试：{e}");
+                    if !retried_429 {
+                        // No cache (e.g. first Main chat open): wait out
+                        // the backoff and retry once, don't fail open.
+                        retried_429 = true;
+                        (self.ctx.log)(format!("{}: hark history 429，等待约 {}s 后自动重试一次…", self.ctx.site, HIST_BACKOFF_MS.div_ceil(1000)));
+                        tokio::time::sleep(std::time::Duration::from_millis(HIST_BACKOFF_MS)).await;
+                        continue;
+                    }
+                    bail!("hark api history 限流（429 Too many chat history reloads），退避重试一次仍限流：{e}");
                 }
-                return Err(e);
+                Err(e) => return Err(e),
             }
         };
         let msgs: Vec<TranscriptMessage> = v["messages"].as_array().cloned().unwrap_or_default().into_iter().map(|m| {
@@ -516,12 +561,41 @@ mod tests {
     }
     #[test]
     fn history_throttle_cache_and_429_backoff() {
-        // April: history 429 from busy polling + open retries.
+        // April: history 429 from busy polling + open retries; still
+        // 429 on v0.3.110 Main chat open (no cache, hard failure).
         assert_eq!(history_decision(None, 0), HistoryDecision::Fetch);
         assert_eq!(history_decision(Some(500), 0), HistoryDecision::Cached, "short-term reuse");
-        assert_eq!(history_decision(Some(3_500), 0), HistoryDecision::Fetch);
-        assert_eq!(history_decision(Some(60_000), 20_000), HistoryDecision::Cached, "stale cache during backoff");
-        assert_eq!(history_decision(None, 20_000), HistoryDecision::BackoffError, "no request during backoff");
+        assert_eq!(history_decision(Some(4_999), 0), HistoryDecision::Cached, "per-conversation min interval 5 s");
+        assert_eq!(history_decision(Some(5_000), 0), HistoryDecision::Fetch);
+        assert_eq!(history_decision(Some(60_000), 8_000), HistoryDecision::Cached, "stale cache during backoff");
+        assert_eq!(history_decision(None, 8_000), HistoryDecision::WaitBackoff(8_000), "no cache: wait + retry once, not fail");
+    }
+    #[test]
+    fn history_429_simulated_open_waits_and_retries_once() {
+        // Simulate the Main-chat-open sequence against the policy:
+        // fetch -> 429 (backoff set, no cache) -> wait -> retry fetch
+        // -> success caches -> immediate re-open/poll merges on cache.
+        let mut backoff = 0u64;
+        let mut cache_age: Option<u64> = None;
+        let mut fetches = 0;
+        // Attempt 1: fetch, server 429s.
+        assert_eq!(history_decision(cache_age, backoff), HistoryDecision::Fetch);
+        fetches += 1;
+        backoff = HIST_BACKOFF_MS;
+        // No cache: must wait the full backoff, not request, not fail.
+        assert_eq!(history_decision(cache_age, backoff), HistoryDecision::WaitBackoff(HIST_BACKOFF_MS));
+        // After waiting, backoff expires; retry fetch succeeds.
+        backoff = 0;
+        assert_eq!(history_decision(cache_age, backoff), HistoryDecision::Fetch);
+        fetches += 1;
+        cache_age = Some(0);
+        // Open final read + busy poll + wait_reply inside 5 s: merged.
+        for age in [100, 1_500, 3_000, 4_900] {
+            assert_eq!(history_decision(Some(age), 0), HistoryDecision::Cached);
+        }
+        assert_eq!(fetches, 2, "one 429 + one retry, everything else cache");
+        // Backoff + wait + retry fits the console 25 s open budget.
+        assert!(HIST_BACKOFF_MS < 25_000);
     }
     #[test]
     fn status_signature_moves_on_busy_and_unread() {
@@ -533,17 +607,28 @@ mod tests {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum HistoryDecision { Fetch, Cached, BackoffError }
+/// Per-conversation minimum interval between history fetches.
+const HIST_MIN_INTERVAL_MS: u64 = 5_000;
+/// Global minimum spacing between actual history fetches (any
+/// conversation): the 429 is account-level ("too many reloads").
+const HIST_GLOBAL_SPACING_MS: u64 = 2_000;
+/// 429 backoff: short enough that waiting it out + one retry fits
+/// inside the console's 25 s open budget.
+const HIST_BACKOFF_MS: u64 = 8_000;
 
-/// History throttle policy: reuse a page younger than 3 s; during 429
-/// backoff serve any cache, else error without requesting.
+#[derive(Debug, PartialEq, Eq)]
+enum HistoryDecision { Fetch, Cached, WaitBackoff(u64) }
+
+/// History budget policy: reuse a page younger than the per-
+/// conversation minimum interval; during 429 backoff serve any
+/// cache, else wait out the backoff and retry once (never fail an
+/// open outright, never request inside the backoff window).
 fn history_decision(cache_age_ms: Option<u64>, backoff_remaining_ms: u64) -> HistoryDecision {
     if backoff_remaining_ms > 0 {
-        return if cache_age_ms.is_some() { HistoryDecision::Cached } else { HistoryDecision::BackoffError };
+        return if cache_age_ms.is_some() { HistoryDecision::Cached } else { HistoryDecision::WaitBackoff(backoff_remaining_ms) };
     }
     match cache_age_ms {
-        Some(age) if age < 3_000 => HistoryDecision::Cached,
+        Some(age) if age < HIST_MIN_INTERVAL_MS => HistoryDecision::Cached,
         _ => HistoryDecision::Fetch,
     }
 }
