@@ -4023,6 +4023,63 @@ await test('observer keepalive: retain muse runtime, INIT-wake when released, st
   assert.equal(flags.init, 1, 'stop clears keepalive heartbeat');
 });
 
+// Issue #13 #7: activity must be scoped to the session the hub addresses. The store's
+// isStreaming / pending approvals describe the PAGE's current chat; for a bound thread the page is
+// not showing, the page's signals must not leak into that thread's activity.
+await test('muse api script: activity is session-scoped for a thread the page is not showing (issue #13 #7)', async () => {
+  const code = readFileSync(new URL('../../page/muse/api.js', import.meta.url), 'utf8');
+  const win = {
+    __hatchEarlyGatewayRuntimeState: {
+      activeTargetKey: 'tk-1',
+      activeRuntime: {
+        getSnapshot: () => ({
+          isConnected: true, connectionState: 'connected',
+          sendRequest: async () => ({}),
+          onEvent: () => {},
+        }),
+      },
+    },
+    __hatch_store__: {
+      getState: () => ({
+        chat: { isStreaming: true, isExpectingBotResponse: false, messageIds: ['m1'] },
+        activity: { agentActivityText: 'working', snapshotPendingApprovalsById: { a1: {} }, currentChatSessionId: 's1' },
+        composer: { pendingSend: null },
+      }),
+    },
+  };
+  const run = async (req) => {
+    const sandbox = {
+      window: win,
+      location: { href: 'https://muse.ai/thread/s1', pathname: '/thread/s1' },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      crypto: { randomUUID: () => 'u-1' },
+    };
+    return JSON.parse(await vm.runInNewContext(code.replace('{{=req}}', JSON.stringify(req)), sandbox));
+  };
+  // The page shows s1 and is streaming: that is s1's activity, with or without a sessionId.
+  let a = await run({ op: 'activity' });
+  assert.equal(a.busy, true); assert.equal(a.currentSessionId, 's1'); assert.equal(a.sessionScoped, undefined);
+  a = await run({ op: 'activity', sessionId: 's1' });
+  assert.equal(a.busy, true); assert.equal(a.awaiting, 'approval');
+  // Bound thread s2 while the page shows s1: s1's streaming and pending approval must NOT leak.
+  a = await run({ op: 'activity', sessionId: 's2' });
+  assert.equal(a.busy, false, JSON.stringify(a)); assert.equal(a.awaiting, ''); assert.equal(a.pendingApprovals, 0);
+  assert.equal(a.sessionScoped, true); assert.equal(a.currentSessionId, 's1'); assert.equal(a.lastDeltaMs, null);
+  // A delta.presentation for s2 (the tap keys by session_id) marks s2 streaming for 15 s.
+  assert.ok(win.__abMuseTap && win.__abMuseTap.lastDelta, 'activity tap installed');
+  win.__abMuseTap.lastDelta.s2 = { seq: 1, id: 'x', at: Date.now() };
+  a = await run({ op: 'activity', sessionId: 's2' });
+  assert.equal(a.busy, true); assert.equal(a.text, 'streaming'); assert.ok(a.lastDeltaMs >= 0 && a.lastDeltaMs < 2000);
+  // A 20 s old delta is not streaming.
+  win.__abMuseTap.lastDelta.s2.at = Date.now() - 20000;
+  a = await run({ op: 'activity', sessionId: 's2' });
+  assert.equal(a.busy, false);
+  // probe carries the same scoping in its activity block.
+  const p = await run({ op: 'probe', sessionId: 's2' });
+  assert.equal(p.activity.sessionScoped, true); assert.equal(p.activity.busy, false);
+  const p1 = await run({ op: 'probe', sessionId: 's1' });
+  assert.equal(p1.activity.sessionScoped, undefined); assert.equal(p1.activity.busy, true);
+});
 await test('observer: gateway onEvent tap posts transcript/activity kinds', async () => {
   const timers = new FakeTimers();
   const { win, install, kinds, keepalive } = makeObserverPage(timers);

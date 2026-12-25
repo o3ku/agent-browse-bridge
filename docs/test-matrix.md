@@ -27,6 +27,9 @@ Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-
 | 协议帧（hello/welcome/ping/超大帧/未知方法） | ✅ | mock-hub；Rust handshake_* | — |
 | 上传（分块/跨机） | ✅ | mock-hub upload；Rust upload_* | 真实文件选择器 |
 | MCP 入口 | ✅ | Rust mcp tests | 真实 MCP 客户端 |
+| 排队票号取消安全（issue #13 #1） | ✅ | Rust browse::ext_request_tests（外层 timeout 高/低、队首/非队首、task abort、内层超时；之后两车道 100 ms 内获准、队列归零） | — |
+| 每站点状态快照 / 慢节点不拖累 / 单节点变化零额外探测 / 节点重连解除退避（issue #13 #3/#4/#17） | ✅ 行为 | Rust session::stress_tests（1/5/10 节点、单 500 ms 慢节点：热读 <150 ms、只重探变化节点、重连后再探）；ext 页面事件在 Hub 消费一次 | 多控制台 + 真实节点数（P95/P99 待 #17 基准固化） |
+| Hub 主导双向同步：手动导航取消待执行导航、ask/send 不抢页面（issue #13 #7） | ✅ 行为 | Rust adapter::remote_sync_tests（own landing 不取消、手动切 C 取消 B、Main 离开、连续 spawn）；mock-hub muse api 活动按会话作用域 | #18 双端操作验收 / 非当前会话专项（真机） |
 | 频繁切换（60 次轮换）/并发切换 last-wins | ✅ | Rust stress_tests（并发用 open 门闩同步：旧请求进 open_task 后重选当前会话，单独跑 20 次全过）；mock-hub stress | 真机页面加载时序 |
 | 切换中发送（目标锁定串行） | ✅ | Rust send_during_switch | 真实 composer |
 | 断开重连中切换 | ✅ | Rust disconnect_mid_switch；mock drop+reconnect navigate | SW 休眠真机时序 |

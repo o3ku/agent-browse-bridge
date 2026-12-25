@@ -84,8 +84,9 @@ curl -s --max-time 900 -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Typ
   - `{outcome:"awaiting", awaiting:"choice"|"approval", options:[...], text, messageId, summary, timedOut:false, elapsedMs}` — 对方停在选择卡（muse）或授权卡（hark）等用户决定，`text` 是已生成的部分。把 `options` 原样呈现给用户、等用户明确选了再代点（见 §5），**不要替用户同意授权**。
   - 参数/定位错误回 4xx `{error}`，鉴权失败 401。
 - `ask` 只发纯文本，不能带附件（附件见 §6）。
+- 页面跟随（issue #13 #7）：只有 `open`（用户在 Hub 里选会话）会把浏览器标签页切到该会话；`ask`/`send`/`decide` 对 hark **不**切换页面（按 conversation id 寻址、按 id 跟踪完成）；muse 的 ask 目前仍跟随页面（非当前会话的完成判定待 #18 真机验证）。用户在浏览器里手动切换会话会取消 Hub 尚未执行的导航。
 
-只发不等：`POST /api/session/send {site,name,text}` 立即回 `{ok:true}` 就异步发送，**不保证送达**（错误被吞）；要确认结果用 `ask`。
+只发不等：`POST /api/session/send {site,name,text}` 等站点确认提交后回 `{ok:true}`（提交失败回错误并带原因，v0.3.125 起不再异步吞错）；不等回复，要等回复用 `ask`。
 
 ## 5. 选择 / 审批卡代点：`decide`
 

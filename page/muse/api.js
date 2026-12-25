@@ -388,10 +388,43 @@
     if (!primary) throw new Error('muse api: sessions.list has no primary (Main) session');
     return primary.id;
   };
-  const activityOf = () => {
+  // Session the page itself shows (store activity, else the /thread/<id> URL).
+  const pageSessionId = (st) => {
+    const act = (st && st.activity) || {};
+    const fromStore = str(act.currentChatSessionId);
+    if (fromStore) return fromStore;
+    const m = /\/thread\/([A-Za-z0-9_-]+)/.exec(location.pathname);
+    return m ? m[1] : '';
+  };
+  // Activity for ONE session (issue #13 #7). Without a sessionId, or when the page shows that
+  // session, the store's chat/activity signals are exact. For a session the page is NOT showing
+  // (the hub bound a side chat while the user looks at another) those store signals describe
+  // ANOTHER chat: fall back to this session's own signal — delta.presentation events are tapped per
+  // session_id — and never report another chat's streaming / pending approval as this one's.
+  // Heuristic on purpose: the gateway's per-session status vocabulary is unobserved, so nothing is
+  // guessed from field names; `lastDeltaMs` lets the hub/console judge the signal's freshness.
+  const activityOf = (sessionId = '') => {
     const st = store() || {};
     const chat = st.chat || {};
     const act = st.activity || {};
+    const currentSessionId = pageSessionId(st);
+    const routeKey = str(act.currentChatRouteKey);
+    if (sessionId && sessionId !== currentSessionId) {
+      const tap = window.__abMuseTap;
+      const d = tap && tap.lastDelta ? tap.lastDelta[sessionId] : null;
+      const since = d ? Date.now() - d.at : null;
+      const streaming = !!d && since < 15000;
+      return {
+        busy: streaming,
+        text: streaming ? 'streaming' : '',
+        awaiting: '',
+        pendingApprovals: 0,
+        currentSessionId,
+        currentRouteKey: routeKey,
+        sessionScoped: true,
+        lastDeltaMs: since,
+      };
+    }
     const pending = act.snapshotPendingApprovalsById && typeof act.snapshotPendingApprovalsById === 'object'
       ? Object.keys(act.snapshotPendingApprovalsById).length : 0;
     const busy = !!(chat.isStreaming || chat.isExpectingBotResponse || (st.composer && st.composer.pendingSend));
@@ -400,8 +433,8 @@
       text: str(act.agentActivityText, act.agentActivityCode),
       awaiting: pending > 0 ? 'approval' : '',
       pendingApprovals: pending,
-      currentSessionId: str(act.currentChatSessionId),
-      currentRouteKey: str(act.currentChatRouteKey),
+      currentSessionId,
+      currentRouteKey: routeKey,
     };
   };
   const sigOf = () => {
@@ -600,14 +633,14 @@
         // store activity (or empty) still answers instead of erroring
         // every poll behind the navigation.
         try { tapEvents(snapshotNow()); } catch { wakeRuntime().catch(() => {}); /* wake for next call */ }
-        return JSON.stringify(activityOf());
+        return JSON.stringify(activityOf(str(req.sessionId)));
       case 'probe': {
         try { tapEvents(snapshotNow()); } catch { wakeRuntime().catch(() => {}); /* wake for next call */ }
         const st = store() || {};
         const titles = (st.chat && st.chat.threadTitlesBySession) || {};
         return JSON.stringify({
           url: location.href,
-          activity: activityOf(),
+          activity: activityOf(str(req.sessionId)),
           sig: sigOf(),
           titles,
         });
