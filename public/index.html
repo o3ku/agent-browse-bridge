@@ -1086,6 +1086,77 @@
     if (cid && tid) return cid === tid;
     return !nameUnknown(c.name) && c.name === task.name; };
   const sameTask = (a, b) => !!a && !!b && a.site === b.site && ((idOfTask(a) && idOfTask(b)) ? idOfTask(a) === idOfTask(b) : a.name === b.name);
+  // [caps-helpers] Capability gates for every entry point. Caps come
+  // from /api/status whole (upload/download included); unknown caps
+  // (status not loaded yet) do not hide entries, known-false does.
+  const capsOf = (site) => (status?.caps || {})[site] || null;
+  const uploadAllowed = (site) => { const c = capsOf(site); return !c || c.upload !== false; };
+  const downloadAllowed = (site) => { const c = capsOf(site); return !c || c.download !== false; };
+  const createAllowed = (site) => { const c = capsOf(site); return !!c && c.create === true; };
+  // [/caps-helpers]
+  // [draft-store] Per-session composer drafts, keyed by site +
+  // session id (name only when no id is known yet). Switching chats
+  // saves/restores the composer, and a failed send merges its
+  // text/files back into the ORIGINAL session's draft — never into
+  // whichever chat happens to be selected when the failure lands,
+  // and never overwriting input typed since (failed = older, first).
+  const createDraftStore = (same, idOf) => {
+    const drafts = new Map();
+    const keyOf = (t) => t.site + '|' + (idOf(t) || t.name);
+    const findKey = (t) => {
+      if (!t) return null;
+      const k = keyOf(t);
+      if (drafts.has(k)) return k;
+      for (const [key, d] of drafts) if (same(d.task, t)) return key;
+      return null;
+    };
+    const put = (t, text, files) => {
+      const k = findKey(t) || keyOf(t);
+      if (!text && !files.length) { drafts.delete(k); return; }
+      drafts.set(k, { task: { site: t.site, name: t.name, id: idOf(t) || t.id || '', url: t.url || '' }, text: text || '', files: [...files] });
+    };
+    const peek = (t) => {
+      const k = findKey(t);
+      if (!k) return { text: '', files: [] };
+      const d = drafts.get(k);
+      return { text: d.text, files: [...d.files] };
+    };
+    return {
+      save(t, text, files) { if (t) put(t, text, files); },
+      peek,
+      take(t) { const d = peek(t); const k = findKey(t); if (k) drafts.delete(k); return d; },
+      clear(t) { const k = findKey(t); if (k) drafts.delete(k); },
+      rename(t, name) {
+        const k = findKey(t); if (!k) return;
+        const d = drafts.get(k); drafts.delete(k);
+        d.task = { ...d.task, name };
+        drafts.set(keyOf(d.task), d);
+      },
+      mergeFailed(t, text, files) {
+        const cur = peek(t);
+        const mergedText = [text, cur.text].filter((x) => x && x.trim()).join('\n');
+        const mergedFiles = [...files, ...cur.files.filter((f) => !files.includes(f))];
+        put(t, mergedText, mergedFiles);
+        return peek(t);
+      },
+    };
+  };
+  // [/draft-store]
+  const draftStore = createDraftStore(sameTask, idOfTask);
+  // Composer <-> draft store. `pending`/`outText`/`renderPending`/
+  // `updateComposer` are declared with the composer below; these run
+  // only on user switches, after the whole script has executed.
+  function saveComposerDraft(t) { if (t) draftStore.save(t, outText.value, pending); }
+  function restoreComposerDraft(t) {
+    const d = t ? draftStore.take(t) : { text: '', files: [] };
+    outText.value = d.text; pending = d.files;
+    renderPending(); updateComposer();
+  }
+  function switchComposerDraft(from, to) {
+    if (from && to && sameTask(from, to)) return;
+    saveComposerDraft(from);
+    restoreComposerDraft(to);
+  }
   // ---- tasks (site-centric navigation) ----
   let taskLists = {}; // actual sites only (from /api/tasks + status.sites); never invent hark/muse
   let restoreTask = (() => { try { const v = JSON.parse(localStorage.getItem(LS.chat) || 'null'); return v && v.site && v.name && v.site.split('@').length <= 2 ? v : null; } catch { return null; } })(); // { site, name }
@@ -1425,7 +1496,7 @@
           g.appendChild(d);
         }
       }
-      if (!offline && ((status?.caps || {})[site] || {}).create) {
+      if (!offline && createAllowed(site)) {
         const nb = document.createElement('button'); nb.className = 'more'; nb.textContent = '＋'; nb.title = '新建会话';
         nb.onclick = (ev) => { ev.stopPropagation(); createTask(site); };
         g.querySelector('.title').appendChild(nb);
@@ -1486,7 +1557,13 @@
   }
   const baseName = (n) => n.replace(/ #\d+$/, '');
   async function createTask(site) {
-    // Both sites need a first message to create (muse empty create unconfirmed).
+    if (!createAllowed(site)) {
+      toast(familyOf(site) === 'muse'
+        ? 'muse 新建会话已关闭（新建语义未确认，可能误发到 Main chat）；请在 muse 页面新建'
+        : '当前站点不支持新建会话', 'error');
+      return;
+    }
+    // hark needs a first message to create its project.
     {
       dialog((d, close) => {
         d.innerHTML = '<h3>新建会话</h3><p>需要用首条消息开启新会话，输入后直接发送。</p><textarea placeholder="首条消息…" aria-label="首条消息"></textarea><div class="row"><button class="cancel">取消</button><button class="primary">发送并新建</button></div>';
@@ -1510,8 +1587,8 @@
     try {
       await api('POST', '/api/session/' + action, { ...t, ...(extra || {}) });
       toast({ rename: '✅ 已改名', archive: '✅ 已归档', unarchive: '✅ 已恢复', delete: '✅ 已删除' }[action] || '✅ 完成');
-      if (action === 'rename' && extra?.newName) { if (selected && sameTask(selected, t)) selected = { ...selected, name: extra.newName }; for (const e of focus.recent) if (sameFocus(e, t)) e.name = extra.newName; saveFocus(); }
-      if (action === 'archive' || action === 'delete') { focus.recent = focus.recent.filter((e) => !sameFocus(e, t)); saveFocus(); }
+      if (action === 'rename' && extra?.newName) { draftStore.rename(t, extra.newName); if (selected && sameTask(selected, t)) selected = { ...selected, name: extra.newName }; for (const e of focus.recent) if (sameFocus(e, t)) e.name = extra.newName; saveFocus(); }
+      if (action === 'archive' || action === 'delete') { draftStore.clear(t); if (selected && sameTask(selected, t)) { outText.value = ''; pending = []; renderPending(); updateComposer(); } focus.recent = focus.recent.filter((e) => !sameFocus(e, t)); saveFocus(); }
       if ((action === 'archive' || action === 'delete') && selected && sameTask(selected, t)) showOverview();
       if (selected && selected.site === t.site && selected.name === t.name && action !== 'rename') showOverview();
       await loadTasks(true);
@@ -1898,7 +1975,7 @@
       const l = document.createElement('a'); l.className = 'url-link'; l.href = a.href; l.target = '_blank'; l.rel = 'noopener noreferrer'; l.textContent = a.href; l.title = a.href;
       s.append(mark, l);
     } else { const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = icon + label; nm.title = a.name; s.appendChild(nm); }
-    if (a.kind !== 'link' && selected) {
+    if (a.kind !== 'link' && selected && downloadAllowed(selected.site)) {
       const q = '?site=' + encodeURIComponent(selected.site) + '&name=' + encodeURIComponent(selected.name) + '&file=' + encodeURIComponent(a.name);
       const dl = document.createElement('button'); dl.type = 'button'; dl.className = 'dl'; dl.textContent = '↓ 下载'; dl.title = '通过浏览器会话下载后由 Hub 转发'; dl.onclick = () => fetchAttachment(q, a.name, false, dl); s.appendChild(dl);
       if (/\.(pdf|png|jpe?g|gif|webp|svg|txt|md|csv)$/i.test(a.name)) { const pv = document.createElement('button'); pv.type = 'button'; pv.className = 'dl'; pv.textContent = '预览'; pv.onclick = () => fetchAttachment(q, a.name, true, pv); s.appendChild(pv); }
@@ -1952,6 +2029,7 @@
   }
   function showOverview() {
     markSeen();
+    switchComposerDraft(selected, null);
     selected = null;
     localStorage.removeItem(LS.chat);
     document.body.classList.remove('show-tx');
@@ -1983,6 +2061,7 @@
     restoreTask = null;
     if (selected && !sameTask(selected, t)) markSeen();
     $('.col.tx').classList.remove('home');
+    if (!prevSelected || !sameTask(prevSelected, t)) switchComposerDraft(prevSelected, t);
     selected = t; localStorage.setItem(LS.chat, JSON.stringify(t)); document.body.classList.add('show-tx'); touchRecent(t); focusUnread.delete(focusKey(t)); renderAgentBar(); renderTasks();
     // Cached transcript renders immediately; the open round trip only refreshes it.
     const c = cacheGet(t); tx = { messages: c?.messages || [], hasMoreOlder: c?.hasMoreOlder ?? true, showing: true, url: c?.url || t.url || '', loading: false, stick: true, opening: true, unreadAfter: seenMap[chatKeyOf(t)] || '', below: 0 };
@@ -1996,6 +2075,7 @@
         // silent — toast and restore the previous selection.
         toast('打开「' + t.name + '」失败：hub 返回的是其它会话', 'error');
         if (prevSelected && !sameTask(prevSelected, t)) {
+          switchComposerDraft(t, prevSelected);
           selected = prevSelected; tx = prevTx; tx.opening = false;
           try { localStorage.setItem(LS.chat, JSON.stringify(prevSelected)); } catch {}
           renderTx(); renderAgentBar(); renderTasks(); schedulePoll();
@@ -2024,6 +2104,7 @@
       // selection + content and say what happened.
       toast('打开「' + t.name + '」失败：' + e.message, 'error');
       if (prevSelected && !sameTask(prevSelected, t)) {
+        switchComposerDraft(t, prevSelected);
         selected = prevSelected; tx = prevTx; tx.opening = false;
         try { localStorage.setItem(LS.chat, JSON.stringify(prevSelected)); } catch {}
         renderTx(); renderAgentBar(); renderTasks(); schedulePoll();
@@ -2066,6 +2147,7 @@
     }
     toast('打开「' + t.name + '」失败，请重试', 'error');
     if (prevSelected && !sameTask(prevSelected, t)) {
+      switchComposerDraft(t, prevSelected);
       selected = prevSelected; tx = prevTx; tx.opening = false;
       try { localStorage.setItem(LS.chat, JSON.stringify(prevSelected)); } catch {}
       renderTx(); renderAgentBar(); renderTasks(); schedulePoll();
@@ -2245,8 +2327,8 @@
     return name;
   };
   const addFiles = (list, fromPaste) => {
-    const caps = selected ? (status?.caps || {})[selected.site] : null;
-    if (caps && caps.upload === false) { toast('当前站点不支持附件上传', 'error'); return false; }
+    if (!selected) { toast('先选择会话再添加附件', 'error'); return false; }
+    if (!uploadAllowed(selected.site)) { toast('当前站点不支持附件上传', 'error'); return false; }
     let added = 0, total = pending.reduce((sum, f) => sum + f.size, 0);
     const rejected = [];
     for (const raw of list) {
@@ -2274,7 +2356,7 @@
     updateComposer();
   };
   outText.addEventListener('input', updateComposer);
-  $('#attachBtn').onclick = () => { const caps = selected ? (status?.caps || {})[selected.site] : null; if (caps && caps.upload === false) { toast('当前站点不支持附件上传', 'error'); return; } $('#fileInput').click(); };
+  $('#attachBtn').onclick = () => { if (!selected) { toast('先选择会话再添加附件', 'error'); return; } if (!uploadAllowed(selected.site)) { toast('当前站点不支持附件上传', 'error'); return; } $('#fileInput').click(); };
   $('#fileInput').onchange = () => { addFiles([...$('#fileInput').files]); $('#fileInput').value = ''; };
   // Ctrl+V with files/images on the clipboard queues them as attachments; plain-text paste is untouched.
   outText.addEventListener('paste', (ev) => {
@@ -2304,24 +2386,35 @@
     const t = $('#outText').value.trim(); if (sending || (!t && !pending.length) || !selected) return;
     const target = selected;
     const base = tx.messages[tx.messages.length - 1];
-    const files = pending; pending = []; renderPending(); files.forEach(dropThumb); outText.value = ''; outText.style.height = 'auto'; tx.stick = true; tx.below = 0;
+    const baseCount = tx.messages.length;
+    const files = pending;
+    // Caps may have arrived after the files were queued (or the site
+    // changed): never submit attachments to a site that forbids them,
+    // and keep them in this session's draft instead of dropping them.
+    if (files.length && !uploadAllowed(target.site)) { toast('当前站点不支持附件上传，附件仍保留在草稿中', 'error'); return; }
+    pending = []; renderPending(); files.forEach(dropThumb); outText.value = ''; outText.style.height = 'auto'; tx.stick = true; tx.below = 0;
+    draftStore.clear(target);
     sending = true; paintSending();
     try {
       if (!files.length) await api('POST', '/api/session/send', { ...target, text: t });
       else { const fd = new FormData(); fd.append('ref', JSON.stringify(target)); fd.append('text', t); for (const f of files) fd.append('file', f, f.name); toast('正在上传 ' + files.length + ' 个文件…'); await apiForm('/api/session/send', fd); }
       // Show our message right away; the page's copy replaces it on the next read. Poll until the reply lands.
-      awaiting.set(chatKeyOf(target), { text: t || files.map((f) => f.name).join(' '), at: Date.now(), steps: [], baseId: base?.id || null, baseCount: tx.messages.length, idleSince: null });
-      if (selected !== target) return;
+      awaiting.set(chatKeyOf(target), { text: t || files.map((f) => f.name).join(' '), at: Date.now(), steps: [], baseId: base?.id || null, baseCount, idleSince: null });
+      if (!selected || !sameTask(selected, target)) return;
       tx.messages.push({ id: 'local-' + Date.now(), role: 'user', text: t, time: '', date: '', local: true, attachments: files.map((f) => ({ name: f.name, kind: 'file' })) });
       tx.showing = true;
       renderTx();
       // Reflect the send on the page/status right away instead of waiting for the next poll tick.
       readTx(); loadStatus();
     } catch (e) {
-      toast('发送失败：' + e.message, 'error');
-      // Put the draft back (unless the user already typed something new) so a failed send loses nothing.
-      if (!outText.value) outText.value = t;
-      if (files.length) { pending = [...files, ...pending]; renderPending(); }
+      // Failure lands in the ORIGINAL session's draft (site + session
+      // id), merged ahead of anything typed since — never into the
+      // chat selected now, never overwriting its new input.
+      const backHere = !!selected && sameTask(selected, target);
+      if (backHere) saveComposerDraft(target);
+      draftStore.mergeFailed(target, t, files);
+      if (backHere) restoreComposerDraft(target);
+      toast('发送失败：' + e.message + (backHere ? '' : '（草稿已保存到「' + target.name + '」）'), 'error');
     } finally { sending = false; paintSending(); }
   };
   $('#sendBtn').onclick = send;

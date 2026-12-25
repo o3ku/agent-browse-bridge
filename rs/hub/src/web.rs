@@ -604,7 +604,8 @@ fn mcp_transcript(v: &Value, limit: usize) -> (String, Value) {
         if !atts.is_empty() { text = format!("{text} {}", atts.join(" ")).trim().to_string(); }
         if let Some(ap) = m.get("approval").filter(|a| !a.is_null()) {
             let opts: Vec<&str> = ap["options"].as_array().map(|a| a.iter().filter_map(|o| o.as_str()).collect()).unwrap_or_default();
-            text = format!("{text}\n[pending {} card messageId={} options: {}]", ap["kind"].as_str().unwrap_or("choice"), ap["messageId"].as_str().unwrap_or(""), opts.join(" | ")).trim().to_string();
+            let state = if ap["selected"].is_null() { "pending" } else { "selected" };
+            text = format!("{text}\n[{state} {} card messageId={} options: {}]", ap["kind"].as_str().unwrap_or("choice"), ap["messageId"].as_str().unwrap_or(""), opts.join(" | ")).trim().to_string();
         }
         lines.push(format!("[{role}{}] {}", if time.is_empty() { String::new() } else { format!(" {time}") }, mcp_truncate(&text, 2000)));
         let mut sm = (*m).clone();
@@ -708,10 +709,13 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
                     // an MCP caller may only have the option text).
                     let v = serde_json::to_value(deps.sessions.open(&r).await.map_err(|e| e.to_string())?).unwrap_or(Value::Null);
                     let msgs = v["messages"].as_array().cloned().unwrap_or_default();
-                    let card = msgs.iter().rev().find(|m| {
-                        m.get("approval").filter(|a| !a.is_null()).is_some_and(|ap|
-                            ap["options"].as_array().is_some_and(|o| o.iter().any(|x| x.as_str() == Some(option))))
-                    }).or_else(|| msgs.iter().rev().find(|m| m.get("approval").filter(|a| !a.is_null()).is_some()));
+                    // Same pending rule as ask/decide: last card only,
+                    // unselected. A selected history card is not pending.
+                    fn pending<'a>(m: &'a Value) -> Option<&'a Value> { m.get("approval").filter(|a| !a.is_null() && a["selected"].is_null()) }
+                    let last_card = msgs.iter().rev().find(|m| m.get("approval").is_some_and(|a| !a.is_null()));
+                    let card = last_card.filter(|m| pending(m).is_some_and(|ap|
+                        ap["options"].as_array().is_some_and(|o| o.iter().any(|x| x.as_str() == Some(option)))));
+                    let card = card.or_else(|| last_card.filter(|m| pending(m).is_some()));
                     if let Some(m) = card { mid = m["approval"]["messageId"].as_str().unwrap_or("").to_string(); }
                 }
                 if mid.is_empty() {
@@ -848,7 +852,10 @@ async fn status(deps: Arc<WebDeps>) -> Value {
     let (relay, current, activities) = tokio::join!(deps.browse.status(), deps.sessions.current(), deps.sessions.activities());
     let activity: Value = serde_json::to_value(&activities).unwrap_or_else(|_| json!({}));
     let blocked: Value = activities.iter().map(|(k, v)| (k.clone(), json!(v.blocked.clone().unwrap_or_default()))).collect::<serde_json::Map<String, Value>>().into();
-    let caps: Value = deps.hub.sites().iter().map(|s| { let c = deps.hub.adapter(s).map(|a| a.caps()).unwrap_or_default(); (s.clone(), json!({"create": c.create, "stop": c.stop, "rename": c.rename, "archive": c.archive, "unarchive": c.unarchive, "del": c.del})) }).collect::<serde_json::Map<String, Value>>().into();
+    // Serialize Caps whole: hand-picking fields dropped upload/download
+    // (issue #12 review), so the console's `caps.upload === false`
+    // checks saw undefined and every attachment entry stayed enabled.
+    let caps: Value = deps.hub.sites().iter().map(|s| { let c = deps.hub.adapter(s).map(|a| a.caps()).unwrap_or_default(); (s.clone(), serde_json::to_value(c).unwrap_or(Value::Null)) }).collect::<serde_json::Map<String, Value>>().into();
     let sites: Vec<Value> = deps.sites.lock().iter().map(|(s, t, b)| json!({"site": s, "tab": t, "browser": b})).collect();
     let current: Value = serde_json::to_value(&current).unwrap_or_else(|_| json!({}));
     let auth_required: Value = serde_json::to_value(deps.hub.auth_required()).unwrap_or_else(|_| json!({}));
@@ -1041,5 +1048,86 @@ mod tests {
         let body = Full::new(Bytes::from(vec![b'x'; 50]));
         assert_eq!(Limited::new(body, 100).collect().await.unwrap().to_bytes().len(), 50);
         assert_eq!(MAX_BODY, 100 * 1024 * 1024);
+    }
+
+    // Issue #12 review: /api/status must carry the WHOLE Caps
+    // (upload/download included) over real HTTP, and muse create
+    // must error explicitly without sending anything.
+    struct CapsFake { site: String, caps: crate::adapter::Caps }
+    #[async_trait::async_trait]
+    impl crate::adapter::SiteAdapter for CapsFake {
+        fn site(&self) -> &crate::types::SiteId { &self.site }
+        fn tab_id(&self) -> &str { "fake" }
+        async fn ensure_ready(&self) -> anyhow::Result<()> { Ok(()) }
+        async fn activity(&self) -> anyhow::Result<crate::types::Activity> { Ok(Default::default()) }
+        async fn recover(&self) -> anyhow::Result<()> { Ok(()) }
+        async fn current_task(&self) -> anyhow::Result<Option<crate::types::Task>> { Ok(None) }
+        async fn list_tasks(&self) -> anyhow::Result<Vec<crate::types::Task>> { Ok(vec![]) }
+        async fn open_task(&self, _t: &crate::types::Task) -> anyhow::Result<()> { Ok(()) }
+        async fn send(&self, _t: &str) -> anyhow::Result<Option<String>> { Ok(None) }
+        async fn read_state(&self, _u: &str, _b: Option<&crate::types::AskBoundary>, _s: Option<&str>)
+            -> anyhow::Result<crate::types::PageState> { Ok(Default::default()) }
+        async fn signature(&self) -> anyhow::Result<String> { Ok(String::new()) }
+        async fn read_transcript(&self) -> anyhow::Result<crate::types::Transcript> { Ok(Default::default()) }
+        async fn load_older(&self) -> anyhow::Result<bool> { Ok(false) }
+        async fn shows_task(&self, _t: &crate::types::Task) -> anyhow::Result<bool> { Ok(false) }
+        async fn download_attachment(&self, _t: &crate::types::Task, _n: &str)
+            -> anyhow::Result<crate::types::DownloadedFile> { anyhow::bail!("n/a") }
+        async fn upload_files(&self, _t: &crate::types::Task, _p: &[String]) -> anyhow::Result<()> { Ok(()) }
+        async fn decide(&self, _t: &crate::types::Task, _m: &str, _o: &str) -> anyhow::Result<String> { anyhow::bail!("n/a") }
+        async fn last_messages(&self, _n: usize) -> anyhow::Result<Vec<String>> { Ok(vec![]) }
+        fn caps(&self) -> crate::adapter::Caps { self.caps }
+    }
+
+    #[tokio::test]
+    async fn status_http_carries_full_caps_and_muse_create_errors() {
+        use crate::adapter::Caps;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bus = Arc::new(crate::hub::Bus::default());
+        let mut adapters: HashMap<String, Arc<dyn crate::adapter::SiteAdapter>> = HashMap::new();
+        adapters.insert("muse".into(), Arc::new(CapsFake { site: "muse".into(),
+            caps: Caps { del: true, ..Caps::default() } }));
+        adapters.insert("hark".into(), Arc::new(CapsFake { site: "hark".into(),
+            caps: Caps { create: true, rename: true, archive: true, del: true, upload: true, download: true, ..Caps::default() } }));
+        let hub = Hub::new(adapters, crate::types::TrackerOptions::default(), bus.clone());
+        let sessions = Sessions::with_prevent_sleep(hub.clone(), false);
+        let browse = Arc::new(crate::browse::Browse::new("http://127.0.0.1:1".into(), String::new(), None, false, Arc::new(|_| {})));
+        let ext = ext::ExtRegistry::new(Arc::new(|_| {}), Some(bus));
+        *browse.ext.lock() = Some(ext.clone());
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let deps = Arc::new(WebDeps {
+            cfg: Config::default(), cfg_path: PathBuf::from("config.yaml"), token: "test-token".into(),
+            hub, sessions, browse, started_at: std::time::Instant::now(),
+            public_dir: PathBuf::from("public"),
+            sites: Arc::new(Mutex::new(vec![("muse".into(), "muse".into(), None), ("hark".into(), "hark".into(), None)])),
+            reload_sites: Arc::new(|| {}), updater: crate::update::Updater::new(), ext,
+            port: Arc::new(Mutex::new(port)),
+        });
+        tokio::spawn(serve(deps, format!("127.0.0.1:{port}").parse().unwrap(), Arc::new(|_| {})));
+        let http = |req: String| async move {
+            for _ in 0..50 {
+                if let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    c.write_all(req.as_bytes()).await.unwrap();
+                    let mut out = String::new();
+                    tokio::time::timeout(std::time::Duration::from_secs(5), c.read_to_string(&mut out))
+                        .await.expect("http response").unwrap();
+                    return out;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("hub did not start on {port}");
+        };
+        let resp = http(format!("GET /api/status HTTP/1.1\r\nhost: x\r\nauthorization: Bearer test-token\r\nconnection: close\r\n\r\n")).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["caps"]["muse"], json!({"create": false, "stop": false, "rename": false,
+            "archive": false, "unarchive": false, "del": true, "upload": false, "download": false}), "{body}");
+        assert_eq!(body["caps"]["hark"], json!({"create": true, "stop": false, "rename": true,
+            "archive": true, "unarchive": false, "del": true, "upload": true, "download": true}), "{body}");
+        // muse create over HTTP: explicit error, nothing sent/created.
+        let payload = json!({"site": "muse", "name": "new chat please"}).to_string();
+        let resp = http(format!("POST /api/session/create HTTP/1.1\r\nhost: x\r\nauthorization: Bearer test-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}", payload.len())).await;
+        assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+        assert!(resp.contains("已关闭") && resp.contains("Main"), "{resp}");
     }
 }

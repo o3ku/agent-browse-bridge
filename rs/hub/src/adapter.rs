@@ -137,9 +137,16 @@ pub trait SiteAdapter: Send + Sync {
     async fn list_tasks(&self) -> Result<Vec<Task>>;
     /// Navigate the tab to the task (URL when known, else through the site's own navigation).
     async fn open_task(&self, task: &Task) -> Result<()>;
-    async fn send(&self, text: &str) -> Result<()>;
-    /// Counts and the text after `user_text` (what the tracker reads).
-    async fn read_state(&self, user_text: &str) -> Result<PageState>;
+    /// Send as the user. Returns the sent message's id in history-id
+    /// space when the site reports one (ask round delimitation);
+    /// `None` when unreported — the pre-send boundary still applies.
+    async fn send(&self, text: &str) -> Result<Option<String>>;
+    /// This ask round's reply state (what the tracker reads): only
+    /// messages after `boundary` (the pre-send history tail) count,
+    /// and nothing counts until this round's user message — by
+    /// `sent_id` when known, else first matching text after the
+    /// boundary — has appeared. `boundary: None` reads the baseline.
+    async fn read_state(&self, user_text: &str, boundary: Option<&AskBoundary>, sent_id: Option<&str>) -> Result<PageState>;
     async fn signature(&self) -> Result<String>;
 
     /// Everything a poll of the showing task needs, in ONE page round trip: current URL/thread name, the activity

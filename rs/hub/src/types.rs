@@ -60,13 +60,93 @@ pub enum ApprovalKind {
 #[derive(Debug, Clone, Default)]
 pub struct PageState {
     pub url: String,
+    /// The THIS-round user message is in history: after the ask boundary
+    /// (or matching the sent message id), never an older same-text one.
     pub saw_user: bool,
     pub after_user: String,
     pub len: usize,
     pub busy: bool,
+    /// Pending card of this round only (after the new user message,
+    /// unselected); a selected/history card never interrupts an ask.
     pub approval: Option<ApprovalRequest>,
     /// Transcript signature computed in the same eval (send confirmation used to pay a second eval for it).
     pub sig: String,
+    /// Last history message id + history length in this snapshot: the
+    /// boundary a following ask round is delimited by.
+    pub tail_id: Option<String>,
+    pub count: usize,
+}
+
+impl PageState {
+    pub fn boundary(&self) -> AskBoundary {
+        AskBoundary { tail_id: self.tail_id.clone(), count: self.count }
+    }
+}
+
+/// Pre-send history boundary for one ask round (issue #12 review):
+/// everything at or before `tail_id` is previous rounds, however
+/// identical its text. `count` disambiguates a duplicated tail id in
+/// an untruncated snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AskBoundary {
+    pub tail_id: Option<String>,
+    pub count: usize,
+}
+
+/// The pending card rule shared by ask and decide: the LAST card in
+/// scope, and only while unselected. An earlier unselected card behind
+/// a selected later one is not pending, and a selected card never is.
+pub fn pending_card<'a>(msgs: impl DoubleEndedIterator<Item = &'a TranscriptMessage>) -> Option<ApprovalRequest> {
+    msgs.rev().find_map(|m| m.approval.clone()).filter(|c| c.selected.is_none())
+}
+
+/// Reply state for one ask round, delimited by message identity, not
+/// text: only messages after `boundary` can be this round; within
+/// them the sent message id wins, else the first matching user
+/// message. Until that user message appears (history lagging behind
+/// the send), nothing accumulates — no reply text, no partial, no
+/// card — so a busy->idle flap over the old snapshot, or a timeout,
+/// can never return a previous round's reply. `boundary: None` is
+/// the pre-send baseline read itself (whole history in scope).
+pub fn state_after(
+    msgs: &[TranscriptMessage],
+    user_text: &str,
+    boundary: Option<&AskBoundary>,
+    sent_id: Option<&str>,
+) -> (bool, String, usize, Option<ApprovalRequest>) {
+    let start = match boundary {
+        None => 0,
+        Some(b) => match &b.tail_id {
+            // Empty baseline history: everything present is new.
+            None if b.count == 0 => 0,
+            None => msgs.len(),
+            Some(tail) => {
+                if b.count > 0 && b.count <= msgs.len() && &msgs[b.count - 1].id == tail {
+                    b.count
+                } else if let Some(p) = msgs.iter().rposition(|m| &m.id == tail) {
+                    p + 1
+                } else {
+                    // Boundary not in this snapshot (lagging/truncated
+                    // history): prove nothing rather than guess.
+                    msgs.len()
+                }
+            }
+        },
+    };
+    let slice = &msgs[start.min(msgs.len())..];
+    let needle = user_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let user_idx = sent_id
+        .and_then(|sid| slice.iter().position(|m| m.role == "user" && m.id == sid))
+        .or_else(|| slice.iter().position(|m| {
+            m.role == "user" && !needle.is_empty()
+                && m.text.split_whitespace().collect::<Vec<_>>().join(" ").contains(&needle)
+        }));
+    let Some(user_idx) = user_idx else { return (false, String::new(), 0, None) };
+    let rest: Vec<&TranscriptMessage> = slice[user_idx + 1..].iter().take_while(|r| r.role != "user").collect();
+    let after = rest.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ");
+    let len = slice[user_idx].text.len() + rest.iter().map(|r| r.text.len()).sum::<usize>();
+    let approval = pending_card(rest.iter().copied());
+    (true, direct_links(after.trim()), len, approval)
 }
 
 /// What each site instance is doing right now (Activity).
@@ -94,7 +174,7 @@ pub struct Attachment {
     pub thumb: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranscriptMessage {
     pub id: String,
     pub role: String,

@@ -9,9 +9,10 @@
 # What it does, in order (each step is skipped when already done, so it is safe to re-run):
 #   0. if an agent-bridge is already running, ask whether to stop it first (-Force: stop without asking)
 #   1. put the files in one place (default %LOCALAPPDATA%\agent-bridge; -Dir to choose)
-#   2. make sure browse.exe exists  (official installer: https://opencode.ai/browse/install.ps1)
-#   3. make sure the browse extension is connected in a Chrome-family browser (Edge/Chrome/Helium...),
-#      and the relay is up on 127.0.0.1:19988
+#   2. (extension driver, the default) point at the bundled extension/ folder; pairing is MANUAL:
+#      load it unpacked, fill the hub address in its options page, click Pair/Connect, then confirm
+#      in the hub console. An unpaired extension never auto-connects.
+#      (-Driver browse instead: make sure browse.exe + the Browse extension/relay are up)
 #   4. config.yaml (copy of config.yaml.example; token generated; console opened to finish setup)
 #   5. autostart at logon (AgentBridge.vbs in the Startup folder)
 #   6. start the hub now
@@ -19,8 +20,9 @@ param(
   [string]$Dir = (Join-Path $env:LOCALAPPDATA 'agent-bridge'),
   [string]$Version = '',
   [string]$Repo = $(if ($env:AGENT_BRIDGE_REPO) { $env:AGENT_BRIDGE_REPO } else { 'o3ku/agent-browse-bridge' }),
-  # browse (default) = Browse relay + the Chrome Web Store extension; extension = the hub's own MV3 extension
-  # (extension/ in the zip, load-unpacked; it auto-requests pairing, confirmed in the console). With `extension`, steps 2-3 are skipped.
+  # extension (default) = the hub's own MV3 extension (extension/ in the zip, load-unpacked; pairing is
+  # manual: options page -> fill hub address -> click Pair/Connect -> confirm in the console; an unpaired
+  # extension never auto-connects). browse = Browse relay + the Chrome Web Store extension.
   [ValidateSet('browse','extension')][string]$Driver = 'extension',
   [switch]$Uninstall,
   [switch]$NoStart,
@@ -154,8 +156,10 @@ if ($Driver -eq 'extension') {
   Say "1) unzip: the extension/ folder next to agent-bridge.exe"
   Say "2) Edge/Vivaldi: extensions page -> developer mode -> Load unpacked -> that folder"
   Say "3) config.yaml: driver: extension (nodes appear only after extension pairing is confirmed in the console)"
-  Say "4) the extension auto-connects and requests pairing: hub console main view top (or Settings -> 专用扩展),"
-  Say "   confirm the pending card (node name defaults to <product>-<COMPUTERNAME lowercase>, e.g. vivaldi-$($env:COMPUTERNAME.ToLower()))"
+  Say "4) MANUAL pairing (an unpaired extension never auto-connects): open the extension options page,"
+  Say "   fill in the hub address and click Pair/Connect (配对/连接), then confirm the pending card in the"
+  Say "   hub console main view top (or Settings -> 专用扩展); node name defaults to"
+  Say "   <product>-<COMPUTERNAME lowercase>, e.g. vivaldi-$($env:COMPUTERNAME.ToLower())"
   $browse = $null
 } else {
 # ---------------------------------------------------------------- 2. browse.exe
@@ -287,7 +291,7 @@ if ($wantOpen -and $NoStart) {
            else { "http://127.0.0.1:$port/#token=$escToken" }
   try {
     Start-Process $guide
-    if ($Driver -eq 'extension') { Say "opened the pairing guide: load extension/ unpacked, then confirm pairing there" }
+    if ($Driver -eq 'extension') { Say "opened the pairing guide: load extension/ unpacked, in its options page fill the hub address and click Pair/Connect, then confirm pairing in the console" }
     else { Say "opened the console" }
   } catch {
     Write-Host "  could not open the console page ($($_.Exception.Message)) - open the URL above by hand" -ForegroundColor Yellow

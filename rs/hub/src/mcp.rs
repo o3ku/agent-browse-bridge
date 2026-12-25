@@ -62,7 +62,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "create_task",
-            "description": "Create a new task: a muse side chat or a hark project. name/text is the FIRST MESSAGE sent into it (hark: empty sends a greeting; muse: first message required, empty is rejected). Returns the created task; the tab is left showing it.",
+            "description": "Create a new hark project (muse create is DISABLED until its semantics are confirmed — a muse call errors explicitly and sends nothing; create muse chats in the muse page). name/text is the FIRST MESSAGE sent into it (hark: empty sends a greeting). Returns the created task; the tab is left showing it.",
             "inputSchema": { "type": "object", "properties": {
                 "site": site_schema(),
                 "name": { "type": "string", "description": "First message text (same as text; name wins when both are given)." },

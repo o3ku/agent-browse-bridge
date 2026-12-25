@@ -254,7 +254,7 @@ impl SiteAdapter for MuseAdapter {
         Ok(())
     }
 
-    async fn send(&self, text: &str) -> Result<()> {
+    async fn send(&self, text: &str) -> Result<Option<String>> {
         if text.trim().is_empty() {
             bail!("muse: 附件发送方法未确认，暂不支持只发附件（文本发送走 chat.stream）");
         }
@@ -267,38 +267,29 @@ impl SiteAdapter for MuseAdapter {
         let v = self.api_write(req).await?;
         // chat.stream result is definitive (message_id); no composer
         // polling, and no retry that could double-send.
-        if v["messageId"].as_str().unwrap_or("").is_empty() {
+        let mid = v["messageId"].as_str().unwrap_or("");
+        if mid.is_empty() {
             bail!("muse: chat.stream 未返回 message_id，发送结果未知（不要重发，先看转录确认）");
         }
-        Ok(())
+        // History ids are hash_id(native id); report in that space.
+        Ok(Some(hash_id(mid)))
     }
 
-    async fn read_state(&self, user_text: &str) -> Result<PageState> {
+    async fn read_state(&self, user_text: &str, boundary: Option<&AskBoundary>, sent_id: Option<&str>) -> Result<PageState> {
         let (msgs, _) = self.history_messages().await?;
-        let needle = user_text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut saw_user = false;
-        let mut after = String::new();
-        let mut len = 0usize;
-        for (i, m) in msgs.iter().enumerate() {
-            if m.role == "user" && !needle.is_empty()
-                && m.text.split_whitespace().collect::<Vec<_>>().join(" ").contains(&needle) {
-                saw_user = true;
-                let rest: Vec<&str> = msgs[i + 1..].iter().take_while(|r| r.role != "user").map(|r| r.text.as_str()).collect();
-                len = m.text.len() + rest.iter().map(|t| t.len()).sum::<usize>();
-                after = rest.join(" ");
-            }
-        }
+        let (saw_user, after_user, len, approval) = state_after(&msgs, user_text, boundary, sent_id);
         let act = self.activity().await.unwrap_or_default();
-        let approval = msgs.iter().rev().find_map(|m| m.approval.clone());
         let sig = msgs.last().map(|m| format!("{}|{}|{}", msgs.len(), m.id, m.text.len())).unwrap_or_default();
         Ok(PageState {
             url: self.base().url().await.unwrap_or_default(),
             saw_user,
-            after_user: direct_links(after.trim()),
+            after_user,
             len,
             busy: act.busy,
             approval,
             sig,
+            tail_id: msgs.last().map(|m| m.id.clone()),
+            count: msgs.len(),
         })
     }
 
@@ -392,17 +383,12 @@ impl SiteAdapter for MuseAdapter {
             bail!("muse: 审批 decide 方法未确认，不能用 approve/deny；选择卡请传选项原文");
         }
         if !self.shows_task(task).await? { self.open_task(task).await?; }
-        // Validate against the pending card in THIS session: stale
-        // cards / repeat picks / invalid options error instead of
-        // sending stray text.
+        // Validate against the pending card in THIS session (same
+        // last-card-unselected rule ask uses): stale/selected cards,
+        // repeat picks and invalid options error instead of sending
+        // stray text.
         let (msgs, _) = self.history_messages().await?;
-        let card = msgs.iter().rev().find_map(|m| m.approval.clone()).filter(|c| c.selected.is_none());
-        match card {
-            Some(c) if !_message_id.is_empty() && c.message_id != _message_id => bail!("muse: 选择卡已过期（message_id 不匹配），刷新转录确认"),
-            Some(c) if !c.options.iter().any(|o| o == &label) => bail!("muse: 选项不在当前选择卡中：{label}"),
-            None => bail!("muse: 当前会话没有待处理的选择卡"),
-            _ => {}
-        }
+        validate_decide(&msgs, _message_id, &label)?;
         // Observed widget-option flow sends the option text via
         // chat.stream; do exactly that, addressed to this session.
         let mut req = json!({"op": "decide", "text": label});
@@ -426,25 +412,15 @@ impl SiteAdapter for MuseAdapter {
         // Only borrowed-connection-confirmed writes. rename/archive/
         // unarchive/stop methods are unobserved; caps off hides their
         // console entries instead of offering DOM-era buttons that fail.
-        Caps { create: true, del: true, ..Caps::default() }
+        // create is OFF too (issue #12 review): chat.stream without a
+        // session_id may land the first message on Main and cannot be
+        // recalled; until the create semantics are confirmed on a real
+        // account, no entry point may offer it.
+        Caps { del: true, ..Caps::default() }
     }
 
-    async fn create_task(&self, first_text: &str) -> Result<Task> {
-        if first_text.trim().is_empty() {
-            bail!("muse: 新建会话需要首条消息（空 side chat 的创建方法未确认，不猜）");
-        }
-        self.ensure_ready().await?;
-        let v = self.api_write(json!({"op": "create", "text": first_text.trim()})).await?;
-        let id = v["sessionId"].as_str().unwrap_or("").to_string();
-        if id.is_empty() { bail!("muse: 新建未返回 session_id，结果未知（先刷新列表确认，不要重发）"); }
-        let url = format!("https://muse.ai/thread/{id}");
-        // Leave the tab showing the new session; name from sessions.list
-        // once it appears (title may lag the first message).
-        let task = Task { id: id.clone(), name: id.clone(), kind: TaskKind::Side, url: Some(url) };
-        self.open_task(&task).await?;
-        let named = self.list_tasks().await.ok()
-            .and_then(|tasks| tasks.into_iter().find(|t| t.id == id));
-        Ok(named.unwrap_or(task))
+    async fn create_task(&self, _first_text: &str) -> Result<Task> {
+        bail!("muse: 新建会话已关闭（新建语义未确认，无 session_id 发送可能误发到 Main chat 且不可撤回）；请在 muse 页面新建")
     }
 
     async fn rename_task(&self, _task: &Task, _name: &str) -> Result<()> {
@@ -479,6 +455,21 @@ impl SiteAdapter for MuseAdapter {
             self.sync_page_async(HOME.into());
         }
         Ok(())
+    }
+}
+
+/// Decide validation against the session's pending card — the same
+/// pending_card rule ask's read_state applies to this round, so a
+/// card ask reports is exactly a card decide accepts (and a selected
+/// history card is neither).
+fn validate_decide(msgs: &[TranscriptMessage], message_id: &str, label: &str) -> Result<()> {
+    match pending_card(msgs.iter()) {
+        Some(c) if !message_id.is_empty() && c.message_id != message_id => {
+            bail!("muse: 选择卡已过期（message_id 不匹配），刷新转录确认")
+        }
+        Some(c) if !c.options.iter().any(|o| o == label) => bail!("muse: 选项不在当前选择卡中：{label}"),
+        None => bail!("muse: 当前会话没有待处理的选择卡"),
+        _ => Ok(()),
     }
 }
 
@@ -558,5 +549,45 @@ mod tests {
     fn open_side_without_id_errors() {
         let t = Task { id: "Deploy".into(), name: "Deploy".into(), kind: TaskKind::Side, url: None };
         assert!(normalize_open(&t).is_err());
+    }
+
+    fn card_msg(id: &str, selected: Option<&str>) -> TranscriptMessage {
+        TranscriptMessage { id: id.into(), role: "assistant".into(), text: "选哪个？".into(),
+            approval: Some(ApprovalRequest { kind: ApprovalKind::Choice, message_id: id.into(),
+                summary: "选哪个？".into(), options: vec!["方案 A".into(), "方案 B".into()],
+                selected: selected.map(String::from), yes_option: "方案 A".into(), no_option: "方案 B".into() }),
+            ..Default::default() }
+    }
+    #[test]
+    fn decide_uses_same_pending_card_rule_as_ask() {
+        // Selected history card: not pending for decide either.
+        let old = vec![card_msg("past", Some("方案 A"))];
+        assert!(validate_decide(&old, "past", "方案 A").is_err());
+        // New unselected card after the selected one: pending.
+        let new = vec![card_msg("past", Some("方案 A")), card_msg("new", None)];
+        assert!(validate_decide(&new, "new", "方案 B").is_ok());
+        // Stale id / invalid option still rejected.
+        assert!(validate_decide(&new, "past", "方案 B").is_err());
+        assert!(validate_decide(&new, "new", "方案 C").is_err());
+        // Earlier unselected behind a selected later card: not pending.
+        let buried = vec![card_msg("early", None), card_msg("late", Some("方案 A"))];
+        assert!(validate_decide(&buried, "early", "方案 A").is_err());
+    }
+    #[tokio::test]
+    async fn muse_create_cap_off_and_create_task_errors() {
+        let dir = std::env::temp_dir().join(format!("ab-muse-caps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = AdapterContext {
+            browse: Arc::new(crate::browse::Browse::new("http://127.0.0.1:1".into(), String::new(), None, false, Arc::new(|_| {}))),
+            pages: crate::pages::Pages::load(&dir).unwrap(),
+            group: "g".into(), browser: None, site: "muse".into(), tab_id: "muse".into(),
+            log: Arc::new(|_| {}),
+        };
+        let a = MuseAdapter::new(ctx);
+        let caps = a.caps();
+        assert!(!caps.create && !caps.upload && !caps.download && caps.del, "{caps:?}");
+        let err = a.create_task("new chat please").await.unwrap_err().to_string();
+        assert!(err.contains("已关闭") && err.contains("Main"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

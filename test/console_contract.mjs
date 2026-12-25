@@ -161,14 +161,285 @@ ok(sess.includes('frequent_switching_never_crosses_content')
   ok(!html.includes('e.textContent = t.error'), 'no full error paragraph in sidebar');
 }
 
-// Issue #12 regressions.
-const museRs = read('rs/hub/src/muse.rs'), extRs = read('rs/hub/src/ext.rs'), install = read('install.ps1');
-ok(!museRs.includes('*self.history_limit.lock() = (*self.history_limit.lock()'), 'load_older single guard (no self-lock)');
-ok(!extRs.includes('last_urls.lock().remove(&old) { self.last_urls.lock()'), 'rename single guard (no self-lock)');
-ok(web.includes('deps.sessions.send(&r, &text, files).await') && !web.includes('tokio::spawn(async move { let _ = d.sessions.send'), 'console send awaits submission');
-ok(sess.includes('let baseline = a.read_state') && hubRs.includes('s.after_user != baseline'), 'ask baseline guards stale reply');
-ok(!sess.includes('if timed_out { String::new() }'), 'ask timeout keeps partial');
-ok(!html.includes("void doCreate(site, '');") || html.includes('需要用首条消息开启新会话'), 'create asks first message');
-ok(html.includes('caps.upload === false'), 'attach disabled when caps.upload false');
-ok(install.includes("$Driver = 'extension'"), 'installer defaults to extension driver');
+// Issue #12 review regressions — behaviour, not source strings:
+// extract the actual console functions and run them against stubs
+// (the Rust side covers ask baseline/cards/caps-HTTP/rename/older/
+// concurrent-switch in cargo test).
+{
+  const extract = (re, label) => {
+    const m = html.match(re);
+    ok(!!m, label);
+    return m[1];
+  };
+  const status = { caps: {
+    'muse@node': { create: false, stop: false, rename: false, archive: false, unarchive: false, del: true, upload: false, download: false },
+    'hark@node': { create: true, stop: false, rename: true, archive: true, unarchive: false, del: true, upload: true, download: true },
+  } };
+  const helpersCode = [
+    extract(/(const urlIdOf = [^\n]+)/, 'urlIdOf present'),
+    extract(/(const idOfTask = [^\n]+)/, 'idOfTask present'),
+    extract(/(const sameTask = [^\n]+)/, 'sameTask present'),
+    extract(/\/\/ \[caps-helpers\][\s\S]*?\n([\s\S]*?)\n  \/\/ \[\/caps-helpers\]/, 'caps helpers present'),
+    extract(/\/\/ \[draft-store\][\s\S]*?\n([\s\S]*?)\n  \/\/ \[\/draft-store\]/, 'draft store present'),
+  ].join('\n');
+  const H = new Function('status', helpersCode +
+    '; return { capsOf, uploadAllowed, downloadAllowed, createAllowed, idOfTask, sameTask, createDraftStore };')(status);
+  // Caps gates: known-false closes every entry, known-true opens it.
+  ok(H.uploadAllowed('muse@node') === false && H.downloadAllowed('muse@node') === false
+    && H.createAllowed('muse@node') === false, 'muse caps close upload/download/create entries');
+  ok(H.uploadAllowed('hark@node') === true && H.downloadAllowed('hark@node') === true
+    && H.createAllowed('hark@node') === true, 'hark caps open upload/download/create entries');
+
+  const A = { site: 'muse@node', name: 'Alpha', id: 'aaa', url: 'https://muse.ai/thread/aaa' };
+  const B = { site: 'muse@node', name: 'Beta', id: 'bbb', url: 'https://muse.ai/thread/bbb' };
+  const fileA = { name: 'A.txt', size: 3, type: 'text/plain' };
+  const fileB = { name: 'B.txt', size: 3, type: 'text/plain' };
+
+  // Draft store: failure merge is per site+session id, preserves
+  // newer input, and never touches another session's draft.
+  {
+    const store = H.createDraftStore(H.sameTask, H.idOfTask);
+    store.save(B, 'B new input', [fileB]);
+    store.mergeFailed(A, 'A draft', [fileA]);
+    ok(store.peek(B).text === 'B new input' && store.peek(B).files[0] === fileB,
+      'failed A draft does not pollute B draft');
+    ok(store.peek(A).text === 'A draft' && store.peek(A).files[0] === fileA,
+      'failed A draft saved under A site+id');
+    store.save(A, 'A newer input', []);
+    store.mergeFailed(A, 'A failed text', [fileA]);
+    ok(store.peek(A).text === 'A failed text\nA newer input',
+      'mergeFailed keeps newer input after the failed text');
+    const noId = { site: 'hark@node', name: 'Old name' };
+    store.save(noId, 'draft', []);
+    store.rename(noId, 'New name');
+    ok(store.peek({ site: 'hark@node', name: 'New name' }).text === 'draft',
+      'draft follows a rename when no id is known');
+  }
+
+  // Actual send(): A with attachment, switch to B while in flight,
+  // A fails — B composer/draft untouched, A draft restored on return.
+  const composerHelpers = extract(
+    /(function saveComposerDraft[\s\S]*?function switchComposerDraft\(from, to\) \{[\s\S]*?\n  \})/,
+    'composer draft helpers present');
+  const sendCode = extract(/(const send = async \(\) => \{[\s\S]*?\n  \};)\n  \$\('#sendBtn'\)\.onclick = send;/,
+    'send function present');
+  const makeSendEnv = (over = {}) => {
+    const draftStore = H.createDraftStore(H.sameTask, H.idOfTask);
+    const env = {
+      $: () => env.outText,
+      outText: { value: '', style: {} },
+      pending: [], selected: A,
+      tx: { messages: [{ id: 'm0', role: 'assistant', text: 'old' }], stick: false, below: 0 },
+      sending: false, draftStore,
+      sameTask: H.sameTask, uploadAllowed: H.uploadAllowed,
+      renderPending() {}, updateComposer() {}, dropThumb() {}, paintSending() {},
+      renderTx() {}, readTx() {}, loadStatus() {},
+      toast: (...a) => env.toasts.push(a), toasts: [],
+      awaiting: new Map(), chatKeyOf: (t) => `web:${t.site}:${t.name}`,
+      api: async () => ({}), apiForm: async () => ({}),
+      FormData: class { append(k, v) { (this.parts ??= []).push([k, v]); } },
+      ...over,
+    };
+    const fns = new Function('env',
+      `with (env) { ${composerHelpers}\n${sendCode}\nreturn { send, saveComposerDraft, restoreComposerDraft, switchComposerDraft }; }`)(env);
+    return { env, ...fns };
+  };
+  {
+    status.caps['muse@node'] = { ...status.caps['muse@node'], upload: true };
+    let rejectSend;
+    const { env, send, switchComposerDraft } = makeSendEnv({
+      apiForm: () => new Promise((_, rej) => { rejectSend = rej; }),
+    });
+    env.draftStore.save(B, 'B draft', [fileB]);
+    env.outText.value = 'A draft'; env.pending = [fileA];
+    const inFlight = send();
+    // Switch to B while A's send is in flight; type new input there.
+    env.selected = B; switchComposerDraft(A, B);
+    env.tx = { messages: [], stick: false, below: 0 };
+    env.outText.value = 'B new input';
+    rejectSend(new Error('boom'));
+    await inFlight;
+    ok(env.selected === B && env.outText.value === 'B new input'
+      && env.pending.length === 1 && env.pending[0] === fileB,
+      'send failure after switching does not pollute B composer');
+    ok(env.draftStore.peek(A).text === 'A draft' && env.draftStore.peek(A).files[0] === fileA,
+      'failed draft saved to original session A');
+    ok(env.toasts.some(([m]) => m.includes('草稿已保存到「Alpha」')), 'failure toast names the draft session');
+    // Returning to A restores exactly its failed draft; B's survives.
+    env.selected = A; switchComposerDraft(B, A);
+    ok(env.outText.value === 'A draft' && env.pending[0] === fileA, 'returning to A restores failed draft');
+    ok(env.draftStore.peek(B).text === 'B new input' && env.draftStore.peek(B).files[0] === fileB,
+      'B draft preserved across the round trip');
+  }
+  {
+    // Failure while still on A, with newer input typed in flight:
+    // both survive, failed first, nothing overwritten.
+    let rejectSend;
+    const { env, send } = makeSendEnv({
+      apiForm: () => new Promise((_, rej) => { rejectSend = rej; }),
+    });
+    env.outText.value = 'A draft'; env.pending = [fileA];
+    const inFlight = send();
+    env.outText.value = 'newer input'; env.pending = [fileB];
+    rejectSend(new Error('boom'));
+    await inFlight;
+    ok(env.outText.value === 'A draft\nnewer input', 'same-session failure merges ahead of newer input');
+    ok(env.pending.length === 2 && env.pending[0] === fileA && env.pending[1] === fileB,
+      'same-session failure keeps failed + newer attachments');
+  }
+  {
+    // Attachments queued before caps arrived: send refuses, draft kept.
+    status.caps['muse@node'] = { ...status.caps['muse@node'], upload: false };
+    let calls = 0;
+    const { env, send } = makeSendEnv({
+      api: async () => { calls += 1; }, apiForm: async () => { calls += 1; },
+    });
+    env.outText.value = 'hi'; env.pending = [fileA];
+    await send();
+    ok(calls === 0 && env.outText.value === 'hi' && env.pending[0] === fileA,
+      'send with attachments to upload=false site sends nothing, keeps draft');
+  }
+  {
+    // Success after switching: local message must not land in B.
+    let resolveSend;
+    const { env, send } = makeSendEnv({
+      api: () => new Promise((res) => { resolveSend = res; }),
+    });
+    env.outText.value = 'hello A'; env.pending = [];
+    const inFlight = send();
+    env.selected = B;
+    env.tx = { messages: [], stick: false, below: 0 };
+    resolveSend({});
+    await inFlight;
+    ok(env.tx.messages.length === 0, 'successful A send does not push local message into B');
+    ok(env.awaiting.get('web:muse@node:Alpha')?.baseCount === 1,
+      'awaiting baseline captured from A at send start');
+  }
+
+  // Attachment entries: file picker, paste, drop — all gated by caps.
+  {
+    const addFilesCode = extract(/(const pasteName = [\s\S]*?const addFiles = [\s\S]*?\n  \};)\n  const outText/,
+      'addFiles present');
+    const pasteCode = extract(/(outText\.addEventListener\('paste', [\s\S]*?\n  \}\);)/, 'paste handler present');
+    const dropCode = extract(/(const dragHasFiles = [^\n]+\n[\s\S]*?txCol\.addEventListener\('drop', [\s\S]*?\n  \}\);)/,
+      'drop handler present');
+    const attachCode = extract(/(\$\('#attachBtn'\)\.onclick = [^\n]+)/, 'attach button handler present');
+    const makeAttachEnv = (selected) => {
+      const handlers = {};
+      const env = {
+        selected, pending: [], toasts: [],
+        uploadAllowed: H.uploadAllowed,
+        toast: (...a) => env.toasts.push(a),
+        renderPending() {}, updateComposer() {},
+        fmtSize: (n) => n + ' B',
+        MAX_FILE_BYTES: 32 * 1024 * 1024, MAX_TOTAL_BYTES: 64 * 1024 * 1024,
+        outText: { addEventListener: (ev, fn) => { handlers[ev] = fn; }, focus() {} },
+        txCol: { addEventListener: (ev, fn) => { handlers['tx:' + ev] = fn; } },
+        composerEl: { classList: { add() {}, remove() {} } },
+        fileInputClicks: 0,
+        $: (sel) => sel === '#fileInput'
+          ? { click: () => { env.fileInputClicks += 1; } }
+          : env.attachBtn,
+        attachBtn: {},
+      };
+      const fns = new Function('env',
+        `with (env) { ${addFilesCode}\n${pasteCode}\n${dropCode}\n${attachCode}\nreturn { addFiles }; }`)(env);
+      return { env, handlers, ...fns };
+    };
+    const HK = { site: 'hark@node', name: 'Proj', id: 'ppp' };
+    // muse upload=false: picker never opens, paste/drop queue nothing.
+    {
+      const { env, handlers, addFiles } = makeAttachEnv(A);
+      env.attachBtn.onclick();
+      ok(env.fileInputClicks === 0, 'attach button does not open picker when upload=false');
+      ok(addFiles([fileA]) === false && env.pending.length === 0, 'file select queues nothing when upload=false');
+      handlers.paste({ clipboardData: { files: [fileA], items: [] }, preventDefault() {} });
+      ok(env.pending.length === 0, 'paste queues nothing when upload=false');
+      handlers['tx:drop']({ dataTransfer: { types: ['Files'], files: [fileA] }, preventDefault() {} });
+      ok(env.pending.length === 0, 'drop queues nothing when upload=false');
+    }
+    // hark upload=true: every entry queues.
+    {
+      const { env, handlers, addFiles } = makeAttachEnv(HK);
+      env.attachBtn.onclick();
+      ok(env.fileInputClicks === 1, 'attach button opens picker when upload=true');
+      ok(addFiles([fileA]) === 1 && env.pending.length === 1, 'file select queues when upload=true');
+      handlers.paste({ clipboardData: { files: [fileB], items: [] }, preventDefault() {} });
+      ok(env.pending.length === 2, 'paste queues when upload=true');
+      handlers['tx:drop']({ dataTransfer: { types: ['Files'], files: [{ name: 'C.txt', size: 1, type: 'text/plain' }] }, preventDefault() {} });
+      ok(env.pending.length === 3, 'drop queues when upload=true');
+    }
+  }
+
+  // Download/preview entries follow caps.download.
+  {
+    const renderCode = extract(/(function renderAttachment\(a\) \{[\s\S]*?\n  \})\n  \/\/ The API needs the bearer/,
+      'renderAttachment present');
+    const el = () => ({
+      children: [], style: {}, dataset: {},
+      appendChild(c) { this.children.push(c); return c; },
+      append(...cs) { this.children.push(...cs); },
+    });
+    const render = (selected, att) => new Function('env',
+      `with (env) { ${renderCode}\nreturn renderAttachment; }`)({
+      selected, downloadAllowed: H.downloadAllowed,
+      document: { createElement: () => el() },
+      fetchAttachment() {}, openLightbox() {},
+    })(att);
+    const texts = (box) => box.children.map((c) => c.textContent || '');
+    const museBox = render(A, { name: 'a.pdf', kind: 'file' });
+    ok(!texts(museBox).some((t) => t.includes('下载') || t.includes('预览')),
+      'no download/preview entry when download=false');
+    const harkBox = render({ site: 'hark@node', name: 'Proj', id: 'ppp' }, { name: 'a.pdf', kind: 'file' });
+    ok(texts(harkBox).some((t) => t.includes('下载')) && texts(harkBox).some((t) => t.includes('预览')),
+      'download/preview entries present when download=true');
+  }
+
+  // Create entry: muse closed with explicit error, hark opens dialog.
+  {
+    const createCode = extract(/(async function createTask\(site\) \{[\s\S]*?\n  \})\n  async function doCreate/,
+      'createTask present');
+    const run = async (site) => {
+      const env = {
+        createAllowed: H.createAllowed,
+        familyOf: (k) => String(k).split('@')[0],
+        toasts: [], dialogs: 0,
+        toast: (...a) => env.toasts.push(a),
+        dialog: () => { env.dialogs += 1; },
+        doCreate: async () => {},
+      };
+      await new Function('env', `with (env) { ${createCode}\nreturn createTask; }`)(env)(site);
+      return env;
+    };
+    const muse = await run('muse@node');
+    ok(muse.dialogs === 0 && muse.toasts.some(([m]) => m.includes('已关闭') && m.includes('Main')),
+      'muse create entry errors explicitly, no dialog');
+    const hark = await run('hark@node');
+    ok(hark.dialogs === 1, 'hark create entry opens first-message dialog');
+  }
+
+  // muse api.js create: closed before any gateway call.
+  {
+    const museApi = read('page/muse/api.js');
+    let gatewayCalls = 0;
+    const win = { __hatchEarlyGatewayRuntimeState: { activeRuntime: {
+      getSnapshot: () => ({ isConnected: true,
+        sendRequest: async () => { gatewayCalls += 1; return {}; }, onEvent() {} }),
+    } } };
+    const out = JSON.parse(await new Function('window', 'localStorage', 'location', 'document',
+      'return ' + museApi.replace('{{=req}}', JSON.stringify({ op: 'create', text: 'new chat' })))(
+      win, { getItem: () => null, setItem() {} }, { href: 'https://muse.ai/' }, { readyState: 'complete' }));
+    ok(out.error?.includes('已关闭') && gatewayCalls === 0,
+      'muse api create errors with zero gateway calls (nothing sent to Main)');
+  }
+
+  // Installer copy is the behaviour here (no pwsh in CI linux):
+  // manual pairing, default extension driver.
+  const install = read('install.ps1');
+  ok(install.includes("$Driver = 'extension'"), 'installer defaults to extension driver');
+  ok(install.includes('MANUAL pairing') && install.includes('Pair/Connect')
+    && !install.includes('auto-connects and requests pairing'),
+    'installer instructs manual pairing');
+  ok(web.includes('deps.sessions.send(&r, &text, files).await'), 'console send awaits submission');
+}
 console.log(`console-contract: ${n} checks passed`);

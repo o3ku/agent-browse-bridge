@@ -472,8 +472,11 @@
       return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
     });
   };
-  // chat.stream: the one confirmed send method. sessionId null = create
-  // (no session_id param; caller verifies it did not land on Main).
+  // chat.stream: the one confirmed send method, always addressed to
+  // an explicit session_id by the callers below. There is no create
+  // path: streaming without a session_id may land on Main and cannot
+  // be recalled (issue #12 review), so create is closed until its
+  // semantics are confirmed on a real account.
   const stream = async (text, sessionId) => {
     const ctx = loadCtx();
     const params = { message: text };
@@ -615,16 +618,9 @@
         const sessionId = req.sessionId || await primarySessionId();
         return JSON.stringify(await stream(text, sessionId));
       }
-      case 'create': {
-        const text = str(req.text);
-        if (!text.trim()) throw new Error('muse api: 新建会话需要首条消息（空 side chat 的创建方法未确认，不猜）');
-        const primaryId = await primarySessionId();
-        const r = await stream(text, null);
-        if (!r.sessionId || r.sessionId === primaryId || !r.isThread) {
-          throw new Error(`muse api: chat.stream 无 session_id 没有创建 side chat（落到 session=${r.sessionId || '?'} is_thread=${r.isThread}，消息可能已发到 Main chat）；新建方法待探针确认`);
-        }
-        return JSON.stringify(r);
-      }
+      case 'create':
+        // Closed before any gateway call: nothing is sent anywhere.
+        throw new Error('muse api: 新建会话已关闭（新建语义未确认，无 session_id 发送可能误发到 Main chat 且不可撤回）；请在 muse 页面新建');
       case 'decide': {
         // Observed widget-option flow: chat.stream with the option text
         // (+ widgets.state.set for widget state). Without widget ids we

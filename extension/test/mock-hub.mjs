@@ -3717,7 +3717,7 @@ await test('hark api script: list/send/history shapes via fake fetch, errors sur
 });
 
 
-await test('muse api script: borrowed-connection list/history/send/create/decide/delete, ctx capture', async () => {
+await test('muse api script: borrowed-connection list/history/send/decide/delete, create closed, ctx capture', async () => {
   const code = readFileSync(new URL('../../page/muse/api.js', import.meta.url), 'utf8');
   const calls = [];
   const events = {};
@@ -3836,17 +3836,15 @@ await test('muse api script: borrowed-connection list/history/send/create/decide
     : { channel: 'web', is_thread: false, message_id: 'mm1', session_id: 'main-1' });
   assert.equal(sendMain.sessionId, 'main-1');
   assert.equal(calls[1][1].session_id, 'main-1');
-  // Create: chat.stream without session_id; landing on Main errors.
-  const created = await run({ op: 'create', text: 'new chat please' }, (name) => name === 'sessions.list'
-    ? { sessions: [{ session_id: 'main-1', is_primary: true, is_thread: false }] }
-    : { channel: 'web', is_thread: true, message_id: 'cm1', session_id: 's-new' });
-  assert.equal(created.sessionId, 's-new');
-  const createMain = await run({ op: 'create', text: 'oops' }, (name) => name === 'sessions.list'
-    ? { sessions: [{ session_id: 'main-1', is_primary: true, is_thread: false }] }
-    : { channel: 'web', is_thread: false, message_id: 'cm2', session_id: 'main-1' });
-  assert.ok(createMain.error.includes('没有创建 side chat'), createMain.error);
+  // Create is CLOSED (issue #12 review): error before any gateway
+  // call, so no chat.stream can land on Main unrecallably.
+  calls.length = 0;
+  const created = await run({ op: 'create', text: 'new chat please' }, () => ({}));
+  assert.ok(created.error.includes('已关闭') && created.error.includes('Main'), created.error);
+  assert.equal(calls.length, 0, 'create must not call the gateway at all');
   const createEmpty = await run({ op: 'create', text: '  ' }, () => ({}));
-  assert.ok(createEmpty.error.includes('首条消息'), createEmpty.error);
+  assert.ok(createEmpty.error.includes('已关闭'), createEmpty.error);
+  assert.equal(calls.length, 0);
   // Decide sends the option text via chat.stream.
   calls.length = 0;
   const decided = await run({ op: 'decide', text: 'Option B', sessionId: 's1' },

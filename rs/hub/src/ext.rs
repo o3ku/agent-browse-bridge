@@ -1147,7 +1147,7 @@ impl ExtRegistry {
         // All bound browsers (startup/ensure_relay semantics).
         let browsers = self.browsers();
         if browsers.is_empty() {
-            return Err(anyhow!("暂无已配对节点：在浏览器里加载 extension/ 后它会自动请求配对，在 hub 控制台确认即可（节点只能由扩展发起、hub 确认产生）"));
+            return Err(anyhow!("暂无已配对节点：在浏览器里加载 extension/，在扩展选项页填 hub 地址并手动点「配对/连接」，再在 hub 控制台确认（未配对扩展不会自动连接；节点只能由扩展发起、hub 确认产生）"));
         }
         let t0 = Instant::now();
         for b in &browsers {
@@ -1165,7 +1165,7 @@ impl ExtRegistry {
                 return Ok(());
             }
             if t0.elapsed() >= timeout {
-                return Err(anyhow!("专用扩展未连接（{browser}）：在浏览器里加载 extension/（load-unpacked）后它会自动请求配对，在 hub 控制台主界面顶部确认（或「设置 → 专用扩展」），节点名填 {browser}"));
+                return Err(anyhow!("专用扩展未连接（{browser}）：在浏览器里加载 extension/（load-unpacked），在扩展选项页填 hub 地址并手动点「配对/连接」，再在 hub 控制台主界面顶部确认（或「设置 → 专用扩展」），节点名填 {browser}"));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -2841,7 +2841,7 @@ mod ws_tests {
     async fn wait_connected_and_unbound_configs() {
         let (reg, _g) = registry(Duration::from_secs(3600));
         let e = reg.wait_connected(Duration::from_millis(300)).await.err().unwrap();
-        assert!(e.to_string().contains("edge-x") && e.to_string().contains("自动请求配对"), "{e}");
+        assert!(e.to_string().contains("edge-x") && e.to_string().contains("手动点「配对/连接」"), "{e}");
         assert!(!reg.connected(), "a bound browser that is not connected is not 'connected'");
         // No binding at all: a config problem, said so, not "connected".
         let dir = std::env::temp_dir().join(format!("ab-ext-test-unbound-{}", std::process::id()));
@@ -3016,8 +3016,18 @@ mod ws_tests {
         let tok = reg.create_token("edge-x").unwrap();
         reg.bind_token_in_memory(&tok.id, "edge-x");
         reg.persist().unwrap();
+        // Pre-existing claim memory (issue #12 review): rename must
+        // move it under the new node name without self-deadlocking.
+        reg.last_urls.lock().insert("edge-x".into(), [
+            ("muse".to_string(), "https://muse.ai/thread/aaa".to_string()),
+            ("hark".to_string(), "https://hark.com/project/bbb".to_string()),
+        ].into_iter().collect());
         let addr = spawn_hub(reg.clone()).await;
-        let r = reg.rename_node("edge-x", "node-b").await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(2), reg.rename_node("edge-x", "node-b"))
+            .await.expect("rename with non-empty last_urls must not deadlock").unwrap();
+        assert!(reg.last_urls.lock().get("edge-x").is_none(), "old node claim memory moved");
+        assert_eq!(reg.last_urls.lock()["node-b"]["muse"], "https://muse.ai/thread/aaa");
+        assert_eq!(reg.last_urls.lock()["node-b"]["hark"], "https://hark.com/project/bbb");
         assert_eq!(r["browser"], "node-b"); assert_eq!(r["restartNeeded"], false);
         let yaml = std::fs::read_to_string(&path).unwrap();
         assert!(yaml.contains("muse@node-b") && yaml.contains("hark@node-b"), "{yaml}");

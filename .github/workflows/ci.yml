@@ -39,6 +39,14 @@ jobs:
       - name: Console basic-flow contract tests
         run: node test/console_contract.mjs
 
+      # Installer must at least parse under Windows PowerShell 5.1 syntax.
+      - name: install.ps1 syntax
+        shell: powershell
+        run: |
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$null, [ref]$errs)
+          if ($errs -and $errs.Count) { $errs | ForEach-Object { Write-Host $_.Message }; exit 1 }
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc

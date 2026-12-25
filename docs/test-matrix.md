@@ -17,17 +17,17 @@ Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-
 | 插件版本更新提示（stale banner） | ⚠️ 契约 | console_contract | 真机刷新扩展后 banner 消失 |
 | 站点列表（只显示配对节点/无删除站点） | ✅ | console_contract；Rust ghost_* | — |
 | 会话列表（缓存/刷新/改名同步/排序） | ⚠️ 契约+逻辑审查 | console_contract | 真实 muse/hark 列表 DOM |
-| 添加会话（create） | ⚠️ 契约 | console_contract 端点接线 | 页面真实新建流程 |
+| 添加会话（create） | ✅ hark 契约；muse 已关闭 | console_contract 入口守卫行为 + Rust HTTP create 报错 + mock-hub create 零网关调用 | hark 页面真实新建流程 |
 | 删除/归档/重命名会话 | ⚠️ 契约 | console_contract 端点接线 | 页面真实菜单操作 |
 | 会话切换/选中/▶ 页面当前 | ⚠️ 契约+mock navigate | console_contract；mock SPA navigate | 真机切换速度/落地 |
-| 发送消息（文本/附件/目标锁定/失败回填） | ⚠️ 契约 | console_contract | 页面 composer 真实发送 |
-| 读取消息（增量/迟到结果隔离/等待回复判定） | ⚠️ 契约 | console_contract | 真实转录 DOM 变化 |
+| 发送消息（文本/附件/目标锁定/失败回填原会话草稿） | ✅ 行为 | console_contract 实际 send 函数 + 延迟拒绝 apiForm（切 B 后失败不污染 B、新输入不被覆盖）；Rust ask 基线划界 | 页面 composer 真实发送 |
+| 读取消息（增量/迟到结果隔离/等待回复判定） | ✅ 行为 | Rust ask：同文问题/同文回复/历史滞后/基线失败/旧已选卡/新卡 awaiting/sent_id；console_contract | 真实转录 DOM 变化 |
 | 断开/重连（drop 退避、superseded、paused、stop） | ✅ | mock-hub drop/supersede/paused/disconnect | SW 休眠真机时序 |
 | 设置保存/重启（校验/端口/忙碌守卫） | ⚠️ 契约 | console_contract；Rust config_* | 真机重启恢复 |
 | 协议帧（hello/welcome/ping/超大帧/未知方法） | ✅ | mock-hub；Rust handshake_* | — |
 | 上传（分块/跨机） | ✅ | mock-hub upload；Rust upload_* | 真实文件选择器 |
 | MCP 入口 | ✅ | Rust mcp tests | 真实 MCP 客户端 |
-| 频繁切换（60 次轮换）/并发切换 last-wins | ✅ | Rust stress_tests；mock-hub stress navigate×30+并发 | 真机页面加载时序 |
+| 频繁切换（60 次轮换）/并发切换 last-wins | ✅ | Rust stress_tests（并发用 open 门闩同步：旧请求进 open_task 后重选当前会话，单独跑 20 次全过）；mock-hub stress | 真机页面加载时序 |
 | 切换中发送（目标锁定串行） | ✅ | Rust send_during_switch | 真实 composer |
 | 断开重连中切换 | ✅ | Rust disconnect_mid_switch；mock drop+reconnect navigate | SW 休眠真机时序 |
 | 改名/删除后切换（id 主键/已不存在报错） | ✅ | Rust rename_then_switch/delete | 页面真实菜单 |
@@ -59,5 +59,5 @@ op=eval req=h-45 site=hark ms=61 result=error code=not_claimed err="…"
 - 站点增删热生效：配对/吊销/改名/配置保存后适配器热重建、driver 热切换，无需重启 hub（ext 测试断言 restartNeeded=false；仅监听地址/端口变更仍需重启）。
 
 | hark 纯接口版（list/create/rename/delete/history/send/status/upload/download） | ⚠️ mock fetch 形态 | mock-hub hark api script | 真实 hark 账号全流程（一次性验证清单） |
-| muse 纯借页面连接（list/history/activity/send/create/decide/delete；node_id/capabilities 捕获 tap 持久化；create 落 Main 报错；rename/archive/stop/upload/download 未确认 caps 关） | ⚠️ mock vm | mock-hub muse api script（ctx 捕获、send 参数逐字复用、Main 解析、create/decide/delete） | 真实 muse 一次性清单：hub 发 Main+side chat、新建、选择卡、删测试会话、列表/历史角色与标题 |
+| muse 纯借页面连接（list/history/activity/send/decide/delete；node_id/capabilities 捕获 tap 持久化；create 已关闭零网关调用；rename/archive/stop/upload/download 未确认 caps 关） | ⚠️ mock vm | mock-hub muse api script（ctx 捕获、send 参数逐字复用、Main 解析、create 关闭/decide/delete） | 真实 muse 一次性清单：hub 发 Main+side chat、选择卡、删测试会话、列表/历史角色与标题（新建语义确认前 create 保持关闭） |
 | muse 对象定位+store 探针（document_start hook WS 栈；__hatch_store__/gateway 结构骨架、函数清单、候选路径、订阅变更键；三期 descriptors 方法清单/getSnapshot 骨架/填充后 chat 样本、id 键脱敏；四期 sendRequest/onEvent/onClientInvoke 透明包装（method 名/params 键/三参/返回值/回调载荷骨架，getSnapshot/subscribe 拦截+原地包装，stop 还原）+populated 采样放宽；五期 sessions.list/chat.history/chat.stream/session.*/chats.* 调用与 result 骨架优先不限流；六期发送漏记修复（SW 120/min 探针门+logbook 淘汰对 chat.* 诊断行豁免、注册行每名首条、document_start 赋值陷阱即时包装所有 runtime/snapshot 实例+rt#/snap# 诊断、pendingSend send-signal/send-miss? 未命中诊断）；只记键名/类型/函数名/字符串长度，无正文/token/id） | ⚠️ mock vm | mock-hub muse locate+store probe（57 组含 muse api 借连接、探针门豁免、runtime 替换陷阱、chat.* 不限流、send-miss） | 真实 muse 页面刷新+切换/发送后 [store] 日志（重点 sendRequest name=chat.* / send-signal / send-miss?） |

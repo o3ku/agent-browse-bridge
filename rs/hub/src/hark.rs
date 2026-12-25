@@ -325,38 +325,34 @@ impl SiteAdapter for HarkAdapter {
         Ok(())
     }
 
-    async fn send(&self, text: &str) -> Result<()> {
+    async fn send(&self, text: &str) -> Result<Option<String>> {
         let id = self.current_id()?;
         let attachments = std::mem::take(&mut *self.pending.lock());
         if text.trim().is_empty() && attachments.is_empty() {
             bail!("hark: nothing to send");
         }
-        self.api(json!({"op": "send", "id": id.clone(), "message": text, "attachments": attachments})).await?;
+        let v = self.api(json!({"op": "send", "id": id.clone(), "message": text, "attachments": attachments})).await?;
         self.hist_cache.lock().remove(&id);
-        Ok(())
+        // History ids are hash_id(native id); report in that space.
+        Ok(v["messageId"].as_str().filter(|m| !m.is_empty()).map(hash_id))
     }
 
-    async fn read_state(&self, user_text: &str) -> Result<PageState> {
+    async fn read_state(&self, user_text: &str, boundary: Option<&AskBoundary>, sent_id: Option<&str>) -> Result<PageState> {
         let id = self.current_id()?;
+        // The pre-send baseline must be a FRESH tail: a cached snapshot
+        // could predate an intervening same-text round, which would
+        // then fall after the boundary and be mistaken for this one.
+        if boundary.is_none() { self.hist_cache.lock().remove(&id); }
         let (msgs, _, _) = self.history_page(&id, None).await?;
-        let needle = user_text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut saw_user = false;
-        let mut after = String::new();
-        let mut len = 0usize;
-        for (i, m) in msgs.iter().enumerate() {
-            if m.role == "user" && !needle.is_empty() && m.text.split_whitespace().collect::<Vec<_>>().join(" ").contains(&needle) {
-                saw_user = true;
-                let rest: Vec<&str> = msgs[i + 1..].iter().take_while(|r| r.role != "user").map(|r| r.text.as_str()).collect();
-                len = m.text.len() + rest.iter().map(|t| t.len()).sum::<usize>();
-                after = rest.join(" ");
-            }
-        }
+        let (saw_user, after_user, len, approval) = state_after(&msgs, user_text, boundary, sent_id);
         let act = self.activity().await.unwrap_or_default();
         let sig = msgs.last().map(|m| format!("{}|{}", msgs.len(), m.id)).unwrap_or_default();
         Ok(PageState {
             url: format!("https://hark.com/project/{id}"),
-            saw_user, after_user: direct_links(after.trim()), len,
-            busy: act.busy, approval: None, sig,
+            saw_user, after_user, len,
+            busy: act.busy, approval, sig,
+            tail_id: msgs.last().map(|m| m.id.clone()),
+            count: msgs.len(),
         })
     }
 
@@ -468,7 +464,7 @@ impl SiteAdapter for HarkAdapter {
         let task = Task { id: id.clone(), name: title, kind: TaskKind::Project, url: Some(format!("https://hark.com/project/{id}")) };
         *self.current.lock() = Some(task.clone());
         if !first_text.trim().is_empty() {
-            self.send(first_text.trim()).await?;
+            self.send(first_text.trim()).await?; // sent id unused: create returns the task
         }
         Ok(task)
     }

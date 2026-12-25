@@ -56,6 +56,11 @@ pub struct Sessions {
     listing: Mutex<HashMap<SiteId, Arc<tokio::sync::Mutex<()>>>>,
     sig: Mutex<HashMap<String, String>>,
     open_seq: Mutex<HashMap<SiteId, u64>>,
+    /// Opens currently executing per site. The already-showing fast
+    /// path must not bypass the site lock while another switch is in
+    /// flight: re-selecting A while an older B switch holds the lock
+    /// would return showing=A, then B lands last (issue #12 review).
+    open_inflight: Mutex<HashMap<SiteId, usize>>,
     activity_cache: Mutex<HashMap<SiteId, (Instant, Activity)>>,
     /// Sites whose browser is offline: skip activity/current probes until
     /// this instant (60 s), instead of a wait_connected burn per status poll.
@@ -74,7 +79,7 @@ impl Sessions {
     pub fn new(hub: Arc<Hub>) -> Arc<Self> { Self::with_prevent_sleep(hub, true) }
 
     pub fn with_prevent_sleep(hub: Arc<Hub>, prevent_sleep: bool) -> Arc<Self> {
-        Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(None), current_busy: Arc::new(tokio::sync::Mutex::new(())), activities_busy: Arc::new(tokio::sync::Mutex::new(())), prevent_sleep })
+        Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), open_inflight: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(None), current_busy: Arc::new(tokio::sync::Mutex::new(())), activities_busy: Arc::new(tokio::sync::Mutex::new(())), prevent_sleep })
     }
 
     /// Tasks of one site; served from cache for 60 s unless `refresh`. Concurrent refreshes share one page read.
@@ -339,12 +344,36 @@ impl Sessions {
     }
 
     async fn open_once(&self, r: &TaskRef) -> Result<ReadOut> {
+        { let mut m = self.open_inflight.lock(); *m.entry(r.site.clone()).or_insert(0) += 1; }
+        // Drop guard: a panic/error path must not leak the count and
+        // disable the fast path for this site forever.
+        struct InflightGuard<'a> { sessions: &'a Sessions, site: SiteId }
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                let mut m = self.sessions.open_inflight.lock();
+                if let Some(n) = m.get_mut(&self.site) { *n = n.saturating_sub(1); }
+            }
+        }
+        let _guard = InflightGuard { sessions: self, site: r.site.clone() };
+        self.open_once_inner(r).await
+    }
+
+    async fn open_once_inner(&self, r: &TaskRef) -> Result<ReadOut> {
         let my = { let mut s = self.open_seq.lock(); let e = s.entry(r.site.clone()).or_insert(0); *e += 1; *e };
         // Fast path: the tab already shows this task (re-selecting it, or switching back to the site's current
         // chat) — one probe read answers, skipping ensure_ready + navigation + the site lock entirely. When it
         // is not showing, that probe is the only extra cost (~one eval) before the normal open below.
-        if let Ok(pre) = self.read(r).await {
-            if pre.showing && *self.open_seq.lock().get(&r.site).unwrap_or(&0) == my { return Ok(pre); }
+        // NEVER while another switch for this site is in flight: that
+        // switch holds (or is about to take) the site lock and will
+        // move the page after this read answers, so a fast-path
+        // showing=true here would be the final state losing to the
+        // older request. Queue on the lock instead; the older switch
+        // finishes (superseded), then this one re-opens its target.
+        let alone = self.open_inflight.lock().get(&r.site).copied().unwrap_or(0) <= 1;
+        if alone {
+            if let Ok(pre) = self.read(r).await {
+                if pre.showing && *self.open_seq.lock().get(&r.site).unwrap_or(&0) == my { return Ok(pre); }
+            }
         }
         let (task, _) = self.resolve(r).await?;
         // Open + verify under the site lock, one retry: the page must provably
@@ -382,6 +411,12 @@ impl Sessions {
         // read() compare thread ids, not just names.
         let r2 = TaskRef { site: r.site.clone(), name: r.name.clone(), id: r.id.clone(), url: bound_url.clone().or_else(|| r.url.clone()), full: r.full };
         let out = self.read(&r2).await?;
+        if *self.open_seq.lock().get(&r.site).unwrap_or(&0) != my {
+            // Superseded while reading: report superseded, not a
+            // showing error for a switch the user already replaced.
+            let url = task.url.clone().unwrap_or_default();
+            return Ok(ReadOut { messages: vec![], has_more_older: true, task, url, showing: false, activity: None, unchanged: None, superseded: Some(true) });
+        }
         if !out.showing {
             bail!("[{}] 打开「{}」后页面仍未显示该会话（页面在 {}），拒绝显示其它会话内容", r.site, task.name, out.url);
         }
@@ -472,9 +507,15 @@ impl Sessions {
             a.open_task(&task).await?;
             self.verify_page(&a, &task).await?;
             if !files2.is_empty() { a.upload_files(&task, &files2).await?; }
-            let baseline = a.read_state(&text2).await.map(|s| s.after_user).unwrap_or_default();
-            a.send(&text2).await?;
-            let (text_out, timed_out, _ms, _interrupted) = wait_reply(a.clone(), &text2, &baseline, &tracker, |s| {
+            // Boundary first, send second: without the pre-send history
+            // tail this round cannot be told apart from a previous
+            // same-text round, so a baseline failure sends NOTHING
+            // (retryable) instead of risking a stale-reply answer.
+            let boundary = a.read_state(&text2, None, None).await
+                .map(|s| s.boundary())
+                .map_err(|e| anyhow!("发送前基线读取失败，未发送（可重试）：{e}"))?;
+            let sent_id = a.send(&text2).await?;
+            let (text_out, timed_out, _ms, _interrupted) = wait_reply(a.clone(), &text2, &boundary, sent_id.as_deref(), &tracker, |s| {
                 if let Some(ap) = &s.approval {
                     hub.approvals.lock().insert(chat_key2.clone(), crate::hub::Pending { site: r.site.clone(), task: task.clone(), approval: ap.clone() });
                     *awaiting2.lock() = Some(ap.clone());
@@ -512,7 +553,7 @@ impl Sessions {
                 a.open_task(&task).await?;
                 self.verify_page(&a, &task).await?;
                 if !files.is_empty() { a.upload_files(&task, &files).await?; }
-                a.send(text).await
+                a.send(text).await.map(|_| ())
             }, None).await
         }.await;
         let ms = t0.elapsed().as_millis() as u64;
@@ -557,7 +598,12 @@ impl Sessions {
     /// Create a new task on the site; the tab is left showing it. Returns the created task.
     pub async fn create(&self, site: &str, first_text: &str) -> Result<Task> {
         let a = self.hub.adapter(site)?;
-        if !a.caps().create { bail!("[{}] 不支持新建会话", site); }
+        if !a.caps().create {
+            if family_of(site) == "muse" {
+                bail!("[{site}] muse 新建会话已关闭（新建语义未确认，无 session_id 发送可能误发到 Main chat 且不可撤回）；请在 muse 页面新建");
+            }
+            bail!("[{site}] 不支持新建会话");
+        }
         let first_text = first_text.to_string();
         let t0 = Instant::now();
         let task = match self.hub.with_site(site, |a| async move { a.create_task(&first_text).await }, None).await {
@@ -651,6 +697,8 @@ mod stress_tests {
     use super::*;
     use crate::adapter::{Caps, Probe};
     use crate::hub::Bus;
+    use std::collections::VecDeque;
+    use tokio::sync::Notify;
 
     #[derive(Default)]
     struct FakeState {
@@ -662,6 +710,25 @@ mod stress_tests {
         open_delay_ms: u64,
         opens: usize,
         opened_urls: Vec<Option<String>>,
+        // ask scripting: history snapshots consumed one per read_state
+        // (first = pre-send baseline; the last one then repeats).
+        history: Vec<TranscriptMessage>,
+        snapshots: VecDeque<(Vec<TranscriptMessage>, bool)>,
+        busy: bool,
+        baseline_error: bool,
+        sent_id: Option<String>,
+        caps_override: Option<Caps>,
+        // open gate: opening gate_task signals gate_entered and waits
+        // for gate_release (deterministic concurrent-switch sync).
+        gate_task: Option<String>,
+        gate_entered: Arc<Notify>,
+        gate_release: Arc<Notify>,
+        // load_older scripting
+        transcript: Vec<TranscriptMessage>,
+        transcript_has_more: bool,
+        older_msgs: Vec<TranscriptMessage>,
+        older_has_more: bool,
+        load_older_calls: usize,
     }
     struct Fake {
         site: SiteId,
@@ -671,15 +738,32 @@ mod stress_tests {
         Task { id: id.into(), name: name.into(), kind: TaskKind::Side,
                url: Some(format!("https://muse.ai/thread/{id}")) }
     }
-    fn make() -> (Arc<Sessions>, Arc<Fake>, Arc<Bus>) {
+    fn make() -> (Arc<Sessions>, Arc<Fake>, Arc<Bus>) { make_tracker(TrackerOptions::default()) }
+    fn make_tracker(tracker: TrackerOptions) -> (Arc<Sessions>, Arc<Fake>, Arc<Bus>) {
         let fake = Arc::new(Fake { site: "muse@node".into(), st: Mutex::new(FakeState {
             tasks: vec![task("aaa", "Alpha"), task("bbb", "Beta"), task("ccc", "Gamma")],
             current: Some(task("aaa", "Alpha")), ..Default::default() }) });
         let bus = Arc::new(Bus::default());
         let mut adapters: HashMap<SiteId, Arc<dyn SiteAdapter>> = HashMap::new();
         adapters.insert("muse@node".into(), fake.clone() as Arc<dyn SiteAdapter>);
-        let hub = Hub::new(adapters, TrackerOptions::default(), bus.clone());
+        let hub = Hub::new(adapters, tracker, bus.clone());
         (Sessions::with_prevent_sleep(hub, false), fake, bus)
+    }
+    fn ask_make(timeout_ms: u64) -> (Arc<Sessions>, Arc<Fake>, Arc<Bus>) {
+        make_tracker(TrackerOptions { poll_ms: 10, quiet_polls: 2, timeout_ms })
+    }
+    fn msg(id: &str, role: &str, text: &str) -> TranscriptMessage {
+        TranscriptMessage { id: id.into(), role: role.into(), text: text.into(), ..Default::default() }
+    }
+    fn card(id: &str, selected: Option<&str>) -> TranscriptMessage {
+        TranscriptMessage { id: id.into(), role: "assistant".into(), text: "选哪个？".into(),
+            approval: Some(ApprovalRequest { kind: ApprovalKind::Choice, message_id: id.into(),
+                summary: "选哪个？".into(), options: vec!["方案 A".into(), "方案 B".into()],
+                selected: selected.map(String::from), yes_option: "方案 A".into(), no_option: "方案 B".into() }),
+            ..Default::default() }
+    }
+    fn script(fake: &Fake, snaps: Vec<(Vec<TranscriptMessage>, bool)>) {
+        fake.st.lock().snapshots = snaps.into_iter().collect();
     }
     fn r(id: &str, name: &str) -> TaskRef {
         TaskRef { site: "muse@node".into(), name: name.into(), id: Some(id.into()), url: None, full: Some(true) }
@@ -706,9 +790,18 @@ mod stress_tests {
             Ok(st.tasks.clone())
         }
         async fn open_task(&self, t: &Task) -> Result<()> {
-            let delay = { let mut st = self.st.lock();
+            let (delay, gate) = { let mut st = self.st.lock();
                 if st.offline { bail!("not_connected: extension offline"); }
-                st.opens += 1; st.opened_urls.push(t.url.clone()); st.open_delay_ms };
+                st.opens += 1; st.opened_urls.push(t.url.clone());
+                let gate = if st.gate_task.as_deref() == task_identity(t).as_deref() {
+                    st.gate_task = None; // gate once: the retry/re-open passes
+                    Some((st.gate_entered.clone(), st.gate_release.clone()))
+                } else { None };
+                (st.open_delay_ms, gate) };
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             if delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
             let mut st = self.st.lock();
             // Page lands on the task as the site knows it now (renamed
@@ -718,15 +811,20 @@ mod stress_tests {
                 None => { st.current = None; bail!("task not found on page"); }
             }
         }
-        async fn send(&self, text: &str) -> Result<()> {
+        async fn send(&self, text: &str) -> Result<Option<String>> {
             let mut st = self.st.lock();
             let cur = st.current.clone().ok_or_else(|| anyhow!("no current task"))?;
             st.sent.push((task_identity(&cur).unwrap_or_default(), text.to_string()));
-            Ok(())
+            Ok(st.sent_id.clone())
         }
-        async fn read_state(&self, _u: &str) -> Result<PageState> {
-            Ok(PageState { url: String::new(), saw_user: false, after_user: String::new(),
-                           len: 0, busy: false, approval: None, sig: String::new() })
+        async fn read_state(&self, u: &str, boundary: Option<&AskBoundary>, sent_id: Option<&str>) -> Result<PageState> {
+            let mut st = self.st.lock();
+            if st.baseline_error && boundary.is_none() { bail!("history unavailable"); }
+            if let Some((hist, busy)) = st.snapshots.pop_front() { st.history = hist; st.busy = busy; }
+            let (saw_user, after_user, len, approval) = state_after(&st.history, u, boundary, sent_id);
+            Ok(PageState { url: String::new(), saw_user, after_user, len, busy: st.busy, approval,
+                           sig: String::new(), tail_id: st.history.last().map(|m| m.id.clone()),
+                           count: st.history.len() })
         }
         async fn signature(&self) -> Result<String> {
             let st = self.st.lock();
@@ -738,12 +836,26 @@ mod stress_tests {
         }
         async fn read_transcript(&self) -> Result<Transcript> {
             let st = self.st.lock();
+            if !st.transcript.is_empty() {
+                return Ok(Transcript { messages: st.transcript.clone(), has_more_older: st.transcript_has_more });
+            }
             let cur = st.current.clone().ok_or_else(|| anyhow!("no current task"))?;
             let msg: TranscriptMessage = serde_json::from_value(json!({
                 "id": "m1", "role": "assistant", "text": format!("content of {}", cur.id) })).unwrap();
             Ok(Transcript { messages: vec![msg], has_more_older: false })
         }
-        async fn load_older(&self) -> Result<bool> { Ok(false) }
+        async fn load_older(&self) -> Result<bool> {
+            let mut st = self.st.lock();
+            st.load_older_calls += 1;
+            if st.older_msgs.is_empty() { return Ok(false); }
+            let older = std::mem::take(&mut st.older_msgs);
+            let mut all: Vec<TranscriptMessage> = older.into_iter()
+                .filter(|m| !st.transcript.iter().any(|x| x.id == m.id)).collect();
+            all.append(&mut st.transcript);
+            st.transcript = all;
+            st.transcript_has_more = st.older_has_more;
+            Ok(true)
+        }
         async fn shows_task(&self, t: &Task) -> Result<bool> {
             Ok(self.current_task().await?.is_some_and(|c| page_task_matches(t, &c)))
         }
@@ -762,7 +874,9 @@ mod stress_tests {
             st.tasks.retain(|x| task_identity(x) != task_identity(t));
             Ok(())
         }
-        fn caps(&self) -> Caps { Caps { create: true, stop: true, rename: true, archive: true, unarchive: true, del: true, upload: true, download: true } }
+        fn caps(&self) -> Caps {
+            self.st.lock().caps_override.unwrap_or(Caps { create: true, stop: true, rename: true, archive: true, unarchive: true, del: true, upload: true, download: true })
+        }
     }
 
     #[tokio::test]
@@ -784,40 +898,46 @@ mod stress_tests {
 
     #[tokio::test]
     async fn concurrent_switches_last_wins_no_cross() {
+        // Issue #12 review race, synchronized on the gate (no fixed
+        // sleep): initial A -> old request enters B's open_task ->
+        // new request re-selects A. The fast path must not answer
+        // showing=A while B is in flight, or B lands last.
         let (s, fake, _bus) = make();
-        fake.st.lock().open_delay_ms = 15;
-        let mut handles = Vec::new();
-        for (id, name) in [("bbb", "Beta"), ("ccc", "Gamma"), ("aaa", "Alpha"), ("bbb", "Beta")] {
-            let s2 = s.clone();
-            handles.push(tokio::spawn(async move { s2.open(&r(id, name)).await }));
-            tokio::time::sleep(Duration::from_millis(2)).await; // stagger: seq order = spawn order
-        }
-        let mut results = Vec::new();
-        for h in handles { results.push(h.await.unwrap()); }
-        // Every non-superseded result shows its own content; the last
-        // switch (Beta) is the page's final state.
-        for (out, (id, _)) in results.iter().zip([("bbb", ""), ("ccc", ""), ("aaa", ""), ("bbb", "")]) {
-            let out = out.as_ref().unwrap();
-            if out.superseded != Some(true) && out.showing {
-                assert_eq!(out.messages[0].text, format!("content of {id}"));
-            }
-        }
-        let last = results[3].as_ref().unwrap();
-        assert!(last.showing && last.messages[0].text == "content of bbb");
-        assert_eq!(fake.st.lock().current.as_ref().unwrap().id, "bbb");
+        let (entered, release) = { let mut st = fake.st.lock();
+            st.gate_task = Some("bbb".into());
+            (st.gate_entered.clone(), st.gate_release.clone()) };
+        let s_old = s.clone();
+        let old = tokio::spawn(async move { s_old.open(&r("bbb", "Beta")).await });
+        entered.notified().await; // old request is inside open_task(B), holding the site lock
+        let s_new = s.clone();
+        let mut new = tokio::spawn(async move { s_new.open(&r("aaa", "Alpha")).await });
+        // The re-select must queue behind the in-flight switch, not
+        // fast-path return. (Bounded wait only to observe blocking.)
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut new).await.is_err(),
+            "re-selecting A during B's switch must not return before B lands");
+        release.notify_one();
+        let old_out = old.await.unwrap().unwrap();
+        assert_eq!(old_out.superseded, Some(true), "older switch reports superseded");
+        let new_out = new.await.unwrap().unwrap();
+        assert!(new_out.showing && new_out.messages[0].text == "content of aaa");
+        assert_eq!(fake.st.lock().current.as_ref().unwrap().id, "aaa",
+            "final page state is the last switch (A), not the older B");
     }
 
     #[tokio::test]
     async fn send_during_switch_lands_on_locked_target() {
         let (s, fake, _bus) = make();
-        fake.st.lock().open_delay_ms = 20;
+        let (entered, release) = { let mut st = fake.st.lock();
+            st.gate_task = Some("ccc".into());
+            (st.gate_entered.clone(), st.gate_release.clone()) };
         let s2 = s.clone();
         let switching = tokio::spawn(async move { s2.open(&r("ccc", "Gamma")).await });
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        // Send to Beta while the Gamma switch is in flight: site lock
-        // serializes, send must open+verify Beta before sending.
-        s.send(&r("bbb", "Beta"), "hello beta", vec![]).await.unwrap();
+        entered.notified().await; // Gamma switch holds the site lock
+        let s3 = s.clone();
+        let sending = tokio::spawn(async move { s3.send(&r("bbb", "Beta"), "hello beta", vec![]).await });
+        release.notify_one();
         let _ = switching.await.unwrap();
+        sending.await.unwrap().unwrap();
         assert_eq!(fake.st.lock().sent, vec![("bbb".to_string(), "hello beta".to_string())]);
     }
 
@@ -876,5 +996,155 @@ mod stress_tests {
         assert!(out.showing && out.messages[0].text == "content of ccc");
         let out = s.open(&r("aaa", "Alpha")).await.unwrap();
         assert!(out.showing && out.messages[0].text == "content of aaa");
+    }
+
+    // ---- issue #12 review: ask round delimitation by message id ----
+
+    #[tokio::test]
+    async fn ask_same_text_old_reply_never_returned() {
+        // History already holds the same question + reply X. After the
+        // send, history lags on that old snapshot while busy flaps to
+        // idle (and, second run, stays idle): neither may answer X.
+        for busy_flap in [true, false] {
+            let (s, fake, _bus) = ask_make(160);
+            let old = vec![msg("u1", "user", "same question"), msg("a1", "assistant", "X")];
+            script(&fake, vec![(old.clone(), false), (old.clone(), busy_flap), (old.clone(), false), (old, false)]);
+            let out = s.ask(&r("aaa", "Alpha"), "same question", vec![], None).await.unwrap();
+            assert_eq!(out["outcome"], "timeout", "busy_flap={busy_flap}: {out}");
+            assert_eq!(out["text"], "", "old reply X must not be returned: {out}");
+            assert_eq!(fake.st.lock().sent.len(), 1, "message was sent exactly once");
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_history_lag_then_same_text_reply_done() {
+        // Same question, same reply text X as the previous round, but
+        // this round's messages (u2/a2) appear after a lag: done, X.
+        let (s, fake, _bus) = ask_make(2_000);
+        let old = vec![msg("u1", "user", "same question"), msg("a1", "assistant", "X")];
+        let mut new = old.clone();
+        new.push(msg("u2", "user", "same question"));
+        new.push(msg("a2", "assistant", "X"));
+        script(&fake, vec![
+            (old.clone(), false), // baseline
+            (old.clone(), true),  // lag: busy over old snapshot
+            (old, false),         // lag: idle over old snapshot
+            (new.clone(), true),  // this round landed, generating
+            (new.clone(), false), // idle, stable
+            (new, false),
+        ]);
+        let out = s.ask(&r("aaa", "Alpha"), "same question", vec![], None).await.unwrap();
+        assert_eq!(out["outcome"], "done", "{out}");
+        assert_eq!(out["text"], "X");
+    }
+
+    #[tokio::test]
+    async fn ask_baseline_failure_sends_nothing() {
+        let (s, fake, _bus) = ask_make(2_000);
+        fake.st.lock().baseline_error = true;
+        let err = s.ask(&r("aaa", "Alpha"), "hello", vec![], None).await.unwrap_err().to_string();
+        assert!(err.contains("基线") && err.contains("未发送"), "{err}");
+        assert!(fake.st.lock().sent.is_empty(), "baseline failure must not send");
+    }
+
+    #[tokio::test]
+    async fn ask_old_selected_card_does_not_interrupt() {
+        // A selected history card + lagging history: no awaiting, and
+        // the timeout partial is empty (not the card/old text).
+        let (s, fake, _bus) = ask_make(160);
+        let old = vec![msg("u1", "user", "q"), card("past", Some("方案 A"))];
+        script(&fake, vec![(old.clone(), false), (old.clone(), true), (old.clone(), false), (old, false)]);
+        let out = s.ask(&r("aaa", "Alpha"), "q", vec![], None).await.unwrap();
+        assert_eq!(out["outcome"], "timeout", "{out}");
+        assert_eq!(out["text"], "", "{out}");
+        assert!(out.get("messageId").is_none(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn ask_new_unselected_card_awaits() {
+        let (s, fake, _bus) = ask_make(2_000);
+        let old = vec![msg("u1", "user", "q"), card("past", Some("方案 A"))];
+        let mut new = old.clone();
+        new.push(msg("u2", "user", "q"));
+        new.push(card("new-card", None));
+        script(&fake, vec![(old, false), (new.clone(), true), (new, false)]);
+        let out = s.ask(&r("aaa", "Alpha"), "q", vec![], None).await.unwrap();
+        assert_eq!(out["outcome"], "awaiting", "{out}");
+        assert_eq!(out["messageId"], "new-card", "{out}");
+        assert_eq!(out["options"], json!(["方案 A", "方案 B"]));
+    }
+
+    #[tokio::test]
+    async fn ask_sent_id_delimits_rewritten_text() {
+        // The page rewrote our message text; the sent message id
+        // still identifies this round after the boundary.
+        let (s, fake, _bus) = ask_make(2_000);
+        fake.st.lock().sent_id = Some("u2".into());
+        let old = vec![msg("u1", "user", "hello"), msg("a1", "assistant", "X")];
+        let mut new = old.clone();
+        new.push(msg("u2", "user", "completely rewritten"));
+        new.push(msg("a2", "assistant", "Y"));
+        script(&fake, vec![(old, false), (new.clone(), true), (new.clone(), false), (new, false)]);
+        let out = s.ask(&r("aaa", "Alpha"), "hello", vec![], None).await.unwrap();
+        assert_eq!(out["outcome"], "done", "{out}");
+        assert_eq!(out["text"], "Y");
+    }
+
+    #[tokio::test]
+    async fn ask_timeout_keeps_only_this_round_partial() {
+        let (s, fake, _bus) = ask_make(160);
+        let old = vec![msg("u1", "user", "q"), msg("a1", "assistant", "OLD")];
+        let mut new = old.clone();
+        new.push(msg("u2", "user", "q"));
+        new.push(msg("a2", "assistant", "PARTIAL"));
+        script(&fake, vec![(old, false), (new.clone(), true), (new, true)]);
+        let out = s.ask(&r("aaa", "Alpha"), "q", vec![], None).await.unwrap();
+        assert_eq!(out["outcome"], "timeout", "{out}");
+        assert_eq!(out["text"], "PARTIAL", "{out}");
+    }
+
+    #[tokio::test]
+    async fn load_older_grows_then_exhausts() {
+        let (s, fake, _bus) = make();
+        { let mut st = fake.st.lock();
+          st.transcript = vec![msg("m2", "user", "two"), msg("m3", "assistant", "three")];
+          st.transcript_has_more = true;
+          st.older_msgs = vec![msg("m1", "user", "one")];
+          st.older_has_more = false; }
+        let out = tokio::time::timeout(Duration::from_secs(2), s.older(&r("aaa", "Alpha")))
+            .await.expect("older must not deadlock").unwrap();
+        let ids: Vec<&str> = out["messages"].as_array().unwrap().iter()
+            .map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["m1", "m2", "m3"]);
+        assert_eq!(out["hasMoreOlder"], false);
+        // Second page request: nothing older arrives, still exact false.
+        let out = tokio::time::timeout(Duration::from_secs(2), s.older(&r("aaa", "Alpha")))
+            .await.expect("older must not deadlock").unwrap();
+        assert_eq!(out["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(out["hasMoreOlder"], false);
+        assert_eq!(fake.st.lock().load_older_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn load_older_no_growth_reports_no_more() {
+        // Adapter estimate says maybe-more, but the scroll loaded
+        // nothing: hasMoreOlder is exactly false.
+        let (s, fake, _bus) = make();
+        { let mut st = fake.st.lock();
+          st.transcript = vec![msg("m2", "user", "two")];
+          st.transcript_has_more = true; }
+        let out = tokio::time::timeout(Duration::from_secs(2), s.older(&r("aaa", "Alpha")))
+            .await.expect("older must not deadlock").unwrap();
+        assert_eq!(out["hasMoreOlder"], false);
+        assert_eq!(out["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn muse_create_disabled_errors_without_sending() {
+        let (s, fake, _bus) = make();
+        fake.st.lock().caps_override = Some(Caps { del: true, ..Caps::default() });
+        let err = s.create("muse@node", "new chat please").await.unwrap_err().to_string();
+        assert!(err.contains("已关闭") && err.contains("Main"), "{err}");
+        assert!(fake.st.lock().sent.is_empty());
     }
 }

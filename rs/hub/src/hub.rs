@@ -189,32 +189,43 @@ impl Drop for WakeGuard {
     fn drop(&mut self) { WAKE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
 }
 
-/// Completion = text appeared after the user's message AND the page is not "generating" AND the transcript length is
-/// unchanged for `quiet_polls` consecutive polls (src/tracker.ts). Deterministic; no model involved.
+/// Completion = THIS round's reply text (after the pre-send boundary,
+/// see types::state_after) AND the page is not "generating" AND the
+/// transcript length is unchanged for `quiet_polls` consecutive polls
+/// (src/tracker.ts). Deterministic; no model involved. Until this
+/// round's user message appears in history, nothing accumulates and
+/// on_tick never fires: a busy->idle flap over a lagging old snapshot
+/// or a timeout must not return (or be interrupted by) a previous
+/// round's reply/card, however identical its text.
 pub async fn wait_reply(
     adapter: Arc<dyn SiteAdapter>,
     user_text: &str,
-    baseline: &str,
+    boundary: &crate::types::AskBoundary,
+    sent_id: Option<&str>,
     opts: &crate::types::TrackerOptions,
     mut on_tick: impl FnMut(&crate::types::PageState) -> bool,
 ) -> Result<(String, bool, u64, bool)> {
     let t0 = std::time::Instant::now();
     let (mut quiet, mut last_len, mut last, mut saw_user) = (0u32, -1i64, String::new(), false);
-    let mut was_busy = false; // the page signalled "generating" at least once: its going quiet is a real completion signal
-    let mut first = true; // send() already confirmed our message is on the page: the first poll comes right away
+    let mut was_busy = false; // generating observed AFTER our message landed: going quiet is a real completion signal
+    let mut first = true; // send() already confirmed submission: the first poll comes right away
     while t0.elapsed().as_millis() < u128::from(opts.timeout_ms) {
-        // send() already confirmed our message is on the page; poll right away (the first quiet sample comes
-        // poll_ms later, so this only removes one dead interval at the start of every ask).
-        tokio::time::sleep(Duration::from_millis(if first { 300 } else { opts.poll_ms })).await;
+        tokio::time::sleep(Duration::from_millis(if first { opts.poll_ms.min(300) } else { opts.poll_ms })).await;
         first = false;
-        let s = match adapter.read_state(user_text).await { Ok(s) => s, Err(_) => continue };
+        let s = match adapter.read_state(user_text, Some(boundary), sent_id).await { Ok(s) => s, Err(_) => continue };
+        if !s.saw_user {
+            // History has not caught up with the send yet. The old
+            // snapshot's reply/card/busy state is not this round's.
+            quiet = 0;
+            continue;
+        }
+        saw_user = true;
         if !on_tick(&s) { return Ok((s.after_user.clone(), false, t0.elapsed().as_millis() as u64, true)); }
-        if !saw_user && s.saw_user { saw_user = true; }
         if !s.after_user.is_empty() { last = s.after_user.clone(); }
         let stable = s.len as i64 == last_len;
         last_len = s.len as i64;
         if s.busy { was_busy = true; }
-        if saw_user && !s.after_user.is_empty() && (was_busy || s.after_user != baseline) && !s.busy && stable {
+        if !s.after_user.is_empty() && !s.busy && stable {
             // A page that was generating and then went idle is done — one quiet poll suffices. Without that signal
             // (instant reply) keep the conservative quiet_polls.
             let need = if was_busy { 1 } else { opts.quiet_polls };
@@ -224,7 +235,9 @@ pub async fn wait_reply(
             quiet = 0;
         }
     }
-    Ok((last, true, t0.elapsed().as_millis() as u64, false))
+    // Timeout keeps only this round's partial; never saw our message
+    // means no partial exists, whatever history showed.
+    Ok((if saw_user { last } else { String::new() }, true, t0.elapsed().as_millis() as u64, false))
 }
 
 /// Diagnostics are screenshot-shared: never let a credential reach the log ring.

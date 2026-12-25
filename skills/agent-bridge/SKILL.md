@@ -123,13 +123,14 @@ curl -s -H "Authorization: Bearer $TOKEN" -o <保存路径> \
 
 | caps | muse | hark |
 |---|---|---|
-| `create` | ✅ | ✅ |
-| `stop` / `rename` / `archive` / `unarchive` / `del` | ✅ | ❌（页面上没有这些操作，调用会报错） |
+| `create` | ❌ 已关闭（语义未确认，可能误发 Main；页面新建） | ✅ |
+| `rename` / `archive` / `del` / `upload` / `download` | 仅 `del` ✅，其余 ❌ | ✅ |
+| `stop` / `unarchive` | ❌ | ❌ |
 
 接口都是 `POST /api/session/<op>`，body `{site,name,url?}`（`create` 例外，见下），成功回 `{ok:true}`：
 
-- `stop`：停止当前正在显示的那个任务的生成（标签页不在该任务上会报错）。仅 muse。
-- `create {site,name}`：`name` 是**首条消息文本**，可为空——muse 建空 side chat；hark 空名会发一句问候建 project。返回新建的任务 `{id,name,kind,url}`，标签页停在新会话上。
+- `stop`：当前两站 caps 均为关（方法未确认），调用报错；可在原页面停止。
+- `create {site,name}`：仅 hark，`name` 是**首条消息文本**（空名发一句问候建 project），返回新建任务 `{id,name,kind,url}`。muse create 已关闭，调用明确报错且不发送任何消息。
 - `rename {site,name,newName}` / `archive` / `unarchive` / `delete`：改的是站点上的真实会话（Hub 不存副本）；Main chat 不能改名/归档/删除。`unarchive` 的任务不在正常列表里，靠 `name`/`url` 定位。
 
 ## 8. 规则
