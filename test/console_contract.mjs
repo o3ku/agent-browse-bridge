@@ -155,10 +155,9 @@ ok(sess.includes('frequent_switching_never_crosses_content')
   ok(museApi.includes('wakeRuntime') && museApi.includes('retainForDocument') && museApi.includes('activeRuntime='), 'muse idle-released runtime wake + retain + shape diag');
 }
 
-// Sidebar order + short error line (April 2026-12-25): grouped by
-// node, muse ALWAYS before hark inside a node — an unavailable muse
-// only greys out, never sinks below its hark sibling; only a fully
-// unavailable node sinks as a whole. Full error only in tooltip.
+// Sidebar order (April 2026-12-25, final): availability first, then
+// muse before hark — available muse, available hark, unavailable
+// muse, unavailable hark. Full error only in tooltip.
 {
   const m = html.match(/\/\/ \[site-order\][\s\S]*?\n([\s\S]*?)\n  \/\/ \[\/site-order\]/);
   ok(!!m, 'site-order block present');
@@ -174,23 +173,22 @@ ok(sess.includes('frequent_switching_never_crosses_content')
     const { siteOrder } = new Function('env', `with (env) { ${m[1]}\nreturn { siteOrder }; }`)(env);
     return Object.keys(taskLists).sort(siteOrder);
   };
-  // Regression: muse failed, hark fine on same node -> muse stays first.
-  ok(JSON.stringify(orderOf({ 'hark@a': {}, 'muse@a': { error: 'x' } }))
-      === JSON.stringify(['muse@a', 'hark@a']),
-    'unavailable muse does not sink below hark sibling');
-  ok(JSON.stringify(orderOf({ 'hark@a': {}, 'muse@a': {} }, ['muse@a']))
-      === JSON.stringify(['muse@a', 'hark@a']),
-    'offline muse does not sink below hark sibling');
-  // Fully unavailable node sinks as a whole, muse-before-hark inside.
+  // Four tiers: available muse, available hark, unavailable muse,
+  // unavailable hark (node name only breaks ties inside a tier).
   ok(JSON.stringify(orderOf({
       'hark@a': { error: 'x' }, 'muse@a': { error: 'x' },
       'hark@b': {}, 'muse@b': {},
     })) === JSON.stringify(['muse@b', 'hark@b', 'muse@a', 'hark@a']),
-    'fully unavailable node sinks whole, muse before hark inside');
-  // Both up: node-grouped muse-before-hark.
+    'available muse > available hark > unavailable muse > unavailable hark');
+  ok(JSON.stringify(orderOf({ 'hark@a': {}, 'muse@a': { error: 'x' } }))
+      === JSON.stringify(['hark@a', 'muse@a']),
+    'failed muse below available hark');
+  ok(JSON.stringify(orderOf({ 'hark@a': {}, 'muse@a': {} }, ['muse@a']))
+      === JSON.stringify(['hark@a', 'muse@a']),
+    'offline muse below available hark');
   ok(JSON.stringify(orderOf({ 'hark@b': {}, 'muse@a': {}, 'hark@a': {}, 'muse@b': {} }))
-      === JSON.stringify(['muse@a', 'hark@a', 'muse@b', 'hark@b']),
-    'node-grouped muse before hark');
+      === JSON.stringify(['muse@a', 'muse@b', 'hark@a', 'hark@b']),
+    'all available: muse tier before hark tier, node breaks ties');
   ok(html.includes("'加载失败'") && html.includes('errinfo') && html.includes('errdetail'),
     'sidebar error short in header, full detail behind i icon expand');
   ok(html.includes('provider(site, unavail)') && html.includes('.sitegroup.unavail .title .name'),
