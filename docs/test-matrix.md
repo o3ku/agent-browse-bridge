@@ -59,4 +59,4 @@ op=eval req=h-45 site=hark ms=61 result=error code=not_claimed err="…"
 - 站点增删热生效：配对/吊销/改名/配置保存后适配器热重建、driver 热切换，无需重启 hub（ext 测试断言 restartNeeded=false；仅监听地址/端口变更仍需重启）。
 
 | hark 纯接口版（list/create/rename/delete/history/send/status/upload/download） | ⚠️ mock fetch 形态 | mock-hub hark api script | 真实 hark 账号全流程（一次性验证清单） |
-| muse 对象定位+store 探针（document_start hook WS 栈；__hatch_store__/gateway 结构骨架、函数清单、候选路径、订阅变更键；只记键名/类型/函数名/字符串长度，无正文/token/id） | ⚠️ mock vm | mock-hub muse locate+store probe | 真实 muse 页面刷新+切换/发送后 [store] 日志 |
+| muse 对象定位+store 探针（document_start hook WS 栈；__hatch_store__/gateway 结构骨架、函数清单、候选路径、订阅变更键；三期 descriptors 方法清单/getSnapshot 骨架/填充后 chat 样本、id 键脱敏；只记键名/类型/函数名/字符串长度，无正文/token/id） | ⚠️ mock vm | mock-hub muse locate+store probe | 真实 muse 页面刷新+切换/发送后 [store] 日志 |

@@ -24,6 +24,18 @@
 // step can call page actions directly and delete the muse DOM
 // adapter. Lines are prefixed "[store]".
 //
+// Phase 3 (v0.3.105): April's phase-2 log showed the store is pure
+// state (fns(0)): composer/chat/activity slices, no actions, and
+// chat.messageIds/messagesById/threadTitlesBySession were EMPTY at
+// dump time, so the message object shape is still unknown and the
+// read path cannot be implemented safely yet. Write path is not in
+// the store at all. This phase digs: descriptors map contents
+// (request method names + params keys + resultMode — the gateway
+// query catalogue), activeRuntime.getSnapshot() skeleton, and a
+// POPULATED chat sample (first message skeleton, titles map) once
+// messages actually load / on subscribe changes. Id-like object
+// keys (uuid/long hex) are redacted to ":id" everywhere.
+//
 // Lines go through the same bridge channel as api-probe.js
 // ({__abApiProbe:1, line}, "[locate] ..." prefix). Because this runs
 // at document_start, the ISOLATED bridge may not be listening yet:
@@ -169,6 +181,10 @@
 
   // ---- Phase 2: __hatch_store__ / gateway structure dump ----
   const SENSITIVE = /token|secret|password|passwd|authorization|credential|cookie|api[-_]?key|private/i;
+  // Object keys that are themselves ids (messagesById, titles map):
+  // never print them.
+  const ID_KEY = /^[0-9a-f]{8}-[0-9a-f-]{27,}$|^[0-9a-f]{24,}$|^[A-Za-z0-9_-]{32,}$/i;
+  const safeKey = (k) => (ID_KEY.test(k) ? ':id' : k);
   const CANDIDATE = /thread|chat|session|conversation|message|send|gateway|rpc|client|socket|current|active|selected|busy|stream|approval|choice|quota|account|composer|draft|unread|title|archive|rename|delete|create|stop|cancel|upload|attach|file|image|model|status|connect/i;
   // Structure-only skeleton: key names, types, function name/arity,
   // container sizes, string lengths. Never a value.
@@ -207,10 +223,10 @@
         const ctor = v.constructor && v.constructor.name && v.constructor.name !== 'Object'
           ? `${String(v.constructor.name).slice(0, 32)}` : '';
         if (depth <= 0) {
-          return `${ctor}{${keys.slice(0, 24).join(',')}${keys.length > 24 ? `,+${keys.length - 24}` : ''}}`;
+          return `${ctor}{${keys.slice(0, 24).map(safeKey).join(',')}${keys.length > 24 ? `,+${keys.length - 24}` : ''}}`;
         }
         const body = keys.slice(0, 24)
-          .map((k) => `${k}:${skeleton(v[k], depth - 1, seen, k)}`).join(',');
+          .map((k) => `${safeKey(k)}:${skeleton(v[k], depth - 1, seen, k)}`).join(',');
         return `${ctor}{${body}${keys.length > 24 ? `,+${keys.length - 24}` : ''}}`;
       } finally { seen.delete(v); }
     } catch { return '?'; }
@@ -237,7 +253,7 @@
           ? [...v.entries()].slice(0, 3).map(([, val]) => ['<map>', val])
           : Object.keys(v).slice(0, 60).map((k) => [k, v[k]]);
       for (const [k, val] of entries) {
-        const p = k === '[]' || k === '<map>' ? `${path}${k}` : `${path}.${k}`;
+        const p = k === '[]' || k === '<map>' ? `${path}${k}` : `${path}.${safeKey(k)}`;
         if (typeof val === 'function') {
           out.fns.push(`${p}=fn:${(val.name || 'anon').slice(0, 40)}/${val.length}`);
         }
@@ -252,6 +268,95 @@
     walk(v, path, 4, out, new Set());
     reportChunked(`[store] ${label} fns(${out.fns.length}): `, out.fns.slice(0, 120).join(' '));
     reportChunked(`[store] ${label} cand(${out.cands.length}): `, out.cands.slice(0, 120).join(' '));
+  };
+
+  // ---- Phase 3: gateway descriptors / getSnapshot / populated chat ----
+  // Short enum-ish strings (method names, resultMode) are the point
+  // of this probe and carry no user data; anything else is length.
+  const enumStr = (v) => (typeof v === 'string' && /^[a-z][a-z0-9_.\/-]{0,60}$/i.test(v)
+    ? v : skel(v, 0, ''));
+  const dumpGateway = () => {
+    try {
+      const g = window.__hatchEarlyGatewayRuntimeState;
+      if (!g || typeof g !== 'object') return;
+      const desc = g.descriptors;
+      if (desc && typeof desc === 'object') {
+        const entries = (typeof Map !== 'undefined' && desc instanceof Map)
+          ? [...desc.values()] : Object.values(desc);
+        report(`[store] descriptors count=${entries.length}`);
+        entries.slice(0, 40).forEach((d, i) => {
+          try {
+            const req = (d && d.request) || {};
+            const params = req.params && typeof req.params === 'object'
+              ? Object.keys(req.params).map(safeKey).join(',') : skel(req.params, 0, '');
+            reportChunked(`[store] desc[${i}] `, [
+              `method=${enumStr(req.method)}`,
+              `paramsKeys=[${params.slice(0, 160)}]`,
+              `resultMode=${enumStr(req.resultMode)}`,
+              `version=${skel(d && d.version, 0, '')}`,
+              `queryKey=${skel(d && d.queryKey, 2, '')}`,
+              `clientParams=${skel(req.clientParams, 2, '')}`,
+              `dependencyKeys=[${d && d.dependency && typeof d.dependency === 'object' ? Object.keys(d.dependency).join(',').slice(0, 120) : ''}]`,
+              `clientPreloads=${skel(d && d.clientPreloads, 1, '')}`,
+              `staleTimeMs=${skel(d && d.staleTimeMs, 0, '')}`,
+              `descKeys=[${d && typeof d === 'object' ? Object.keys(d).join(',').slice(0, 160) : ''}]`,
+            ].join(' '));
+          } catch { /* ignore */ }
+        });
+      }
+      const rt = g.activeRuntime;
+      if (rt && typeof rt === 'object') {
+        reportChunked('[store] activeRuntime ownKeys: ', Object.keys(rt).map(safeKey).join(','));
+        if (typeof rt.getSnapshot === 'function') {
+          try {
+            const snap = rt.getSnapshot();
+            reportChunked('[store] activeRuntime.getSnapshot()=', skel(snap, 4, ''));
+            if (snap && typeof snap === 'object') reportWalk('getSnapshot', snap, 'snapshot');
+          } catch (e) {
+            report(`[store] activeRuntime.getSnapshot() threw ${String(e && e.name || 'error').slice(0, 40)}`);
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  };
+
+  let populatedDumps = 0;
+  let lastPopulatedAt = 0;
+  const dumpPopulated = (reason) => {
+    try {
+      if (populatedDumps >= 6 || Date.now() - lastPopulatedAt < 15000) return false;
+      const store = window.__hatch_store__;
+      if (!store || typeof store.getState !== 'function') return false;
+      const st = store.getState() || {};
+      const chat = st.chat || {};
+      const ids = Array.isArray(chat.messageIds) ? chat.messageIds : [];
+      const byId = chat.messagesById && typeof chat.messagesById === 'object' ? chat.messagesById : {};
+      const titles = chat.threadTitlesBySession && typeof chat.threadTitlesBySession === 'object'
+        ? chat.threadTitlesBySession : {};
+      if (!ids.length && !Object.keys(byId).length && !Object.keys(titles).length) return false;
+      populatedDumps += 1;
+      lastPopulatedAt = Date.now();
+      report(`[store] populated(${reason}) messageIds=${ids.length} messagesById=${Object.keys(byId).length} titles=${Object.keys(titles).length}`);
+      reportChunked('[store] populated chat keys: ', Object.keys(chat).map(safeKey).join(','));
+      if (st.activity && typeof st.activity === 'object') {
+        reportChunked('[store] populated activity keys: ', Object.keys(st.activity).map(safeKey).join(','));
+        reportChunked('[store] populated activity=', skel(st.activity, 3, 'activity'));
+      }
+      const firstId = ids[0] !== undefined ? ids[0] : Object.keys(byId)[0];
+      if (firstId !== undefined && byId[firstId]) {
+        reportChunked('[store] populated message[0]=', skel(byId[firstId], 5, ''));
+        reportWalk('message[0]', byId[firstId], 'message');
+      }
+      const lastId = ids[ids.length - 1];
+      if (lastId !== undefined && lastId !== firstId && byId[lastId]) {
+        reportChunked('[store] populated message[last]=', skel(byId[lastId], 4, ''));
+      }
+      reportChunked('[store] populated threadTitlesBySession=', skel(titles, 2, ''));
+      reportChunked('[store] populated chat=', skel(chat, 3, 'chat'));
+      if (st.composer) reportChunked('[store] populated composer=', skel(st.composer, 3, 'composer'));
+      dumpGateway();
+      return true;
+    } catch { return false; }
   };
 
   let storeSubscribed = false;
@@ -280,6 +385,7 @@
                 reportChunked(`[store] changed state.${k}=`, skel(cur[k], 2, k));
               }
             } catch { /* ignore */ }
+            dumpPopulated('change');
           }, 600);
         } catch { /* ignore */ }
       });
@@ -317,6 +423,8 @@
           reportChunked('[store] activeRuntime proto methods: ', methods.join(','));
         }
       } catch { /* ignore */ }
+      dumpGateway();
+      dumpPopulated('dump');
       return true;
     } catch { return false; }
   };
@@ -331,10 +439,10 @@
   const storePoll = setInterval(() => {
     storePolls += 1;
     const store = window.__hatch_store__;
-    if (store && typeof store.getState === 'function') {
-      subscribeStore(store);
-      clearInterval(storePoll);
-    } else if (storePolls >= 30) clearInterval(storePoll);
+    if (store && typeof store.getState === 'function') subscribeStore(store);
+    // Phase 3: chat was empty at the 8s/30s dumps; keep watching
+    // until messages actually load (up to ~3min), then sample once.
+    if (dumpPopulated('poll') || storePolls >= 180) clearInterval(storePoll);
   }, 1000);
 
   const stop = () => {

@@ -3475,7 +3475,32 @@ await test('muse locate+store probe: ws stacks, store structure, changed keys, n
     subscribe: (fn) => { storeListener = fn; return () => { storeListener = null; }; },
   };
   win.__HATCH_GATEWAY_INIT__ = { version: 1, authToken: 'SECRETTOKEN', gatewayUrl: 'wss://x' };
-  win.__hatchEarlyGatewayRuntimeState = { activeRuntime: { send: function send() {} } };
+  // Phase 3: descriptors catalogue + getSnapshot + populated chat,
+  // all seeded with secrets/ids/titles/bodies that must not leak.
+  const MSG_ID = '123e4567-e89b-12d3-a456-426614174000';
+  storeState = {
+    ...storeState,
+    chat: {
+      messageIds: [MSG_ID],
+      messagesById: { [MSG_ID]: { id: MSG_ID, role: 'user', content: 'SECRET-BODY', seq: 1 } },
+      threadTitlesBySession: { [MSG_ID]: 'SECRET-TITLE' },
+      isStreaming: false,
+    },
+    activity: { currentChatSessionId: MSG_ID, snapshotPendingApprovalsById: {} },
+    composer: { inputValue: '', pendingAttachments: [], pendingSend: null },
+  };
+  win.__hatch_store__.getState = () => storeState;
+  win.__hatchEarlyGatewayRuntimeState = {
+    activeRuntime: {
+      send: function send() {},
+      getSnapshot: () => ({ status: 'ready', client: { request: function request(method) { return method; } } }),
+    },
+    descriptors: new Map([['k1', {
+      version: 2, queryKey: ['chat', MSG_ID], staleTimeMs: 5000,
+      request: { method: 'chat.stream', params: { session_id: MSG_ID, text: 'SECRET-BODY' }, resultMode: 'stream', clientParams: [] },
+      dependency: { sendWithDependency: true }, clientPreloads: [],
+    }]]),
+  };
   win.__HATCH_GATEWAY_QUERY_QUEUE__ = [];
   const sandbox = { window: win, document: win.document, location: win.location, URL, Date, JSON, Map, Set, ArrayBuffer, Blob, setInterval, clearInterval, setTimeout, clearTimeout };
   loadPageScript('muse-locate.js', sandbox);
@@ -3489,7 +3514,15 @@ await test('muse locate+store probe: ws stacks, store structure, changed keys, n
   // Store dump on demand: keys/types/functions only.
   win.dispatch('message', { source: win, origin: 'https://muse.ai', data: { __abStoreDump: 1 } });
   const storeLines = lines().filter((l) => l.includes('[store]'));
-  assert.ok(storeLines.some((l) => l.includes('state topKeys(6)') && l.includes('threads')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('state topKeys(9)') && l.includes('threads')), storeLines.join(' | '));
+  // Phase 3: descriptors method catalogue, getSnapshot, populated chat.
+  assert.ok(storeLines.some((l) => l.includes('descriptors count=1')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('desc[0]') && l.includes('method=chat.stream') && l.includes('paramsKeys=[session_id,text]') && l.includes('resultMode=stream')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('activeRuntime.getSnapshot()=') && l.includes('status:string(5)')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('populated(dump) messageIds=1')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('populated message[0]=') && l.includes('role:string(4)') && l.includes('content:string(11)')), storeLines.join(' | '));
+  assert.ok(!lines().join(' ').includes('SECRET-BODY'), 'no bodies in phase-3 lines');
+  assert.ok(!lines().join(' ').includes(MSG_ID), 'no uuid ids in phase-3 lines');
   assert.ok(storeLines.some((l) => l.includes('state.threads=array(1)[{id:string(16),title:string(12),updatedAt:number}]')), storeLines.join(' | '));
   assert.ok(storeLines.some((l) => l.includes('state.authToken=string')), storeLines.join(' | '));
   assert.ok(storeLines.some((l) => l.includes('state fns(') && l.includes('state.sendMessage=fn:sendMessage/2')), storeLines.join(' | '));
