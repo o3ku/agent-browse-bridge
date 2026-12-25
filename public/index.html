@@ -2515,7 +2515,21 @@
         const r = await api('POST', '/api/ext/tokens/revoke', { id });
         if (!r || r.ok !== true) throw new Error('hub 未确认吊销');
         toast('已吊销' + (r.lastBrowser ? '，已回到 Browse（driver 未设置）' : ''));
+        // Sidebar catches up immediately, no page reload (April 2026-12-25):
+        // drop the node's sites locally first so its sessions vanish at
+        // once, clear selection if it was on that node, then refetch.
+        const node = k.browser || k.label || '';
+        if (node) {
+          for (const site of Object.keys(taskLists)) {
+            if (site === node || site.endsWith('@' + node)) delete taskLists[site];
+          }
+          focus.recent = focus.recent.filter((e) => !(e.site === node || e.site.endsWith('@' + node)));
+          saveFocus();
+          if (selected && (selected.site === node || selected.site.endsWith('@' + node))) showOverview();
+          renderTasks();
+        }
         await loadExt(true); renderSites();
+        loadTasks(true); loadStatus(true);
       } catch (e) { toast('吊销失败：' + e.message, 'error'); await loadExt(true); }
     } });
   }

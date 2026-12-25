@@ -48,6 +48,13 @@ ok(html.includes('#siteList .siteactions { margin-left:auto;') && !html.includes
 ok(html.includes('class="ghost sm ph"'), 'missing revoke keeps column via placeholder');
 // Pairing success copy stays minimal (no restart reassurance).
 ok(!html.includes('无需重启') && !html.includes('不用重启'), 'pairing success has no restart copy');
+// Revoke refreshes sidebar immediately: node sites dropped, selection
+// cleared via showOverview, lists refetched without page reload.
+ok(html.includes("site.endsWith('@' + node)") && html.includes('showOverview();'), 'revoke drops node sites and clears selection');
+ok(html.includes('loadTasks(true); loadStatus(true);'), 'revoke refetches sidebar lists');
+// Options pairing progress: waiting/authorized/rejected/timeout all update.
+ok(opts.includes('已发送配对请求，等待 hub 授权') && opts.includes('配对成功，已连接 hub')
+  && opts.includes('配对被拒绝') && opts.includes('配对超时'), 'options pairing progress states');
 
 // Sites area: paired nodes only, no delete-site anywhere.
 ok(!html.includes('data-delsite') && !html.includes('删除站点'), 'no delete-site UI');

@@ -5,6 +5,29 @@ const hostInput = document.getElementById('host');
 const portInput = document.getElementById('port');
 const statusBox = document.getElementById('status');
 const errorBox = document.getElementById('error');
+const pairMsg = document.getElementById('pairmsg');
+// Pairing progress line (April 2026-12-25): set immediately on click, then
+// driven by the connection state/detail on each status poll — authorized,
+// rejected and expired/timeout all replace the waiting text.
+let pairPending = false;
+function updatePairMsg(status) {
+  if (!pairPending && status.state !== 'pairing') return;
+  const detail = status.detail || '';
+  if (status.state === 'pairing') {
+    pairMsg.textContent = '已发送配对请求，等待 hub 授权：请在 hub 控制台主界面顶部（或设置 → 专用扩展）确认';
+  } else if (status.state === 'connected') {
+    pairMsg.textContent = '配对成功，已连接 hub';
+    pairPending = false;
+  } else if (/拒绝/.test(detail)) {
+    pairMsg.textContent = '配对被拒绝：' + detail;
+    pairPending = false;
+  } else if (/过期|超时/.test(detail)) {
+    pairMsg.textContent = '配对超时：' + detail;
+    pairPending = false;
+  } else if (pairPending) {
+    pairMsg.textContent = '正在发送配对请求，等待 hub 授权…';
+  }
+}
 
 const STATE_TEXT = {
   idle: '未连接',
@@ -34,6 +57,7 @@ async function refreshStatus() {
       );
     }
     statusBox.textContent = lines.join('\n');
+    updatePairMsg(status);
   } catch {
     statusBox.textContent = '状态：service worker 未响应（稍后重试）';
   }
@@ -49,6 +73,7 @@ async function load() {
 
 async function saveAddress(pair) {
   errorBox.textContent = '';
+  if (pair) { pairPending = true; pairMsg.textContent = '正在发送配对请求，等待 hub 授权…'; }
   let hubUrl;
   try {
     hubUrl = hubUrlFromHostPort(hostInput.value, portInput.value);
@@ -80,6 +105,7 @@ document.getElementById('save').addEventListener('click', () => saveAddress(fals
 
 document.getElementById('repair').addEventListener('click', async () => {
   errorBox.textContent = '';
+  pairPending = true; pairMsg.textContent = '正在发送配对请求，等待 hub 授权…';
   // Drop the current token locally and ask the hub again; the console
   // confirms and issues a fresh token. The old token is NOT revoked by this:
   // it stays in the hub console's token list (and keeps the old node name
@@ -93,6 +119,7 @@ document.getElementById('repair').addEventListener('click', async () => {
 
 document.getElementById('unpair').addEventListener('click', async () => {
   errorBox.textContent = '';
+  pairPending = false; pairMsg.textContent = '';
   await chrome.storage.local.remove(['token', 'browserId', 'pairedHost', 'pairRequested']);
   await chrome.storage.local.set({ paused: true });
   setTimeout(refreshStatus, 600);
@@ -221,4 +248,4 @@ async function loadProbeToggle() {
 load();
 loadLogPanel();
 loadProbeToggle();
-setInterval(refreshStatus, 2000);
+setInterval(refreshStatus, 1000);
