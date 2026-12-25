@@ -485,9 +485,9 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
                 let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
                 let files: Vec<String> = v.get("files").and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 deps.hub.bus.log("info", format!("web/web:{}:{} -> {}:{}: {}", r.site, r.name, r.site, r.name, text.chars().take(80).collect::<String>()));
-                let d = deps.clone(); let rr = r.clone(); let owned = owned_files.clone();
-                tokio::spawn(async move { let _ = d.sessions.send(&rr, &text, files).await; for f in &owned { let _ = std::fs::remove_file(f); } });
-                Ok(json!({"ok": true}))
+                let out = deps.sessions.send(&r, &text, files).await.map(|_| json!({"ok": true}));
+                for f in &owned_files { let _ = std::fs::remove_file(f); }
+                out
             }
             "decide" => {
                 let mid = v.get("messageId").and_then(|m| m.as_str()).unwrap_or("").to_string();

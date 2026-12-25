@@ -572,7 +572,7 @@ impl ExtRegistry {
             c.close(1000, "node renamed");
         }
         // Claim/last-url bookkeeping follows the node.
-        if let Some(v) = self.last_urls.lock().remove(&old) { self.last_urls.lock().insert(new.clone(), v); }
+        { let mut m=self.last_urls.lock(); if let Some(v)=m.remove(&old){ m.insert(new.clone(),v); } }
         for b in self.sites.lock().iter_mut() { if b.browser == old { b.browser = new.clone(); b.site = format!("{}@{}", b.family, new); } }
         *self.status_cache.lock() = None;
         (self.log)(format!("ext: 节点已改名 {old} -> {new}（站点列表已热更新）"));

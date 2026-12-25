@@ -201,6 +201,8 @@ pub struct Caps {
     pub archive: bool,
     pub unarchive: bool,
     pub del: bool,
+    pub upload: bool,
+    pub download: bool,
 }
 
 /// Shared helpers for adapters: eval -> typed JSON, sleep, wait_for (soft/timeout), url().

@@ -24,7 +24,7 @@ pub fn tools() -> Value {
     json!([
         {
             "name": "ask",
-            "description": "Send a message to a hark.com / muse.ai task as the user and wait for the reply. Returns the reply text; if the agent stops on a choice/approval card, returns structured JSON with outcome=\"awaiting\" and the options (present them to the user, then call decide — never approve on the user's behalf). outcome=\"timeout\" means the message WAS sent but no reply arrived in time: do not resend, read_transcript later. Replies often take tens of seconds to minutes; set a generous client timeout (>= 900 s).",
+            "description": "Send a message to a hark.com / muse.ai task as the user and wait for the reply. Returns the reply text; if a muse agent stops on a choice card, returns structured JSON with outcome=\"awaiting\" and the options (present them to the user, then call decide); hark approval cards are not yet supported. outcome=\"timeout\" means the message WAS sent but no reply arrived in time: do not resend, read_transcript later. Replies often take tens of seconds to minutes; set a generous client timeout (>= 900 s).",
             "inputSchema": { "type": "object", "properties": {
                 "site": site_schema(), "task": task_schema(), "url": url_schema(),
                 "text": { "type": "string", "description": "Message text to send." },
@@ -41,7 +41,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "read_transcript",
-            "description": "Read the most recent messages of a task as plain text (role-prefixed, attachments and pending choice/approval cards noted). This switches that site's browser tab to the task; it sends nothing.",
+            "description": "Read the most recent messages of a task as plain text (role-prefixed, attachments and pending muse choice cards noted). This switches that site's browser tab to the task; it sends nothing.",
             "inputSchema": { "type": "object", "properties": {
                 "site": site_schema(), "task": task_schema(), "url": url_schema(),
                 "limit": { "type": "integer", "minimum": 1, "maximum": 60, "description": "How many recent messages to return (default 12, max 60)." }
@@ -62,7 +62,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "create_task",
-            "description": "Create a new task: a muse side chat or a hark project. name/text is the FIRST MESSAGE sent into it (hark: empty sends a greeting; muse: empty leaves an empty side chat). Returns the created task; the tab is left showing it.",
+            "description": "Create a new task: a muse side chat or a hark project. name/text is the FIRST MESSAGE sent into it (hark: empty sends a greeting; muse: first message required, empty is rejected). Returns the created task; the tab is left showing it.",
             "inputSchema": { "type": "object", "properties": {
                 "site": site_schema(),
                 "name": { "type": "string", "description": "First message text (same as text; name wins when both are given)." },
@@ -71,7 +71,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "decide",
-            "description": "Answer a pending choice (muse) / approval (hark) card in a task by picking one of its options, exactly as reported by ask (outcome=awaiting) or read_transcript. Only call after the user has explicitly chosen; never approve on the user's behalf. Returns no follow-up reply — poll read_transcript/status afterwards.",
+            "description": "Answer a pending muse choice card (hark approval decide is not supported yet and errors explicitly) in a task by picking one of its options, exactly as reported by ask (outcome=awaiting) or read_transcript. Only call after the user has explicitly chosen; never approve on the user's behalf. Returns no follow-up reply — poll read_transcript/status afterwards.",
             "inputSchema": { "type": "object", "properties": {
                 "site": site_schema(), "task": task_schema(), "url": url_schema(),
                 "option": { "type": "string", "description": "The exact option string from the card." },

@@ -289,6 +289,7 @@ impl SiteAdapter for MuseAdapter {
             }
         }
         let act = self.activity().await.unwrap_or_default();
+        let approval = msgs.iter().rev().find_map(|m| m.approval.clone());
         let sig = msgs.last().map(|m| format!("{}|{}|{}", msgs.len(), m.id, m.text.len())).unwrap_or_default();
         Ok(PageState {
             url: self.base().url().await.unwrap_or_default(),
@@ -296,7 +297,7 @@ impl SiteAdapter for MuseAdapter {
             after_user: direct_links(after.trim()),
             len,
             busy: act.busy,
-            approval: None,
+            approval,
             sig,
         })
     }
@@ -343,7 +344,7 @@ impl SiteAdapter for MuseAdapter {
 
     async fn load_older(&self) -> Result<bool> {
         let before = *self.last_history_count.lock();
-        *self.history_limit.lock() = (*self.history_limit.lock() * 2).min(2000);
+        { let mut l=self.history_limit.lock(); *l=(*l*2).min(2000); }
         let (msgs, _) = self.history_messages().await?;
         Ok(msgs.len() > before)
     }
@@ -391,6 +392,17 @@ impl SiteAdapter for MuseAdapter {
             bail!("muse: 审批 decide 方法未确认，不能用 approve/deny；选择卡请传选项原文");
         }
         if !self.shows_task(task).await? { self.open_task(task).await?; }
+        // Validate against the pending card in THIS session: stale
+        // cards / repeat picks / invalid options error instead of
+        // sending stray text.
+        let (msgs, _) = self.history_messages().await?;
+        let card = msgs.iter().rev().find_map(|m| m.approval.clone()).filter(|c| c.selected.is_none());
+        match card {
+            Some(c) if !_message_id.is_empty() && c.message_id != _message_id => bail!("muse: 选择卡已过期（message_id 不匹配），刷新转录确认"),
+            Some(c) if !c.options.iter().any(|o| o == &label) => bail!("muse: 选项不在当前选择卡中：{label}"),
+            None => bail!("muse: 当前会话没有待处理的选择卡"),
+            _ => {}
+        }
         // Observed widget-option flow sends the option text via
         // chat.stream; do exactly that, addressed to this session.
         let mut req = json!({"op": "decide", "text": label});
@@ -414,7 +426,7 @@ impl SiteAdapter for MuseAdapter {
         // Only borrowed-connection-confirmed writes. rename/archive/
         // unarchive/stop methods are unobserved; caps off hides their
         // console entries instead of offering DOM-era buttons that fail.
-        Caps { create: true, stop: false, rename: false, archive: false, unarchive: false, del: true }
+        Caps { create: true, del: true, ..Caps::default() }
     }
 
     async fn create_task(&self, first_text: &str) -> Result<Task> {

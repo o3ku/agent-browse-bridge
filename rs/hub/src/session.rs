@@ -472,8 +472,9 @@ impl Sessions {
             a.open_task(&task).await?;
             self.verify_page(&a, &task).await?;
             if !files2.is_empty() { a.upload_files(&task, &files2).await?; }
+            let baseline = a.read_state(&text2).await.map(|s| s.after_user).unwrap_or_default();
             a.send(&text2).await?;
-            let (text_out, timed_out, _ms, _interrupted) = wait_reply(a.clone(), &text2, &tracker, |s| {
+            let (text_out, timed_out, _ms, _interrupted) = wait_reply(a.clone(), &text2, &baseline, &tracker, |s| {
                 if let Some(ap) = &s.approval {
                     hub.approvals.lock().insert(chat_key2.clone(), crate::hub::Pending { site: r.site.clone(), task: task.clone(), approval: ap.clone() });
                     *awaiting2.lock() = Some(ap.clone());
@@ -489,7 +490,7 @@ impl Sessions {
         if timed_out { self.hub.bus.log("error", format!("{chat_key} timed out in {secs}s · {label} chars")); }
         else if pending.is_some() { self.hub.bus.log("info", format!("{chat_key} awaiting decision in {secs}s · {label} chars")); }
         else { self.hub.bus.log("info", format!("{chat_key} done in {secs}s · {label} chars")); }
-        let text_out = if timed_out { String::new() } else { reply };
+        let text_out = reply;
         let _ = timeout_ms;
         if let Some(ap) = pending {
             let kind = match ap.kind { ApprovalKind::Choice => "choice", ApprovalKind::Approval => "approval" };

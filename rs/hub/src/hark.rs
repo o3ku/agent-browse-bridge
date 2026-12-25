@@ -331,7 +331,8 @@ impl SiteAdapter for HarkAdapter {
         if text.trim().is_empty() && attachments.is_empty() {
             bail!("hark: nothing to send");
         }
-        self.api(json!({"op": "send", "id": id, "message": text, "attachments": attachments})).await?;
+        self.api(json!({"op": "send", "id": id.clone(), "message": text, "attachments": attachments})).await?;
+        self.hist_cache.lock().remove(&id);
         Ok(())
     }
 
@@ -457,7 +458,7 @@ impl SiteAdapter for HarkAdapter {
         Ok(vec![tx.messages.iter().rev().take(3).map(|m| m.text.clone()).collect::<Vec<_>>().join("\n")])
     }
 
-    fn caps(&self) -> Caps { Caps { create: true, rename: true, archive: true, del: true, ..Caps::default() } }
+    fn caps(&self) -> Caps { Caps { create: true, rename: true, archive: true, del: true, upload: true, download: true, ..Caps::default() } }
 
     async fn create_task(&self, first_text: &str) -> Result<Task> {
         self.ensure_ready().await?;

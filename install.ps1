@@ -21,7 +21,7 @@ param(
   [string]$Repo = $(if ($env:AGENT_BRIDGE_REPO) { $env:AGENT_BRIDGE_REPO } else { 'o3ku/agent-browse-bridge' }),
   # browse (default) = Browse relay + the Chrome Web Store extension; extension = the hub's own MV3 extension
   # (extension/ in the zip, load-unpacked; it auto-requests pairing, confirmed in the console). With `extension`, steps 2-3 are skipped.
-  [ValidateSet('browse','extension')][string]$Driver = 'browse',
+  [ValidateSet('browse','extension')][string]$Driver = 'extension',
   [switch]$Uninstall,
   [switch]$NoStart,
   [switch]$NoOpen,       # do not open the console/guide page at the end (also $env:AGENT_BRIDGE_NO_OPEN=1)

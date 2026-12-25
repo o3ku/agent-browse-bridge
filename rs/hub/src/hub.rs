@@ -194,6 +194,7 @@ impl Drop for WakeGuard {
 pub async fn wait_reply(
     adapter: Arc<dyn SiteAdapter>,
     user_text: &str,
+    baseline: &str,
     opts: &crate::types::TrackerOptions,
     mut on_tick: impl FnMut(&crate::types::PageState) -> bool,
 ) -> Result<(String, bool, u64, bool)> {
@@ -213,7 +214,7 @@ pub async fn wait_reply(
         let stable = s.len as i64 == last_len;
         last_len = s.len as i64;
         if s.busy { was_busy = true; }
-        if saw_user && !s.after_user.is_empty() && !s.busy && stable {
+        if saw_user && !s.after_user.is_empty() && (was_busy || s.after_user != baseline) && !s.busy && stable {
             // A page that was generating and then went idle is done — one quiet poll suffices. Without that signal
             // (instant reply) keep the conservative quiet_polls.
             let need = if was_busy { 1 } else { opts.quiet_polls };

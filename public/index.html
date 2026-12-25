@@ -1486,18 +1486,16 @@
   }
   const baseName = (n) => n.replace(/ #\d+$/, '');
   async function createTask(site) {
-    // hark has no empty new chat: the first message is the create payload (name = first message).
-    if (familyOf(site) === 'hark') {
+    // Both sites need a first message to create (muse empty create unconfirmed).
+    {
       dialog((d, close) => {
-        d.innerHTML = '<h3>新建 hark 会话</h3><p>hark 需要用首条消息开启新会话，输入后直接发送。</p><textarea placeholder="首条消息…" aria-label="首条消息"></textarea><div class="row"><button class="cancel">取消</button><button class="primary">发送并新建</button></div>';
+        d.innerHTML = '<h3>新建会话</h3><p>需要用首条消息开启新会话，输入后直接发送。</p><textarea placeholder="首条消息…" aria-label="首条消息"></textarea><div class="row"><button class="cancel">取消</button><button class="primary">发送并新建</button></div>';
         const ta = d.querySelector('textarea'); ta.focus();
         const go = () => { const v = ta.value.trim(); if (!v) { ta.focus(); return; } close(); void doCreate(site, v); };
         d.querySelector('.primary').onclick = go; d.querySelector('.cancel').onclick = close;
         ta.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); } if (e.key === 'Escape') close(); };
       });
-      return;
     }
-    void doCreate(site, '');
   }
   async function doCreate(site, name) {
     try {
@@ -2247,6 +2245,8 @@
     return name;
   };
   const addFiles = (list, fromPaste) => {
+    const caps = selected ? (status?.caps || {})[selected.site] : null;
+    if (caps && caps.upload === false) { toast('当前站点不支持附件上传', 'error'); return false; }
     let added = 0, total = pending.reduce((sum, f) => sum + f.size, 0);
     const rejected = [];
     for (const raw of list) {
@@ -2274,7 +2274,7 @@
     updateComposer();
   };
   outText.addEventListener('input', updateComposer);
-  $('#attachBtn').onclick = () => $('#fileInput').click();
+  $('#attachBtn').onclick = () => { const caps = selected ? (status?.caps || {})[selected.site] : null; if (caps && caps.upload === false) { toast('当前站点不支持附件上传', 'error'); return; } $('#fileInput').click(); };
   $('#fileInput').onchange = () => { addFiles([...$('#fileInput').files]); $('#fileInput').value = ''; };
   // Ctrl+V with files/images on the clipboard queues them as attachments; plain-text paste is untouched.
   outText.addEventListener('paste', (ev) => {

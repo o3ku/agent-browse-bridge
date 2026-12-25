@@ -161,4 +161,14 @@ ok(sess.includes('frequent_switching_never_crosses_content')
   ok(!html.includes('e.textContent = t.error'), 'no full error paragraph in sidebar');
 }
 
+// Issue #12 regressions.
+const museRs = read('rs/hub/src/muse.rs'), extRs = read('rs/hub/src/ext.rs'), install = read('install.ps1');
+ok(!museRs.includes('*self.history_limit.lock() = (*self.history_limit.lock()'), 'load_older single guard (no self-lock)');
+ok(!extRs.includes('last_urls.lock().remove(&old) { self.last_urls.lock()'), 'rename single guard (no self-lock)');
+ok(web.includes('deps.sessions.send(&r, &text, files).await') && !web.includes('tokio::spawn(async move { let _ = d.sessions.send'), 'console send awaits submission');
+ok(sess.includes('let baseline = a.read_state') && hubRs.includes('s.after_user != baseline'), 'ask baseline guards stale reply');
+ok(!sess.includes('if timed_out { String::new() }'), 'ask timeout keeps partial');
+ok(!html.includes("void doCreate(site, '');") || html.includes('需要用首条消息开启新会话'), 'create asks first message');
+ok(html.includes('caps.upload === false'), 'attach disabled when caps.upload false');
+ok(install.includes("$Driver = 'extension'"), 'installer defaults to extension driver');
 console.log(`console-contract: ${n} checks passed`);
