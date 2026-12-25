@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 const BUSY_MS: u64 = 20_000;
 const STUCK_MS: u64 = 90_000;
@@ -53,13 +53,61 @@ pub struct TabOpts {
     pub group: Option<String>,
 }
 
+
+/// Per-tab serial gate with two lanes (April 2026-12-25: muse list
+/// burned its 15 s budget queued behind activity/probe polls on the
+/// FIFO chain). High lane = user-facing api ops (list/history/send
+/// via eval_timeout); low lane = polls/heartbeat. A high waiter jumps
+/// queued low waiters; the holder is never preempted. Timeout errors
+/// carry holder + waiter counts so a hang is diagnosable from the log.
+#[derive(Default)]
+struct GateState { holder: Option<(String, Instant)>, high_waiters: usize, low_waiters: usize }
+#[derive(Default)]
+struct TabGate { state: Mutex<GateState>, notify: Notify }
+struct GateGuard(Arc<TabGate>);
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        self.0.state.lock().holder = None;
+        self.0.notify.notify_waiters();
+    }
+}
+impl TabGate {
+    async fn acquire(self: &Arc<Self>, name: &str, high: bool, deadline: Instant) -> std::result::Result<GateGuard, String> {
+        let mut counted = false;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = self.state.lock();
+                if st.holder.is_none() && (high || st.high_waiters == 0) {
+                    if counted { if high { st.high_waiters -= 1; } else { st.low_waiters -= 1; } }
+                    st.holder = Some((name.to_string(), Instant::now()));
+                    return Ok(GateGuard(self.clone()));
+                }
+                if !counted {
+                    counted = true;
+                    if high { st.high_waiters += 1; } else { st.low_waiters += 1; }
+                }
+            }
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() || tokio::time::timeout(remain, notified).await.is_err() {
+                let mut st = self.state.lock();
+                if counted { if high { st.high_waiters -= 1; } else { st.low_waiters -= 1; } }
+                let holder = st.holder.as_ref().map(|(n, t)| format!("{n} for {:.1}s", t.elapsed().as_secs_f64())).unwrap_or_else(|| "none".into());
+                return Err(format!("queue: holder={holder} high_waiters={} low_waiters={}", st.high_waiters, st.low_waiters));
+            }
+        }
+    }
+}
+
 pub struct Browse {
     relay: String,
     token: String,
     cli: String,
     auto_start: bool,
     client: Client<HttpConnector, http_body_util::Full<bytes::Bytes>>,
-    tab_chains: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    tab_chains: Arc<Mutex<HashMap<String, Arc<TabGate>>>>,
     tab_opts: Arc<Mutex<HashMap<String, TabOpts>>>,
     tab_browser: Arc<Mutex<HashMap<String, String>>>,
     /// tab slug -> site family (`muse`/`hark`). The slug of `muse@116.vivaldi` is
@@ -126,8 +174,8 @@ impl Browse {
         }
     }
 
-    fn chain(&self, tab: &str) -> Arc<AsyncMutex<()>> {
-        self.tab_chains.lock().entry(tab.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+    fn chain(&self, tab: &str) -> Arc<TabGate> {
+        self.tab_chains.lock().entry(tab.to_string()).or_insert_with(|| Arc::new(TabGate::default())).clone()
     }
 
     /// When the tab last had a real (non-heartbeat) relay call, if ever in this process.
@@ -140,15 +188,19 @@ impl Browse {
 
     /// One call at a time per tab; retries "busy"; re-spawns the relay when it is down; recovers a stuck tab.
     pub async fn call(&self, name: &str, args: Value, timeout_ms: u64) -> Result<Value> {
-        self.call_impl(name, args, timeout_ms, true).await
+        self.call_impl(name, args, timeout_ms, true, false).await
+    }
+    /// High-lane variant: user-facing ops jump queued polls.
+    pub async fn call_prio(&self, name: &str, args: Value, timeout_ms: u64) -> Result<Value> {
+        self.call_impl(name, args, timeout_ms, true, true).await
     }
 
     /// Heartbeat variant: same path, but does not count as tab activity for the skip check.
     pub async fn call_heartbeat(&self, name: &str, args: Value, timeout_ms: u64) -> Result<Value> {
-        self.call_impl(name, args, timeout_ms, false).await
+        self.call_impl(name, args, timeout_ms, false, false).await
     }
 
-    async fn call_impl(&self, name: &str, args: Value, timeout_ms: u64, touch: bool) -> Result<Value> {
+    async fn call_impl(&self, name: &str, args: Value, timeout_ms: u64, touch: bool, high: bool) -> Result<Value> {
         let t0 = Instant::now();
         // `tabs new` addresses the tab by `id`, every other call by `tab`;
         // missing the `id` form sent family "" to the extension
@@ -156,7 +208,7 @@ impl Browse {
         let tab = args.get("tab").and_then(|t| t.as_str())
             .or_else(|| args.get("id").and_then(|t| t.as_str()))
             .unwrap_or("").to_string();
-        if let Some(ext) = self.ext() { return self.ext_call(&ext, name, args, timeout_ms, touch).await; }
+        if let Some(ext) = self.ext() { return self.ext_call(&ext, name, args, timeout_ms, touch, high).await; }
         if touch && !tab.is_empty() { self.last_call.lock().insert(tab.clone(), Instant::now()); }
         // Scope every tab call to the browser that owns the tab id. Two browsers may use the same tab id
         // (`muse` in Edge, `muse-he` in Helium is the convention, but after a browser restart the relay resolves a bare
@@ -171,10 +223,10 @@ impl Browse {
         let chain = self.chain(&tab);
         // Queueing behind another call on this tab counts against the budget:
         // a poll must not hang unboundedly behind a 2-minute send eval.
-        let _permit = match tokio::time::timeout(Duration::from_millis(timeout_ms), chain.lock()).await {
+        let _permit = match chain.acquire(name, high, t0 + Duration::from_millis(timeout_ms)).await {
             Ok(p) => p,
-            Err(_) => {
-                let e = BrowseError::msg(name, format!("queued: deadline expired before {name} was sent (tab busy/queueing); page not contacted"));
+            Err(diag) => {
+                let e = BrowseError::msg(name, format!("queued: deadline expired before {name} was sent ({diag}); page not contacted"));
                 if let Some(f) = &self.on_call { f(name, t0.elapsed().as_millis() as u64, false, Some(&e.message)); }
                 return Err(anyhow!(e));
             }
@@ -579,7 +631,13 @@ impl Browse {
     /// Caller-chosen budget (muse borrowed-connection ops: one gateway
     /// round trip must fail segmented, well under the console's 25 s).
     pub async fn eval_timeout(&self, tab: &str, expression: &str, timeout_ms: u64) -> Result<Value> {
-        self.eval_budget(tab, expression, timeout_ms).await
+        // User-facing api ops (muse/hark list/history/send): high lane,
+        // never queued behind activity/probe polls.
+        let r = self.call_prio("eval", json!({"tab":tab,"expression":expression}), timeout_ms).await?;
+        if let Some(o) = r.as_object() {
+            if let Some(v) = o.get("value") { return Ok(v.clone()); }
+        }
+        Ok(r)
     }
     async fn eval_budget(&self, tab: &str, expression: &str, timeout_ms: u64) -> Result<Value> {
         let r = self.call("eval", json!({"tab":tab,"expression":expression}), timeout_ms).await?;
@@ -633,7 +691,7 @@ impl Browse {
     /// method on the (browser, family) that owns the tab (docs/ext-protocol.md §4). Same per-tab chain, same
     /// trace, same "driver down -> wait -> retry once" shape as the relay path; `not_claimed`/`tab_gone` on an
     /// idempotent method re-run the claim allocation once before giving up.
-    async fn ext_call(&self, ext: &Arc<crate::ext::ExtRegistry>, name: &str, args: Value, timeout_ms: u64, touch: bool) -> Result<Value> {
+    async fn ext_call(&self, ext: &Arc<crate::ext::ExtRegistry>, name: &str, args: Value, timeout_ms: u64, touch: bool, high: bool) -> Result<Value> {
         let t0 = Instant::now();
         let deadline = t0 + Duration::from_millis(timeout_ms);
         // `tabs new` addresses the tab by `id`, every other call by `tab`;
@@ -661,10 +719,10 @@ impl Browse {
             .unwrap_or_default();
         let chain = self.chain(&tab);
         // Queueing counts against the deadline (see relay path).
-        let _permit = match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), chain.lock()).await {
+        let _permit = match chain.acquire(name, high, deadline).await {
             Ok(p) => p,
-            Err(_) => {
-                let e = BrowseError::msg(name, format!("queued: deadline expired before {method} was sent (tab busy/queueing); page not contacted"));
+            Err(diag) => {
+                let e = BrowseError::msg(name, format!("queued: deadline expired before {method} was sent ({diag}); page not contacted"));
                 self.trace(name, t0, false, Some(&e.message));
                 return Err(anyhow!(e));
             }
@@ -820,6 +878,27 @@ fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static
 #[cfg(test)]
 mod ext_request_tests {
     use super::*;
+    #[tokio::test]
+    async fn tab_gate_high_lane_jumps_low_queue_and_diag_names_holder() {
+        let gate = Arc::new(TabGate::default());
+        let far = Instant::now() + Duration::from_secs(5);
+        let holder = gate.acquire("eval", false, far).await.unwrap();
+        // Low waiter queues first, high waiter second; on release the
+        // high lane (list) must win over the queued poll.
+        let g = gate.clone();
+        let low = tokio::spawn(async move { g.acquire("eval", false, far).await.map(|_| "low") });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let g = gate.clone();
+        let high = tokio::spawn(async move { g.acquire("eval", true, far).await.map(|_| "high") });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // A short-deadline waiter times out with queue diagnostics.
+        let diag = gate.acquire("eval", true, Instant::now() + Duration::from_millis(20)).await.err().unwrap();
+        assert!(diag.contains("holder=eval") && diag.contains("high_waiters=1") && diag.contains("low_waiters=1"), "{diag}");
+        drop(holder);
+        assert_eq!(high.await.unwrap().unwrap(), "high", "list jumps queued poll");
+        // high guard dropped at end of its task; low proceeds next.
+        assert_eq!(low.await.unwrap().unwrap(), "low");
+    }
     #[test]
     fn relay_vocabulary_maps_to_protocol_methods() {
         let (m, p, i) = ext_request("eval", &json!({"tab":"muse","expression":"1+1"})).unwrap().unwrap();

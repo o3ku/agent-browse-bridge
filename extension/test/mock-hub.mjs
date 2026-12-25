@@ -3859,6 +3859,49 @@ await test('muse api script: borrowed-connection list/history/send/create/decide
   assert.ok(bad.error.includes('shape unrecognised') && bad.error.includes('unexpected'), bad.error);
 });
 
+await test('muse api script: hung sendRequest times out, idempotent list retries, send does not', async () => {
+  const code = readFileSync(new URL('../../page/muse/api.js', import.meta.url), 'utf8');
+  let listCalls = 0; let streamCalls = 0;
+  const win = {
+    __hatchEarlyGatewayRuntimeState: {
+      activeTargetKey: 'tk-1',
+      activeRuntime: { getSnapshot: () => ({
+        isConnected: false, connectionState: 'reconnecting',
+        ensureLiveConnection: () => {},
+        onEvent: () => {},
+        sendRequest: (name) => {
+          if (name === 'sessions.list') {
+            listCalls += 1;
+            // First call hangs forever (dead connection generation,
+            // April 2026-12-25); the retry on a fresh snapshot works.
+            return listCalls === 1 ? new Promise(() => {})
+              : Promise.resolve({ sessions: [{ session_id: 'main-1', is_primary: true, is_thread: false }] });
+          }
+          streamCalls += 1;
+          return new Promise(() => {});
+        },
+      }) },
+    },
+    __hatch_store__: { getState: () => ({ chat: {}, activity: {}, composer: {} }) },
+  };
+  const run = async (req) => {
+    const sandbox = {
+      window: win, location: { href: 'https://muse.ai/' },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      crypto: { randomUUID: () => 'hint-uuid-1' },
+      setTimeout, clearTimeout,
+    };
+    return JSON.parse(await vm.runInNewContext(code.replace('{{=req}}', JSON.stringify(req)), sandbox));
+  };
+  const list = await run({ op: 'list', callTimeoutMs: 50 });
+  assert.equal(list.sessions.length, 1, 'hung list retried and succeeded');
+  assert.equal(listCalls, 2);
+  const send = await run({ op: 'send', text: 'hi', sessionId: 'main-1', callTimeoutMs: 50 });
+  assert.ok(send.error.includes('chat.stream timed out after 50ms'), send.error);
+  assert.ok(send.error.includes('connectionState=reconnecting'), send.error);
+  assert.equal(streamCalls, 1, 'write never retries (no double-send)');
+});
+
 await test('muse api script: idle-released runtime woken via INIT, retained, diag shapes', async () => {
   const code = readFileSync(new URL('../../page/muse/api.js', import.meta.url), 'utf8');
   const run = async (req, win) => {

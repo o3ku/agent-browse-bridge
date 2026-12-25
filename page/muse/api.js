@@ -211,8 +211,9 @@
   };
   // After a page (re)load / remote-sync navigation the gateway
   // runtime appears seconds later; poll within the op budget instead
-  // of failing the first call. 10 s fits the 15 s history budget.
-  const waitSnapshot = async (ms = req.waitMs || 10000) => {
+  // of failing the first call. 6 s wait + 6 s call (+ one idempotent
+  // retry) stays inside the hub's 15 s list/history budget.
+  const waitSnapshot = async (ms = req.waitMs || 6000) => {
     const t0 = Date.now();
     for (;;) {
       try { return snapshotNow(); } catch (e) {
@@ -247,14 +248,41 @@
     on('approvals.snapshot', () => { tap.approvalsAt = Date.now(); });
     on('activity.updated', () => { tap.activityAt = Date.now(); });
   };
-  const call = async (name, params) => {
+  // A sendRequest promise can hang forever while the gateway is
+  // reconnecting (April 2026-12-25: page's own sessions.list fine,
+  // hub list eval burned the whole 15 s budget). Bound every call;
+  // idempotent reads retry once on a fresh snapshot. Writes never
+  // retry (chat.stream could double-send) but still time out.
+  const IDEMPOTENT = /^(sessions\.list|sessions\.get|chat\.history)$/;
+  const callOnce = async (name, params, timeoutMs) => {
     const snap = await waitSnapshot();
     tapEvents(snap);
     // expectedGatewayTargetKey: the page passes it; mirror when known.
     const opts = {};
     const g = window.__hatchEarlyGatewayRuntimeState;
     if (g && g.activeTargetKey) opts.expectedGatewayTargetKey = g.activeTargetKey;
-    return snap.sendRequest(name, params, opts);
+    const p = snap.sendRequest(name, params, opts);
+    if (typeof setTimeout !== 'function') return p;
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(
+        `muse api: ${name} timed out after ${timeoutMs}ms ` +
+        `(connectionState=${str(snap.connectionState) || '?'} isConnected=${String(snap.isConnected)}; gateway reconnecting?)`)), timeoutMs);
+    });
+    try { return await Promise.race([p, timeout]); }
+    finally { if (timer && typeof clearTimeout === 'function') clearTimeout(timer); }
+  };
+  const call = async (name, params) => {
+    const timeoutMs = req.callTimeoutMs || 6000;
+    try {
+      return await callOnce(name, params, timeoutMs);
+    } catch (e) {
+      if (!IDEMPOTENT.test(name) || !/timed out/.test(String(e && e.message || e))) throw e;
+      // Fresh snapshot + wake: the hung promise belonged to a dead
+      // connection generation.
+      try { const s = snapshotNow(); if (typeof s.ensureLiveConnection === 'function') s.ensureLiveConnection(); } catch { /* retry surfaces it */ }
+      return callOnce(name, params, timeoutMs);
+    }
   };
   const findArray = (v, keys) => {
     if (Array.isArray(v)) return v;

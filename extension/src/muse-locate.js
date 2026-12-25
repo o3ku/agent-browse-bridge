@@ -98,7 +98,7 @@
   // SW 120/min probe gate (tabs.js) and ring eviction (logbook.js)
   // all exempt them. Phase 6: the refresh flood ate the SW gate and
   // April's send line never landed.
-  const PRIORITY_LINE = /\[store\] (sendRequest|send-miss|send-signal|gateway hooks|runtime|snapshot replaced|diag)|name=(chat\.|chats\.|session\.|sessions\.list)/;
+  const PRIORITY_LINE = /\[store\] (send-miss|send-signal|gateway hooks|runtime|snapshot replaced|diag)|name=(chat\.|chats\.|session\.|sessions\.list)/;
   const isPriorityLine = (line) => PRIORITY_LINE.test(line);
   const post = (line) => {
     try { window.postMessage({ __abApiProbe: 1, line }, location.origin); } catch { /* teardown */ }
@@ -444,7 +444,10 @@
       return;
     }
     const m = shouldReportCall(`${key}-result:${name}`);
-    if (m) reportChunked(`[store] ${key} result#${m} name=${name} `, skel(v, 4, ''));
+    // Non-priority results: top-level keys only, one line. Depth-4
+    // skeletons of vm.health/chat.themes/avatar.assets flooded the
+    // log (20 chunks each) and the SW with it (April 2026-12-25).
+    if (m) report(`[store] ${key} result#${m} name=${name} ${skel(v, 1, '')}`);
   };
   // Method/event name may be arg0 string, arg0.method, arg0.request.method,
   // arg0.type/name/event. Short enum only; anything else is a length.
