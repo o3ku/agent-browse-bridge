@@ -61,7 +61,14 @@ pub struct TabOpts {
 /// queued low waiters; the holder is never preempted. Timeout errors
 /// carry holder + waiter counts so a hang is diagnosable from the log.
 #[derive(Default)]
-struct GateState { holder: Option<(String, Instant)>, high_waiters: usize, low_waiters: usize }
+struct GateState {
+    holder: Option<(String, Instant)>,
+    // FIFO tickets per lane: high jumps low, but order within a lane
+    // is preserved (concurrent switches must stay last-wins ordered).
+    high_queue: std::collections::VecDeque<u64>,
+    low_queue: std::collections::VecDeque<u64>,
+    next_ticket: u64,
+}
 #[derive(Default)]
 struct TabGate { state: Mutex<GateState>, notify: Notify }
 struct GateGuard(Arc<TabGate>);
@@ -73,29 +80,45 @@ impl Drop for GateGuard {
 }
 impl TabGate {
     async fn acquire(self: &Arc<Self>, name: &str, high: bool, deadline: Instant) -> std::result::Result<GateGuard, String> {
-        let mut counted = false;
+        let mut ticket: Option<u64> = None;
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let mut st = self.state.lock();
-                if st.holder.is_none() && (high || st.high_waiters == 0) {
-                    if counted { if high { st.high_waiters -= 1; } else { st.low_waiters -= 1; } }
+                let eligible = st.holder.is_none() && match ticket {
+                    None => st.high_queue.is_empty() && (high || st.low_queue.is_empty()),
+                    Some(t) => if high { st.high_queue.front() == Some(&t) }
+                               else { st.high_queue.is_empty() && st.low_queue.front() == Some(&t) },
+                };
+                if eligible {
+                    if let Some(t) = ticket {
+                        let q = if high { &mut st.high_queue } else { &mut st.low_queue };
+                        if q.front() == Some(&t) { q.pop_front(); }
+                    }
                     st.holder = Some((name.to_string(), Instant::now()));
                     return Ok(GateGuard(self.clone()));
                 }
-                if !counted {
-                    counted = true;
-                    if high { st.high_waiters += 1; } else { st.low_waiters += 1; }
+                if ticket.is_none() {
+                    st.next_ticket += 1;
+                    let t = st.next_ticket;
+                    ticket = Some(t);
+                    if high { st.high_queue.push_back(t); } else { st.low_queue.push_back(t); }
                 }
             }
             let remain = deadline.saturating_duration_since(Instant::now());
             if remain.is_zero() || tokio::time::timeout(remain, notified).await.is_err() {
                 let mut st = self.state.lock();
-                if counted { if high { st.high_waiters -= 1; } else { st.low_waiters -= 1; } }
+                if let Some(t) = ticket {
+                    let q = if high { &mut st.high_queue } else { &mut st.low_queue };
+                    q.retain(|x| *x != t);
+                }
                 let holder = st.holder.as_ref().map(|(n, t)| format!("{n} for {:.1}s", t.elapsed().as_secs_f64())).unwrap_or_else(|| "none".into());
-                return Err(format!("queue: holder={holder} high_waiters={} low_waiters={}", st.high_waiters, st.low_waiters));
+                let diag = format!("queue: holder={holder} high_waiters={} low_waiters={}", st.high_queue.len(), st.low_queue.len());
+                drop(st);
+                self.notify.notify_waiters();
+                return Err(diag);
             }
         }
     }
