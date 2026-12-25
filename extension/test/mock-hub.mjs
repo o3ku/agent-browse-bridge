@@ -547,6 +547,42 @@ await test('pure helpers: hub address, browser kind, browserId, backoff, eval se
   assert.throws(() => hubUrlFromAddress('evil.example:99999'), /端口/);
   assert.equal(addressOfHubUrl('ws://192.168.1.5:4000/api/ext'), '192.168.1.5:4000');
   assert.equal(addressOfHubUrl(undefined), '127.0.0.1:3220');
+  // Issue #13 item 5: full URLs keep scheme + port semantics.
+  assert.equal(hubUrlFromAddress('wss://hub.example:3220/api/ext'), 'wss://hub.example:3220/api/ext',
+    'wss never downgrades to ws');
+  assert.equal(hubUrlFromAddress('wss://hub.example/api/ext'), 'wss://hub.example/api/ext',
+    'port-less wss keeps 443 semantics, not 3220');
+  assert.equal(hubUrlFromAddress('ws://hub.example/api/ext'), 'ws://hub.example/api/ext',
+    'port-less ws keeps 80 semantics, not 3220');
+  assert.equal(hubUrlFromAddress('ws://hub.example:80/api/ext'), 'ws://hub.example/api/ext',
+    'explicit ws default port preserved (normalized port-less)');
+  assert.equal(hubUrlFromAddress('wss://hub.example:443/api/ext'), 'wss://hub.example/api/ext',
+    'explicit wss default port preserved (normalized port-less)');
+  assert.equal(hubUrlFromAddress('ws://[::1]:3220/api/ext'), 'ws://[::1]:3220/api/ext',
+    'full IPv6 URL: no double brackets');
+  assert.equal(hubUrlFromAddress('wss://[::1]/api/ext'), 'wss://[::1]/api/ext');
+  assert.equal(hubUrlFromAddress('[::1]'), 'ws://[::1]:3220/api/ext', 'bare IPv6 defaults ws+3220');
+  assert.equal(hubUrlFromAddress('hub.example'), 'ws://hub.example:3220/api/ext', 'bare host defaults ws+3220');
+  for (const bad of ['http://hub.example:3220/api/ext', 'https://hub.example/api/ext', 'ftp://hub.example/x']) {
+    assert.throws(() => hubUrlFromAddress(bad), /ws/, `unsupported scheme rejected: ${bad}`);
+  }
+  // addressOfHubUrl round-trips every normalized form; plain ws:port
+  // still displays compactly, wss/port-less as the full URL.
+  assert.equal(addressOfHubUrl('wss://hub.example:3220/api/ext'), 'wss://hub.example:3220/api/ext');
+  assert.equal(addressOfHubUrl('wss://hub.example/api/ext'), 'wss://hub.example/api/ext');
+  assert.equal(addressOfHubUrl('ws://hub.example/api/ext'), 'ws://hub.example/api/ext');
+  assert.equal(addressOfHubUrl('ws://[::1]:3220/api/ext'), '[::1]:3220');
+  for (const input of ['127.0.0.1:3220', '192.168.1.5', '[::1]:3220', '[::1]',
+    'ws://192.168.1.5:4000/api/ext', 'wss://hub.example:3220/api/ext',
+    'wss://hub.example/api/ext', 'ws://hub.example/api/ext',
+    'ws://hub.example:80/api/ext', 'wss://hub.example:443/api/ext',
+    'ws://[::1]:3220/api/ext', 'wss://[::1]/api/ext']) {
+    const stored = hubUrlFromAddress(input);
+    assert.equal(hubUrlFromAddress(addressOfHubUrl(stored)), stored,
+      `round-trip ${input} -> ${stored} -> ${addressOfHubUrl(stored)}`);
+  }
+  assert.deepEqual(parseHubUrl('wss://hub.example/api/ext'), { host: 'hub.example', port: 443 });
+  assert.deepEqual(parseHubUrl('ws://hub.example/api/ext'), { host: 'hub.example', port: 80 });
   assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36 Edg/131.0'), 'edge');
   assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36 Vivaldi/7.0'), 'vivaldi');
   assert.equal(detectBrowserKind('', [{ brand: 'Microsoft Edge' }, { brand: 'Chromium' }]), 'edge');

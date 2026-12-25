@@ -6,7 +6,7 @@
 //! Endpoint shapes from the 2026-12-25 probe logs: conversations
 //! list/create/rename/delete, messages/history, messages/send,
 //! conversations/status, files presign -> S3 PUT -> finalize.
-use crate::adapter::{safe_file_name, AdapterContext, Base, Caps, Probe, SiteAdapter};
+use crate::adapter::{safe_file_name, AdapterContext, Base, Caps, NavSync, Probe, SiteAdapter};
 use crate::types::*;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -28,8 +28,9 @@ pub struct HarkAdapter {
     has_more: Mutex<bool>,
     /// Messages accumulated across load_older pages, oldest first.
     accumulated: Mutex<Vec<TranscriptMessage>>,
-    /// Latest async page-sync generation; a newer open cancels older.
-    nav_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Async page-sync state: generation (newer open / manual
+    /// navigation cancels older), coalescing, pending target.
+    nav: Arc<NavSync>,
     /// Last history page per conversation (throttle + 429 stale serve).
     hist_cache: Mutex<std::collections::HashMap<String, HistCache>>,
     /// After a 429, no history request until this instant.
@@ -59,7 +60,7 @@ impl HarkAdapter {
             older: Mutex::new(None),
             has_more: Mutex::new(false),
             accumulated: Mutex::new(Vec::new()),
-            nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            nav: NavSync::new(),
             hist_cache: Mutex::new(std::collections::HashMap::new()),
             hist_backoff_until: Mutex::new(None),
             hist_gate: tokio::sync::Mutex::new(()),
@@ -94,7 +95,7 @@ impl HarkAdapter {
     /// so rapid switching only navigates to the final target. Failure
     /// only logs: addressing by conversation id never depends on it.
     fn sync_page_async(&self, url: String) {
-        crate::adapter::spawn_remote_sync(&self.ctx, self.nav_seq.clone(), url);
+        crate::adapter::spawn_remote_sync(&self.ctx, self.nav.clone(), url);
     }
 
     fn current_id(&self) -> Result<String> {
@@ -102,7 +103,11 @@ impl HarkAdapter {
             .ok_or_else(|| anyhow!("hark: no conversation selected"))
     }
 
-    async fn history_page(&self, id: &str, before: Option<&(String, i64)>) -> Result<(Vec<TranscriptMessage>, bool, Option<(String, i64)>)> {
+    /// Returns (messages, has_more, cursor, fresh): fresh=false when
+    /// the page came from the per-conversation cache or a 429 stale
+    /// serve — wait_reply must not count those samples as quiet
+    /// (issue #13 item 4).
+    async fn history_page(&self, id: &str, before: Option<&(String, i64)>) -> Result<(Vec<TranscriptMessage>, bool, Option<(String, i64)>, bool)> {
         // Global history budget (April v0.3.110: Main chat open still
         // 429). Audit of callers: open_once pre-read + final read,
         // console busy poll (was 3 s vs 3 s cache — borderline, nearly
@@ -123,7 +128,7 @@ impl HarkAdapter {
                 match history_decision(cached.as_ref().map(|c| c.at.elapsed().as_millis() as u64), backoff_ms) {
                     HistoryDecision::Cached => {
                         let c = cached.unwrap();
-                        return Ok((c.msgs, c.has_more, c.cursor));
+                        return Ok((c.msgs, c.has_more, c.cursor, false));
                     }
                     HistoryDecision::WaitBackoff(ms) => {
                         (self.ctx.log)(format!("{}: hark history 限流退避中，等待约 {}s 后自动重试一次…", self.ctx.site, ms.div_ceil(1000)));
@@ -163,7 +168,7 @@ impl HarkAdapter {
                     if before.is_none() {
                         if let Some(c) = self.hist_cache.lock().get(id).cloned() {
                             (self.ctx.log)(format!("{}: hark history 429，退避并显示缓存", self.ctx.site));
-                            return Ok((c.msgs, c.has_more, c.cursor));
+                            return Ok((c.msgs, c.has_more, c.cursor, false));
                         }
                     }
                     if !retried_429 {
@@ -209,7 +214,7 @@ impl HarkAdapter {
                 at: std::time::Instant::now(), msgs: msgs.clone(), has_more, cursor: cursor.clone(),
             });
         }
-        Ok((msgs, has_more, cursor))
+        Ok((msgs, has_more, cursor, true))
     }
 }
 
@@ -218,6 +223,12 @@ impl SiteAdapter for HarkAdapter {
     fn site(&self) -> &SiteId { &self.ctx.site }
     fn tab_id(&self) -> &str { &self.ctx.tab_id }
     fn browser_id(&self) -> Option<&str> { self.ctx.browser.as_deref() }
+
+    fn note_manual_navigation(&self, url: &str) {
+        if self.nav.note_manual(url) {
+            (self.ctx.log)(format!("{}: 手动导航到 {url}，取消待执行的 hub 页面同步", self.ctx.site));
+        }
+    }
 
     async fn ensure_ready(&self) -> Result<()> {
         self.ctx.browse.ensure_tab(self.tab_opts()).await?;
@@ -343,14 +354,18 @@ impl SiteAdapter for HarkAdapter {
         // could predate an intervening same-text round, which would
         // then fall after the boundary and be mistaken for this one.
         if boundary.is_none() { self.hist_cache.lock().remove(&id); }
-        let (msgs, _, _) = self.history_page(&id, None).await?;
+        let (msgs, _, _, fresh) = self.history_page(&id, None).await?;
         let (saw_user, after_user, len, approval) = state_after(&msgs, user_text, boundary, sent_id);
-        let act = self.activity().await.unwrap_or_default();
+        // Activity error = unknown, not idle (issue #13 item 4).
+        let (busy, activity_known) = match self.activity().await {
+            Ok(act) => (act.busy, true),
+            Err(_) => (false, false),
+        };
         let sig = msgs.last().map(|m| format!("{}|{}", msgs.len(), m.id)).unwrap_or_default();
         Ok(PageState {
             url: format!("https://hark.com/project/{id}"),
             saw_user, after_user, len,
-            busy: act.busy, approval, sig,
+            busy, approval, fresh, activity_known, sig,
             tail_id: msgs.last().map(|m| m.id.clone()),
             count: msgs.len(),
         })
@@ -362,7 +377,7 @@ impl SiteAdapter for HarkAdapter {
 
     async fn read_transcript(&self) -> Result<Transcript> {
         let id = self.current_id()?;
-        let (msgs, has_more, cursor) = self.history_page(&id, None).await?;
+        let (msgs, has_more, cursor, _) = self.history_page(&id, None).await?;
         *self.older.lock() = cursor;
         *self.has_more.lock() = has_more;
         let mut all = self.accumulated.lock().clone();
@@ -377,7 +392,7 @@ impl SiteAdapter for HarkAdapter {
         let cursor = self.older.lock().clone();
         let Some(cursor) = cursor else { return Ok(false) };
         let id = self.current_id()?;
-        let (msgs, has_more, next) = self.history_page(&id, Some(&cursor)).await?;
+        let (msgs, has_more, next, _) = self.history_page(&id, Some(&cursor)).await?;
         *self.older.lock() = next;
         *self.has_more.lock() = has_more;
         if msgs.is_empty() { return Ok(false); }

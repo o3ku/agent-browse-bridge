@@ -449,4 +449,62 @@ ok(sess.includes('frequent_switching_never_crosses_content')
     'installer instructs manual pairing');
   ok(web.includes('deps.sessions.send(&r, &text, files).await'), 'console send awaits submission');
 }
+// Issue #12 item 6 + #13 item 3 console behaviour: cross-round card
+// expiry, page-elsewhere banner (both directions), re-select resync.
+{
+  const extract = (re, label) => {
+    const m = html.match(re);
+    ok(!!m, label);
+    return m[1];
+  };
+  const code = [
+    extract(/(const urlIdOf = [^\n]+)/, 'urlIdOf present (remote-sync)'),
+    extract(/(const nameUnknown = [^\n]+)/, 'nameUnknown present'),
+    extract(/(const idOfTask = [^\n]+)/, 'idOfTask present (remote-sync)'),
+    extract(/(const isPageCurrent = \(site, task\) => \{[\s\S]*?\};)/, 'isPageCurrent present'),
+    extract(/\/\/ \[remote-sync\][\s\S]*?\n([\s\S]*?)\n  \/\/ \[\/remote-sync\]/, 'remote-sync helpers present'),
+    extract(/\/\/ \[pending-card\][\s\S]*?\n([\s\S]*?)\n  \/\/ \[\/pending-card\]/, 'pending-card helper present'),
+  ].join('\n');
+  const env = {
+    status: { current: { 'muse@node': { id: 'bbb', name: 'Beta', url: 'https://muse.ai/thread/bbb' } } },
+    taskLists: { 'muse@node': { tasks: [
+      { id: 'aaa', name: 'Alpha', url: 'https://muse.ai/thread/aaa' },
+      { id: 'bbb', name: 'Beta', url: 'https://muse.ai/thread/bbb' },
+    ] } },
+  };
+  const H = new Function('env',
+    `with (env) { ${code}\nreturn { remoteDiffers, remoteCurrentTask, pendingCardMessageId }; }`)(env);
+  const A = { site: 'muse@node', name: 'Alpha', id: 'aaa', url: 'https://muse.ai/thread/aaa' };
+  const B = { site: 'muse@node', name: 'Beta', id: 'bbb', url: 'https://muse.ai/thread/bbb' };
+  ok(H.remoteDiffers('muse@node', A) === true, 'remote current B differs from selected A');
+  ok(H.remoteDiffers('muse@node', B) === false, 'remote current B matches selected B');
+  env.status = { current: {} };
+  ok(H.remoteDiffers('muse@node', A) === false, 'no remote current: no divergence claimed');
+  env.status = { current: { 'muse@node': { id: 'bbb', name: 'https://muse.ai/thread/bbb', url: 'https://muse.ai/thread/bbb' } } };
+  const remote = H.remoteCurrentTask('muse@node');
+  ok(remote && remote.id === 'bbb' && remote.name === 'Beta',
+    '查看该会话 target resolves remote current by identity to the listed task');
+  // Pending card scope mirrors the hub.
+  const card = (id, selected = null) => ({ id, role: 'assistant', approval: { messageId: id, selected, options: ['A', 'B'] } });
+  const user = (id) => ({ id, role: 'user', text: 'q' });
+  const asst = (id) => ({ id, role: 'assistant', text: 'answer' });
+  ok(H.pendingCardMessageId([user('u1'), card('old'), user('u2'), asst('a2')]) === '',
+    'cross-round card is not pending in the transcript');
+  ok(H.pendingCardMessageId([user('u1'), card('cur'), asst('a1')]) === 'cur',
+    'current-round card stays pending');
+  ok(H.pendingCardMessageId([card('early'), card('late', 'A')]) === '',
+    'earlier unselected behind selected last card is not pending');
+  ok(html.includes('b.disabled = done || expired') && html.includes('已过期（后续已有新消息）'),
+    'expired card buttons disabled and labelled expired');
+  // Banner offers both directions; re-select resyncs when diverged.
+  ok(html.includes('data-act="follow">查看该会话</button>')
+    && html.includes('data-act="resync">重新同步</button>'),
+    'page-elsewhere banner has 查看该会话 + 重新同步 buttons');
+  ok(html.includes('follow.onclick = () => selectTask(remote)'),
+    '查看该会话 selects the remote-current task (hub follows browser)');
+  ok(html.includes(`b.querySelector('[data-act="resync"]').onclick = () => selectTask(t);`),
+    '重新同步 re-opens the selected task (browser follows hub)');
+  ok(html.includes('sameTask(selected, t) && tx.showing && !tx.opening && !remoteDiffers(t.site, t)) { readTx(); return; }'),
+    're-selecting diverged chat falls through to open, not readTx only');
+}
 console.log(`console-contract: ${n} checks passed`);

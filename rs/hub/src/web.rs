@@ -584,6 +584,20 @@ fn mcp_ref(args: &Value) -> TaskRef {
     }
 }
 
+/// The pending card in transcript JSON, same scope rule as
+/// types::pending_card (issue #12 item 6): the LAST card, unselected,
+/// with no user message after it (a later user message = cross-round
+/// expired). Returns the card message itself. Shared by the MCP
+/// decide omitted-messageId lookup and transcript pending marking,
+/// so neither can resurrect an expired card ask/decide reject.
+fn pending_card_json(msgs: &[Value]) -> Option<&Value> {
+    let (idx, m) = msgs.iter().enumerate().rev()
+        .find(|(_, m)| m.get("approval").is_some_and(|a| !a.is_null()))?;
+    if !m["approval"]["selected"].is_null() { return None; }
+    if msgs[idx + 1..].iter().any(|x| x["role"].as_str() == Some("user")) { return None; }
+    Some(m)
+}
+
 fn mcp_truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
 }
@@ -592,6 +606,9 @@ fn mcp_truncate(s: &str, max: usize) -> String {
 /// copy with html/thumbnails stripped (they would swamp a model context and mean nothing to it).
 fn mcp_transcript(v: &Value, limit: usize) -> (String, Value) {
     let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+    // Pending scope is judged on the WHOLE transcript, not the shown
+    // tail: a user message beyond the tail still expires the card.
+    let pending_ptr = pending_card_json(&msgs).map(|m| m as *const Value);
     let tail: Vec<&Value> = msgs.iter().rev().take(limit).collect::<Vec<_>>().into_iter().rev().collect();
     let mut lines = Vec::new();
     let mut structured = Vec::new();
@@ -604,7 +621,9 @@ fn mcp_transcript(v: &Value, limit: usize) -> (String, Value) {
         if !atts.is_empty() { text = format!("{text} {}", atts.join(" ")).trim().to_string(); }
         if let Some(ap) = m.get("approval").filter(|a| !a.is_null()) {
             let opts: Vec<&str> = ap["options"].as_array().map(|a| a.iter().filter_map(|o| o.as_str()).collect()).unwrap_or_default();
-            let state = if ap["selected"].is_null() { "pending" } else { "selected" };
+            let state = if !ap["selected"].is_null() { "selected" }
+                else if pending_ptr == Some(*m as *const Value) { "pending" }
+                else { "expired" };
             text = format!("{text}\n[{state} {} card messageId={} options: {}]", ap["kind"].as_str().unwrap_or("choice"), ap["messageId"].as_str().unwrap_or(""), opts.join(" | ")).trim().to_string();
         }
         lines.push(format!("[{role}{}] {}", if time.is_empty() { String::new() } else { format!(" {time}") }, mcp_truncate(&text, 2000)));
@@ -678,7 +697,9 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
                 let s = status(deps.clone()).await;
                 let subset = json!({
                     "activity": s["activity"], "authRequired": s["authRequired"], "lastPing": s["lastPing"],
-                    "heartbeatSeconds": s["heartbeatSeconds"], "current": s["current"], "caps": s["caps"],
+                    "heartbeatSeconds": s["heartbeatSeconds"], "current": s["current"],
+                    "currentStale": s["currentStale"], "currentAgeMs": s["currentAgeMs"],
+                    "activityStale": s["activityStale"], "activityAgeMs": s["activityAgeMs"], "caps": s["caps"],
                     "sites": s["sites"], "relay": s["relay"], "uptimeSec": s["uptimeSec"],
                 });
                 let mut lines = Vec::new();
@@ -709,14 +730,13 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
                     // an MCP caller may only have the option text).
                     let v = serde_json::to_value(deps.sessions.open(&r).await.map_err(|e| e.to_string())?).unwrap_or(Value::Null);
                     let msgs = v["messages"].as_array().cloned().unwrap_or_default();
-                    // Same pending rule as ask/decide: last card only,
-                    // unselected. A selected history card is not pending.
-                    fn pending<'a>(m: &'a Value) -> Option<&'a Value> { m.get("approval").filter(|a| !a.is_null() && a["selected"].is_null()) }
-                    let last_card = msgs.iter().rev().find(|m| m.get("approval").is_some_and(|a| !a.is_null()));
-                    let card = last_card.filter(|m| pending(m).is_some_and(|ap|
-                        ap["options"].as_array().is_some_and(|o| o.iter().any(|x| x.as_str() == Some(option)))));
-                    let card = card.or_else(|| last_card.filter(|m| pending(m).is_some()));
-                    if let Some(m) = card { mid = m["approval"]["messageId"].as_str().unwrap_or("").to_string(); }
+                    // Same pending scope as ask/decide (pending_card_json):
+                    // last card, unselected, no user message after it.
+                    // A cross-round expired card is never located here;
+                    // option validity is validate_decide's job downstream.
+                    if let Some(m) = pending_card_json(&msgs) {
+                        mid = m["approval"]["messageId"].as_str().unwrap_or("").to_string();
+                    }
                 }
                 if mid.is_empty() {
                     Err(format!("no pending choice/approval card found in {}:{}", site, r.name))
@@ -850,6 +870,16 @@ async fn status(deps: Arc<WebDeps>) -> Value {
     // instead of serially. Per-tab relay calls still serialize inside browse, so this mainly overlaps
     // relay status with page evals and sites with each other.
     let (relay, current, activities) = tokio::join!(deps.browse.status(), deps.sessions.current(), deps.sessions.activities());
+    // SWR snapshot staleness (issue #13 items 1/2): current/activity
+    // may be last-good values refreshing in the background; expose
+    // stale + age since last successful probe per site.
+    let (current_meta, activity_meta) = deps.sessions.snapshot_meta();
+    let stale_of = |m: &HashMap<String, (bool, Option<u64>)>| -> Value {
+        m.iter().map(|(k, (stale, _))| (k.clone(), json!(stale))).collect::<serde_json::Map<String, Value>>().into()
+    };
+    let age_of = |m: &HashMap<String, (bool, Option<u64>)>| -> Value {
+        m.iter().map(|(k, (_, age))| (k.clone(), json!(age))).collect::<serde_json::Map<String, Value>>().into()
+    };
     let activity: Value = serde_json::to_value(&activities).unwrap_or_else(|_| json!({}));
     let blocked: Value = activities.iter().map(|(k, v)| (k.clone(), json!(v.blocked.clone().unwrap_or_default()))).collect::<serde_json::Map<String, Value>>().into();
     // Serialize Caps whole: hand-picking fields dropped upload/download
@@ -874,7 +904,11 @@ async fn status(deps: Arc<WebDeps>) -> Value {
         "defaultTask": {"site": "hark", "name": "Main chat"},
         "tracker": {"pollMs": deps.hub.tracker.poll_ms, "quietPolls": deps.hub.tracker.quiet_polls, "timeoutMs": deps.hub.tracker.timeout_ms},
         "current": current,
+        "currentStale": stale_of(&current_meta),
+        "currentAgeMs": age_of(&current_meta),
         "activity": activity,
+        "activityStale": stale_of(&activity_meta),
+        "activityAgeMs": age_of(&activity_meta),
         "authRequired": auth_required,
         "lastPing": last_ping,
         "heartbeatSeconds": deps.cfg.heartbeat_seconds.unwrap_or(60),
@@ -1081,6 +1115,30 @@ mod tests {
         fn caps(&self) -> crate::adapter::Caps { self.caps }
     }
 
+    #[test]
+    fn pending_card_json_cross_round_scope() {
+        let card = |id: &str, selected: Value| json!({ "id": id, "role": "assistant", "text": "选哪个？",
+            "approval": { "kind": "choice", "messageId": id, "summary": "选哪个？",
+                "options": ["方案 A", "方案 B"], "selected": selected,
+                "yesOption": "方案 A", "noOption": "方案 B" } });
+        let user = |id: &str| json!({ "id": id, "role": "user", "text": "q" });
+        let asst = |id: &str| json!({ "id": id, "role": "assistant", "text": "answer" });
+        // Old unselected -> new user question -> assistant answer: expired.
+        let crossed = vec![user("u1"), card("old", Value::Null), user("u2"), asst("a2")];
+        assert!(pending_card_json(&crossed).is_none(), "cross-round card not located");
+        // Current-round card located; transcript marks old expired, new pending.
+        let mut current = crossed.clone();
+        current.push(card("cur", Value::Null));
+        assert_eq!(pending_card_json(&current).unwrap()["approval"]["messageId"], "cur");
+        let (text, _) = mcp_transcript(&json!({ "messages": current, "task": {"name": "T"},
+            "url": "", "showing": true, "activity": {} }), 12);
+        assert!(text.contains("[expired choice card messageId=old"), "{text}");
+        assert!(text.contains("[pending choice card messageId=cur"), "{text}");
+        // Selected last card: nothing pending.
+        let selected = vec![card("early", Value::Null), card("late", json!("方案 A"))];
+        assert!(pending_card_json(&selected).is_none());
+    }
+
     #[tokio::test]
     async fn status_http_carries_full_caps_and_muse_create_errors() {
         use crate::adapter::Caps;
@@ -1126,6 +1184,12 @@ mod tests {
             "archive": false, "unarchive": false, "del": true, "upload": false, "download": false}), "{body}");
         assert_eq!(body["caps"]["hark"], json!({"create": true, "stop": false, "rename": true,
             "archive": true, "unarchive": false, "del": true, "upload": true, "download": true}), "{body}");
+        // SWR staleness fields per site (issue #13 items 1/2).
+        for field in ["currentStale", "currentAgeMs", "activityStale", "activityAgeMs"] {
+            assert!(body[field].get("muse").is_some() && body[field].get("hark").is_some(),
+                "{field} per site: {body}");
+        }
+        assert_eq!(body["currentStale"]["muse"], json!(false), "just probed cold: fresh: {body}");
         // muse create over HTTP: explicit error, nothing sent/created.
         let payload = json!({"site": "muse", "name": "new chat please"}).to_string();
         let resp = http(format!("POST /api/session/create HTTP/1.1\r\nhost: x\r\nauthorization: Bearer test-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}", payload.len())).await;

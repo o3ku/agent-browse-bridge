@@ -69,6 +69,15 @@ pub struct PageState {
     /// Pending card of this round only (after the new user message,
     /// unselected); a selected/history card never interrupts an ask.
     pub approval: Option<ApprovalRequest>,
+    /// History was fetched fresh for THIS sample (issue #13 item 4).
+    /// A cached/429-stale history repeats byte-identical samples:
+    /// wait_reply may update its partial from them but must never
+    /// count them as quiet polls or judge completion on them.
+    pub fresh: bool,
+    /// Activity (busy/idle) was actually read for this sample. An
+    /// activity error is UNKNOWN, not idle: treating it as idle let
+    /// a failed probe complete a reply that was still generating.
+    pub activity_known: bool,
     /// Transcript signature computed in the same eval (send confirmation used to pay a second eval for it).
     pub sig: String,
     /// Last history message id + history length in this snapshot: the
@@ -93,11 +102,20 @@ pub struct AskBoundary {
     pub count: usize,
 }
 
-/// The pending card rule shared by ask and decide: the LAST card in
-/// scope, and only while unselected. An earlier unselected card behind
-/// a selected later one is not pending, and a selected card never is.
-pub fn pending_card<'a>(msgs: impl DoubleEndedIterator<Item = &'a TranscriptMessage>) -> Option<ApprovalRequest> {
-    msgs.rev().find_map(|m| m.approval.clone()).filter(|c| c.selected.is_none())
+/// The pending card rule shared by ask, decide, MCP card lookup and
+/// the console transcript (issue #12 item 6): the LAST card in scope,
+/// only while unselected, and only while no user message follows it.
+/// A user message after the card means the conversation moved to a
+/// new round — the unselected card is cross-round expired, however
+/// the assistant answered afterwards. An earlier unselected card
+/// behind a selected later one is not pending either.
+pub fn pending_card<'a>(msgs: impl Iterator<Item = &'a TranscriptMessage>) -> Option<ApprovalRequest> {
+    let msgs: Vec<&TranscriptMessage> = msgs.collect();
+    let (idx, card) = msgs.iter().enumerate().rev()
+        .find_map(|(i, m)| m.approval.as_ref().map(|c| (i, c)))?;
+    if card.selected.is_some() { return None; }
+    if msgs[idx + 1..].iter().any(|m| m.role == "user") { return None; }
+    Some(card.clone())
 }
 
 /// Reply state for one ask round, delimited by message identity, not
@@ -134,13 +152,21 @@ pub fn state_after(
         },
     };
     let slice = &msgs[start.min(msgs.len())..];
+    // Issue #12 item 4: a known sent id is the ONLY identity for this
+    // round — if it has not appeared yet, history is lagging and
+    // nothing counts; never fall back to text, or a browser-side
+    // "please continue now" would adopt the hub's "please continue"
+    // round (and its reply) before the hub message even lands.
+    // Without an id, only a normalized FULL-text equality counts:
+    // substring (contains) matching adopted similar-but-other rounds.
     let needle = user_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let user_idx = sent_id
-        .and_then(|sid| slice.iter().position(|m| m.role == "user" && m.id == sid))
-        .or_else(|| slice.iter().position(|m| {
+    let user_idx = match sent_id.filter(|sid| !sid.is_empty()) {
+        Some(sid) => slice.iter().position(|m| m.role == "user" && m.id == sid),
+        None => slice.iter().position(|m| {
             m.role == "user" && !needle.is_empty()
-                && m.text.split_whitespace().collect::<Vec<_>>().join(" ").contains(&needle)
-        }));
+                && m.text.split_whitespace().collect::<Vec<_>>().join(" ") == needle
+        }),
+    };
     let Some(user_idx) = user_idx else { return (false, String::new(), 0, None) };
     let rest: Vec<&TranscriptMessage> = slice[user_idx + 1..].iter().take_while(|r| r.role != "user").collect();
     let after = rest.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -533,5 +559,87 @@ mod identity_tests {
         assert!(!name_is_unknown("Deploy updated Cloudflare worker"));
         assert_eq!(url_identity("https://hark.com/project/abc-123?x=1").as_deref(), Some("abc-123"));
         assert_eq!(url_identity("https://muse.ai/"), None);
+    }
+}
+
+#[cfg(test)]
+mod round_scope_tests {
+    use super::*;
+    fn msg(id: &str, role: &str, text: &str) -> TranscriptMessage {
+        TranscriptMessage { id: id.into(), role: role.into(), text: text.into(), ..Default::default() }
+    }
+    fn card(id: &str, selected: Option<&str>) -> TranscriptMessage {
+        TranscriptMessage { id: id.into(), role: "assistant".into(), text: "选哪个？".into(),
+            approval: Some(ApprovalRequest { kind: ApprovalKind::Choice, message_id: id.into(),
+                summary: "选哪个？".into(), options: vec!["方案 A".into(), "方案 B".into()],
+                selected: selected.map(String::from), yes_option: "方案 A".into(), no_option: "方案 B".into() }),
+            ..Default::default() }
+    }
+
+    #[test]
+    fn sent_id_never_falls_back_to_text() {
+        // Issue #12 item 4: boundary after a0; a browser-side similar
+        // message + its reply land before the hub's own message does.
+        let boundary = AskBoundary { tail_id: Some("a0".into()), count: 2 };
+        let lagging = vec![
+            msg("u0", "user", "earlier"), msg("a0", "assistant", "earlier reply"),
+            msg("u-browser", "user", "please continue now"),
+            msg("a-browser", "assistant", "browser reply"),
+        ];
+        let (saw, after, _, approval) = state_after(&lagging, "please continue", Some(&boundary), Some("u-hub"));
+        assert!(!saw, "sent id absent: similar browser text must not be adopted");
+        assert!(after.is_empty() && approval.is_none());
+        // The hub message lands later: only ITS round counts, the
+        // browser round before it is not merged in.
+        let mut landed = lagging.clone();
+        landed.push(msg("u-hub", "user", "please continue"));
+        landed.push(msg("a-hub", "assistant", "hub reply"));
+        let (saw, after, _, _) = state_after(&landed, "please continue", Some(&boundary), Some("u-hub"));
+        assert!(saw);
+        assert_eq!(after, "hub reply");
+    }
+
+    #[test]
+    fn no_sent_id_requires_full_normalized_equality() {
+        let boundary = AskBoundary { tail_id: Some("a0".into()), count: 2 };
+        let similar = vec![
+            msg("u0", "user", "earlier"), msg("a0", "assistant", "earlier reply"),
+            msg("u-browser", "user", "please continue now"),
+            msg("a-browser", "assistant", "browser reply"),
+        ];
+        let (saw, _, _, _) = state_after(&similar, "please continue", Some(&boundary), None);
+        assert!(!saw, "substring/similar text is not this round");
+        // Full equality after whitespace normalization counts.
+        let exact = vec![
+            msg("u0", "user", "earlier"), msg("a0", "assistant", "earlier reply"),
+            msg("u1", "user", "please   continue\n"),
+            msg("a1", "assistant", "reply"),
+        ];
+        let (saw, after, _, _) = state_after(&exact, "please continue", Some(&boundary), None);
+        assert!(saw && after == "reply");
+        // Empty sent id behaves as no id (text equality), not id match.
+        let (saw, _, _, _) = state_after(&exact, "please continue", Some(&boundary), Some(""));
+        assert!(saw);
+    }
+
+    #[test]
+    fn pending_card_expires_across_rounds() {
+        // Issue #12 item 6: old unselected card, then a new user
+        // question and the assistant's answer — card is expired.
+        let crossed = vec![
+            msg("u1", "user", "q1"), card("old", None),
+            msg("u2", "user", "new question"), msg("a2", "assistant", "answer"),
+        ];
+        assert!(pending_card(crossed.iter()).is_none(), "user message after card expires it");
+        // Same card with only assistant text after it: still pending.
+        let current = vec![msg("u1", "user", "q1"), card("cur", None), msg("a1", "assistant", "补充")];
+        assert_eq!(pending_card(current.iter()).unwrap().message_id, "cur");
+        // A fresh card in the new round is pending; the old one is not.
+        let mut renewed = crossed.clone();
+        renewed.push(card("new", None));
+        assert_eq!(pending_card(renewed.iter()).unwrap().message_id, "new");
+        // Selected last card / earlier unselected behind it: not pending.
+        let buried = vec![card("early", None), card("late", Some("方案 A"))];
+        assert!(pending_card(buried.iter()).is_none());
     }
 }

@@ -1386,7 +1386,7 @@ impl ExtRegistry {
                 if change == "navigated" {
                     if host_in_url(&url, family_host(family).unwrap_or("")) {
                         conn.claims.lock().insert(family.to_string(), url.clone());
-                        self.last_urls.lock().entry(conn.browser_id.to_string()).or_default().insert(family.to_string(), url);
+                        self.last_urls.lock().entry(conn.browser_id.to_string()).or_default().insert(family.to_string(), url.clone());
                     } else {
                         conn.claims.lock().remove(family);
                         conn.claim_tab.lock().remove(family);
@@ -1422,14 +1422,21 @@ impl ExtRegistry {
                 }
                 *self.status_cache.lock() = None;
                 if let Some(bus) = &self.bus {
-                    if let Some(site) = self.site_key_for(&conn.browser_id, family) { bus.page_event(&site, if change == "navigated" || change == "activated" { "navigated" } else { "activity" }); }
+                    // Carry the tab URL on navigated/activated so the hub can
+                    // cancel a pending hub navigation the user overrode
+                    // manually (issue #13 item 3).
+                    if let Some(site) = self.site_key_for(&conn.browser_id, family) {
+                        let navigated = change == "navigated" || change == "activated";
+                        bus.page_event(&site, if navigated { "navigated" } else { "activity" },
+                            if navigated { Some(url.as_str()) } else { None });
+                    }
                 }
             }
             "page" => {
                 let Some(family) = known_family(params.get("site").and_then(|s| s.as_str()).unwrap_or("")) else { return };
                 let Some(kind) = known_kind(params.get("kind").and_then(|s| s.as_str()).unwrap_or("")) else { return };
                 if let Some(bus) = &self.bus {
-                    if let Some(site) = self.site_key_for(&conn.browser_id, family) { bus.page_event(&site, kind); }
+                    if let Some(site) = self.site_key_for(&conn.browser_id, family) { bus.page_event(&site, kind, None); }
                 }
             }
             "attach" => {
@@ -2299,6 +2306,7 @@ mod ws_tests {
         ext.send(json!({ "event": "tab", "params": { "site": "muse", "tabId": 7, "change": "navigated", "url": "https://muse.ai/thread/def" } })).await;
         let (kind, ev) = rx.recv().await.unwrap();
         assert_eq!(kind, "page"); assert_eq!(ev["site"], "muse"); assert_eq!(ev["kind"], "navigated");
+        assert_eq!(ev["url"], "https://muse.ai/thread/def", "tab navigated carries its url to the hub (manual-nav cancel)");
         assert_eq!(reg.status_json()["browsers"][0]["claims"]["muse"], "https://muse.ai/thread/def");
         ext.send(json!({ "event": "tab", "params": { "site": "muse", "tabId": 99, "change": "closed", "url": "https://muse.ai/thread/old" } })).await;
         assert_eq!(reg.status_json()["browsers"][0]["claims"]["muse"], "https://muse.ai/thread/def");

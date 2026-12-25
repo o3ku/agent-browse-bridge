@@ -7,7 +7,7 @@
 //! Methods not yet observed (rename/archive/unarchive/stop/upload/
 //! attachment download/approval decide) error explicitly and their caps
 //! are off, rather than guessing params at a real account.
-use crate::adapter::{AdapterContext, Base, Caps, SiteAdapter};
+use crate::adapter::{AdapterContext, Base, Caps, NavSync, SiteAdapter};
 use crate::browse::tab_hung;
 use crate::types::*;
 use crate::adapter::Probe;
@@ -29,8 +29,9 @@ pub struct MuseAdapter {
     /// missing when verify ran, and the retry burned the console's
     /// 25 s). The remote page is synced to it asynchronously instead.
     current: Mutex<Option<Task>>,
-    /// Latest async page-sync generation; a newer open cancels older.
-    nav_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Async page-sync state: generation (newer open / manual
+    /// navigation cancels older), coalescing, pending target.
+    nav: Arc<NavSync>,
     /// chat.history limit; load_older raises it (no cursor observed yet).
     history_limit: Mutex<usize>,
     last_history_count: Mutex<usize>,
@@ -41,7 +42,7 @@ pub struct MuseAdapter {
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)), history_limit: Mutex::new(200), last_history_count: Mutex::new(0), last_runtime_reload: Mutex::new(None) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(200), last_history_count: Mutex::new(0), last_runtime_reload: Mutex::new(None) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
@@ -111,7 +112,7 @@ impl MuseAdapter {
     /// checked so rapid switching only navigates to the final target.
     /// Failure only logs: addressing never depends on the page landing.
     fn sync_page_async(&self, url: String) {
-        crate::adapter::spawn_remote_sync(&self.ctx, self.nav_seq.clone(), url);
+        crate::adapter::spawn_remote_sync(&self.ctx, self.nav.clone(), url);
     }
     fn activity_from(v: &Value) -> Activity {
         Activity {
@@ -163,6 +164,12 @@ impl SiteAdapter for MuseAdapter {
     fn site(&self) -> &SiteId { &self.ctx.site }
     fn tab_id(&self) -> &str { &self.ctx.tab_id }
     fn browser_id(&self) -> Option<&str> { self.ctx.browser.as_deref() }
+
+    fn note_manual_navigation(&self, url: &str) {
+        if self.nav.note_manual(url) {
+            (self.ctx.log)(format!("{}: 手动导航到 {url}，取消待执行的 hub 页面同步", self.ctx.site));
+        }
+    }
 
     async fn ensure_ready(&self) -> Result<()> {
         let opts = self.tab_opts();
@@ -276,17 +283,24 @@ impl SiteAdapter for MuseAdapter {
     }
 
     async fn read_state(&self, user_text: &str, boundary: Option<&AskBoundary>, sent_id: Option<&str>) -> Result<PageState> {
+        // history_messages is a fresh gateway fetch every call (no
+        // cache): fresh=true. Activity error = unknown, not idle.
         let (msgs, _) = self.history_messages().await?;
         let (saw_user, after_user, len, approval) = state_after(&msgs, user_text, boundary, sent_id);
-        let act = self.activity().await.unwrap_or_default();
+        let (busy, activity_known) = match self.activity().await {
+            Ok(act) => (act.busy, true),
+            Err(_) => (false, false),
+        };
         let sig = msgs.last().map(|m| format!("{}|{}|{}", msgs.len(), m.id, m.text.len())).unwrap_or_default();
         Ok(PageState {
             url: self.base().url().await.unwrap_or_default(),
             saw_user,
             after_user,
             len,
-            busy: act.busy,
+            busy,
             approval,
+            fresh: true,
+            activity_known,
             sig,
             tail_id: msgs.last().map(|m| m.id.clone()),
             count: msgs.len(),
@@ -572,6 +586,18 @@ mod tests {
         // Earlier unselected behind a selected later card: not pending.
         let buried = vec![card_msg("early", None), card_msg("late", Some("方案 A"))];
         assert!(validate_decide(&buried, "early", "方案 A").is_err());
+        // Cross-round (issue #12 item 6): old unselected card, then a
+        // new user question + assistant answer — decide(old) rejects
+        // even with the right option; a card in the current round ok.
+        let user = |id: &str, text: &str| TranscriptMessage { id: id.into(), role: "user".into(), text: text.into(), ..Default::default() };
+        let crossed = vec![user("u1", "q1"), card_msg("old", None), user("u2", "new question"),
+            TranscriptMessage { id: "a2".into(), role: "assistant".into(), text: "answer".into(), ..Default::default() }];
+        assert!(validate_decide(&crossed, "old", "方案 A").is_err(), "cross-round card expired");
+        assert!(validate_decide(&crossed, "", "方案 A").is_err(), "omitted id finds no pending card either");
+        let mut current = crossed.clone();
+        current.push(card_msg("cur", None));
+        assert!(validate_decide(&current, "cur", "方案 A").is_ok(), "current-round card decidable");
+        assert!(validate_decide(&current, "old", "方案 A").is_err());
     }
     #[tokio::test]
     async fn muse_create_cap_off_and_create_task_errors() {

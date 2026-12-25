@@ -53,10 +53,14 @@ impl Bus {
     }
     pub fn inbound(&self, e: Value) { self.push("inbound", e, &self.inbounds); }
     pub fn reply(&self, e: Value) { self.push("reply", e, &self.replies); }
-    /// Lightweight page-change signal from the page observer of the extension driver ({site, kind}); not buffered
-    /// or replayed — a stale "something changed" is worthless, the console re-reads on receipt.
-    pub fn page_event(&self, site: &str, kind: &str) {
-        let _ = self.tx.send(("page", serde_json::json!({ "ts": Self::now(), "site": site, "kind": kind })));
+    /// Lightweight page-change signal from the page observer of the extension driver ({site, kind, url?});
+    /// not buffered or replayed — a stale "something changed" is worthless, the console re-reads on receipt.
+    /// `url` rides tab `navigated` events so Sessions can cancel a pending hub navigation the user
+    /// manually overrode (issue #13 item 3); observer events carry none.
+    pub fn page_event(&self, site: &str, kind: &str, url: Option<&str>) {
+        let mut e = serde_json::json!({ "ts": Self::now(), "site": site, "kind": kind });
+        if let Some(u) = url.filter(|u| !u.is_empty()) { e["url"] = serde_json::json!(u); }
+        let _ = self.tx.send(("page", e));
     }
     fn push(&self, kind: &'static str, e: Value, buf: &Mutex<Vec<Value>>) {
         let mut b = buf.lock();
@@ -222,6 +226,15 @@ pub async fn wait_reply(
         saw_user = true;
         if !on_tick(&s) { return Ok((s.after_user.clone(), false, t0.elapsed().as_millis() as u64, true)); }
         if !s.after_user.is_empty() { last = s.after_user.clone(); }
+        // Issue #13 item 4: only a FRESH history sample with a KNOWN
+        // activity counts toward quiet/completion. A stale (cached /
+        // 429) sample repeats identical bytes and an activity error
+        // is not idle — either one "completing" the reply truncates
+        // it. Stale samples above still updated the partial (`last`)
+        // and may interrupt on a card; they update neither last_len
+        // nor was_busy, so the first counted sample after them is
+        // not spuriously "stable".
+        if !s.fresh || !s.activity_known { continue; }
         let stable = s.len as i64 == last_len;
         last_len = s.len as i64;
         if s.busy { was_busy = true; }

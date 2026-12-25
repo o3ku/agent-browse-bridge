@@ -1086,6 +1086,34 @@
     if (cid && tid) return cid === tid;
     return !nameUnknown(c.name) && c.name === task.name; };
   const sameTask = (a, b) => !!a && !!b && a.site === b.site && ((idOfTask(a) && idOfTask(b)) ? idOfTask(a) === idOfTask(b) : a.name === b.name);
+  // [remote-sync] Hub selection vs the session the browser page itself
+  // shows (status.current, SWR snapshot). remoteDiffers drives both
+  // the page-elsewhere banner and re-select resync (issue #13 item 3):
+  // re-clicking the selected chat while the page sits elsewhere must
+  // re-open (browser follows hub), not just re-read the bound history.
+  const remoteDiffers = (site, task) => { const c = status?.current?.[site]; return !!c && !isPageCurrent(site, task); };
+  // The remote-current session as a selectable task (hub follows
+  // browser): resolve the display name from the task list by identity.
+  const remoteCurrentTask = (site) => {
+    const c = status?.current?.[site]; if (!c) return null;
+    const known = (taskLists[site]?.tasks || []).find((x) => isPageCurrent(site, x));
+    if (known) return { site, name: known.name, id: idOfTask(known), url: known.url || c.url || '' };
+    if (nameUnknown(c.name) && !idOfTask(c)) return null;
+    return { site, name: nameUnknown(c.name) ? '' : c.name, id: idOfTask(c), url: c.url || '' };
+  };
+  // [/remote-sync]
+  // [pending-card] Same scope as the hub (issue #12 item 6): only the
+  // LAST card, unselected, with no user message after it is pending.
+  // A cross-round or superseded card renders expired, buttons off —
+  // clicking it would only earn the hub's decide rejection.
+  const pendingCardMessageId = (messages) => {
+    let last = null, lastIdx = -1;
+    (messages || []).forEach((m, i) => { if (m.approval) { last = m; lastIdx = i; } });
+    if (!last || last.approval.selected) return '';
+    if (messages.slice(lastIdx + 1).some((m) => m.role === 'user')) return '';
+    return last.approval.messageId || '';
+  };
+  // [/pending-card]
   // [caps-helpers] Capability gates for every entry point. Caps come
   // from /api/status whole (upload/download included); unknown caps
   // (status not loaded yet) do not hide entries, known-false does.
@@ -1664,7 +1692,8 @@
     // Same messages, same flags => keep the DOM (and the user's selection); only the live typing label may move.
     const aw = tx.showing ? awaiting.get(chatKeyOf(t)) : null;
     const typing = showTyping(aw);
-    const key = JSON.stringify([collapseEnabled, selected?.site || '', selected?.name || '', tx.showing, tx.opening, tx.hasMoreOlder, tx.loading, tx.activity?.blocked || '', tx.unreadAfter || '', typing, aw ? aw.steps : null, [...decided], tx.messages.map((m) => [m.id, m.time, m.date, m.html, m.text, m.attachments, m.approval, m.kind, m.title, m.reactions, m.replyTo])]);
+    const remoteCur = status?.current?.[t.site];
+    const key = JSON.stringify([collapseEnabled, selected?.site || '', selected?.name || '', tx.showing, tx.opening, tx.hasMoreOlder, tx.loading, tx.activity?.blocked || '', tx.unreadAfter || '', typing, aw ? aw.steps : null, [...decided], remoteCur ? idOfTask(remoteCur) || remoteCur.name : '', !!status?.currentStale?.[t.site], tx.messages.map((m) => [m.id, m.time, m.date, m.html, m.text, m.attachments, m.approval, m.kind, m.title, m.reactions, m.replyTo])]);
     if (tx.__key === key) {
       const lv = convEl.querySelector('.typing .live');
       if (lv) lv.textContent = tx.activity && tx.activity.text ? tx.activity.text : (tx.activity && tx.activity.busy ? '正在输入' : '等待回复…');
@@ -1684,10 +1713,23 @@
       const b = document.createElement('div'); b.className = 'banner slim';
       b.innerHTML = '<span>' + (tx.messages.length ? '正在切换，加载最新内容…' : '正在切换到这个会话…') + '</span>';
       col.appendChild(b);
-    } else if (!tx.showing) {
+    } else if (!tx.showing || (remoteDiffers(t.site, t) && !status?.currentStale?.[t.site])) {
+      // Page sits on another session: offer both directions instead
+      // of silently diverging (issue #13 item 3). 查看该会话 = hub
+      // follows the browser (select the remote-current task);
+      // 重新同步 = browser follows the hub (re-open the selection).
+      // A stale current snapshot never raises the banner on its own
+      // (it may predate the hub's own switch); !tx.showing is a
+      // live read result and always does.
       const b = document.createElement('div'); b.className = 'banner slim';
-      b.innerHTML = '<span>浏览器当前显示其他会话（左侧栏橙色外圈为页面当前）。</span><button class="ghost sm">切回此会话</button>';
-      b.querySelector('button').onclick = () => selectTask(t); col.appendChild(b);
+      const remote = !status?.currentStale?.[t.site] ? remoteCurrentTask(t.site) : null;
+      b.innerHTML = '<span>浏览器当前显示其他会话（左侧栏橙色外圈为页面当前）。</span>'
+        + (remote ? '<button class="ghost sm" data-act="follow">查看该会话</button>' : '')
+        + '<button class="ghost sm" data-act="resync">重新同步</button>';
+      const follow = b.querySelector('[data-act="follow"]');
+      if (follow) follow.onclick = () => selectTask(remote);
+      b.querySelector('[data-act="resync"]').onclick = () => selectTask(t);
+      col.appendChild(b);
     } else if (tx.hasMoreOlder && tx.messages.length) {
       const lm = document.createElement('div'); lm.className = 'loadmore'; lm.textContent = tx.loading ? '加载更早的消息…' : '↑ 加载更早的消息'; lm.onclick = () => loadOlder(); col.appendChild(lm);
     }
@@ -1695,6 +1737,7 @@
     const usedDom = new Map();
     const unreadIdx = tx.unreadAfter ? tx.messages.findIndex((x) => x.id === tx.unreadAfter) : -1;
     let msgIdx = -1;
+    const pendingId = pendingCardMessageId(tx.messages);
     for (const m of tx.messages) { msgIdx++;
       // One header line per time group with date and time together ("Dec 11, 9:32 PM"): dates are resolved by the hub, so
       // a conversation picked up days later still reads in order.
@@ -1709,7 +1752,7 @@
         const u = document.createElement('div'); u.className = 'unreadsep'; u.textContent = '以下为新消息'; col.appendChild(u);
       }
       { const ck = t.site + '\n' + t.name + '\n' + m.id;
-        const sig = JSON.stringify([collapseEnabled, m.role, m.html, m.text, m.attachments, m.approval, m.kind, m.title, m.reactions, m.replyTo, m.approval ? decided.has(m.approval.messageId) : false]);
+        const sig = JSON.stringify([collapseEnabled, m.role, m.html, m.text, m.attachments, m.approval, m.kind, m.title, m.reactions, m.replyTo, m.approval ? decided.has(m.approval.messageId) : false, m.approval ? pendingId === m.approval.messageId : false]);
         const hit = msgDomCache.get(ck);
         const el = hit && hit.sig === sig ? hit.el : renderMsg(m);
         usedDom.set(ck, { sig, el }); col.appendChild(el); }
@@ -1861,7 +1904,7 @@
         if (collapseEnabled && m.text.length > 900) collapse(b, m.text, m.id, body);
       } else { b.className = 'bubble'; b.textContent = m.text || ''; d.appendChild(b); if (collapseEnabled && m.text && m.text.length > 900) collapse(b, m.text, m.id); }
     }
-    if (m.approval && m.approval.options?.length) { d.appendChild(renderApproval(m)); }
+    if (m.approval && m.approval.options?.length) { d.appendChild(renderApproval(m, pendingCardMessageId(tx.messages))); }
     if (m.attachments?.length) { const box = document.createElement('div'); box.className = 'atts'; box.style.display = 'flex'; box.style.flexWrap = 'wrap'; box.style.justifyContent = m.role === 'user' ? 'flex-end' : 'flex-start'; for (const a of m.attachments) box.appendChild(renderAttachment(a)); if (m.role === 'user') d.insertBefore(box, d.querySelector('.replyto')?.nextSibling || d.firstChild); else d.appendChild(box); }
     if (m.reactions?.length) {
       const box = document.createElement('div'); box.className = 'reactions';
@@ -1948,20 +1991,22 @@
   // A question the agent put to the user: hark "ask" rows (a permission gate) and muse choices (quick replies). Clicking
   // asks the hub to click the page's button; answered ones show what was picked.
   const decided = new Set();
-  function renderApproval(m) {
+  function renderApproval(m, pendingId) {
     const a = m.approval; const box = document.createElement('div'); box.className = 'approval' + (a.kind === 'choice' ? ' choice' : '');
     if (a.summary && a.summary.trim() !== (m.text || '').trim()) { const t = document.createElement('div'); t.className = 'q'; t.textContent = a.summary; box.appendChild(t); }
     const btns = document.createElement('div'); btns.className = 'opts';
     const done = !!a.selected || decided.has(a.messageId);
+    const expired = !done && pendingId !== a.messageId;
     for (const o of a.options) {
       const b = document.createElement('button');
       b.className = 'ghost sm' + (/\b(deny|decline|reject|no)\b|拒绝|不同意|否决/i.test(o) ? ' deny' : '') + (o === a.selected ? ' picked' : '');
-      b.textContent = o; b.disabled = done;
+      b.textContent = o; b.disabled = done || expired;
       b.onclick = async (ev) => { ev.preventDefault(); b.disabled = true; try { await api('POST', '/api/session/decide', { ...selected, messageId: a.messageId, option: o }); decided.add(a.messageId); toast('已选择「' + o + '」'); readTx(); } catch (e) { b.disabled = false; toast('操作失败：' + e.message, 'error'); } };
       btns.appendChild(b);
     }
     box.appendChild(btns);
     if (a.selected) { const x = document.createElement('div'); x.className = 'sel'; x.textContent = '已选：' + a.selected; box.appendChild(x); }
+    else if (expired) { const x = document.createElement('div'); x.className = 'sel'; x.textContent = '已过期（后续已有新消息）'; box.appendChild(x); }
     return box;
   }
   // Attachments: plain links open directly; files/cards are fetched through the hub (page-authenticated) as preview/download.
@@ -2054,8 +2099,11 @@
         id: idOfTask(t) || idOfTask(known || {}) || idOfTask(recent || {}),
         url: (urlIdOf(t.url) ? t.url : '') || known?.url || recent?.url || undefined };
     }
-    // Re-clicking the chat already showing: just refresh, no reopen round trip.
-    if (!healed && sameTask(selected, t) && tx.showing && !tx.opening) { readTx(); return; }
+    // Re-clicking the chat already showing: just refresh, no reopen
+    // round trip — UNLESS the browser page sits on another session
+    // (manual switch): then fall through to open so the browser
+    // follows the hub selection again (issue #13 item 3).
+    if (!healed && sameTask(selected, t) && tx.showing && !tx.opening && !remoteDiffers(t.site, t)) { readTx(); return; }
     const mySeq = ++selectSeq;
     const prevSelected = selected, prevTx = tx;
     restoreTask = null;
@@ -2722,8 +2770,8 @@
           const where = [siteKey || t.group || '', t.browser || ''].filter(Boolean).join(' · ') || '—';
           return `<tr class="${claimed ? 'site' : ''}"><td class="mono">${claimed ? `<span class="tag im" title="Hub 管理的站点标签页${siteKey ? '（' + esc(siteKey) + '）' : ''}">站点</span> ` : ''}${esc(id)}</td><td class="mono">${esc(where)}</td><td class="hint">${esc(optLabel(t))}</td><td class="mono url">${esc(String(t.url || '').replace(/^https?:\/\//, '').slice(0, 80))}${isConsole ? ' <span class="tag">控制台</span>' : ''}</td><td>${claimed ? '' : `<button class="ghost sm" data-close="${esc(id)}" data-close-browser="${esc(t.browser || '')}" title="在浏览器里关闭这个标签页">关闭</button>`}</td></tr>`; }).join('') || `<tr><td colspan=5 class="hint">${esc(s.tabs?.error || '无')}</td></tr>`);
         if (tabsChanged) for (const b of document.querySelectorAll('#tabs button[data-close]')) b.onclick = async () => { b.disabled = true; try { const n = Number(b.dataset.close); await api('POST', '/api/tabs/close', { tab: Number.isFinite(n) && b.dataset.close !== '' ? n : b.dataset.close, ...(b.dataset.closeBrowser ? { browser: b.dataset.closeBrowser } : {}) }); b.textContent = '已关闭'; loadStatus(true); } catch (e) { b.disabled = false; b.textContent = '失败：' + e.message; } }; }
-      const ckey = JSON.stringify([s.sites, s.current || {}, s.blocked || {}, s.activity || {}, s.authRequired || {}, s.caps || {}, !!s.relay?.connected, (s.relay?.browsers || []).map((b) => [b.id, b.connected, b.sites])]);
-      if (ckey !== lastCurrentKey) { lastCurrentKey = ckey; renderTasks(); }
+      const ckey = JSON.stringify([s.sites, s.current || {}, s.currentStale || {}, s.blocked || {}, s.activity || {}, s.authRequired || {}, s.caps || {}, !!s.relay?.connected, (s.relay?.browsers || []).map((b) => [b.id, b.connected, b.sites])]);
+      if (ckey !== lastCurrentKey) { lastCurrentKey = ckey; renderTasks(); if (selected) renderTx(); }
       renderSites();
     } catch (e) {
       if (seq !== statusSeq) return;

@@ -19,6 +19,79 @@ pub struct AdapterContext {
 }
 
 
+/// Coalescing delay for a remote-sync navigation (issue #13 item 3):
+/// a single click dispatches at once (the old fixed 600 ms made every
+/// switch feel laggy); only a repeat switch inside ~700 ms of the
+/// previous one waits ~600 ms so rapid A-B-C clicking navigates once,
+/// to the final target (generation check drops the rest).
+pub fn nav_delay_ms(since_last_ms: Option<u64>) -> u64 {
+    match since_last_ms {
+        Some(ms) if ms < 700 => 600,
+        _ => 0,
+    }
+}
+
+/// Does a manual (browser-side) navigation cancel the pending hub
+/// navigation? Only when a hub target is pending AND the manual URL's
+/// identity differs from it. The hub's own landing on its target
+/// reports the same identity and must not cancel itself.
+pub fn manual_cancels(pending_target: Option<&str>, manual_url: &str) -> bool {
+    match pending_target {
+        Some(target) => !remote_matches(manual_url, url_identity(target).as_deref()),
+        None => false,
+    }
+}
+
+/// Shared remote-sync state per adapter: generation (a newer open or
+/// a manual navigation invalidates older queued syncs), last dispatch
+/// instant (coalescing), and the pending target URL (manual-cancel
+/// comparison).
+#[derive(Default)]
+pub struct NavSync {
+    seq: std::sync::atomic::AtomicU64,
+    last_spawn: parking_lot::Mutex<Option<std::time::Instant>>,
+    pending: parking_lot::Mutex<Option<String>>,
+}
+
+impl NavSync {
+    pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
+    /// Register a new hub navigation target; returns its generation
+    /// and how long to wait before dispatching (coalescing).
+    pub fn begin(&self, url: &str) -> (u64, u64) {
+        let now = std::time::Instant::now();
+        let delay = {
+            let mut last = self.last_spawn.lock();
+            let d = nav_delay_ms(last.map(|t| now.duration_since(t).as_millis() as u64));
+            *last = Some(now);
+            d
+        };
+        *self.pending.lock() = Some(url.to_string());
+        (self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, delay)
+    }
+    pub fn is_current(&self, seq: u64) -> bool {
+        self.seq.load(std::sync::atomic::Ordering::SeqCst) == seq
+    }
+    /// The sync for `seq` finished (landed/failed): clear the pending
+    /// target only if it is still this generation's.
+    pub fn finish(&self, seq: u64) {
+        if self.is_current(seq) { *self.pending.lock() = None; }
+    }
+    /// Browser-side navigation observed: cancel a pending hub
+    /// navigation to a DIFFERENT session (the user took the page
+    /// elsewhere; dragging it back would hijack their focus).
+    /// Returns true when a pending navigation was cancelled.
+    pub fn note_manual(&self, manual_url: &str) -> bool {
+        let pending = self.pending.lock().clone();
+        if manual_cancels(pending.as_deref(), manual_url) {
+            self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.pending.lock() = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Remote page sync with verification (April: hark remote page never
 /// switched project despite the async navigate claim — failure was
 /// only a soft log). Navigate, then poll the page URL until its
@@ -27,15 +100,21 @@ pub struct AdapterContext {
 /// visible in diagnostics, never silent. Skips navigation entirely
 /// when the page already shows the target (a needless reload reboots
 /// the app and breaks in-flight borrowed-connection calls).
-pub fn spawn_remote_sync(ctx: &AdapterContext, nav_seq: Arc<std::sync::atomic::AtomicU64>, url: String) {
-    let seq = nav_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+/// Generation is re-checked after the coalescing wait AND after the
+/// page_url read, immediately before navigate: a superseding switch
+/// or a manual navigation in between must not be overwritten by
+/// this queued sync (issue #13 item 3).
+pub fn spawn_remote_sync(ctx: &AdapterContext, nav: Arc<NavSync>, url: String) {
+    let (seq, delay_ms) = nav.begin(&url);
     let browse = ctx.browse.clone();
     let tab = ctx.tab_id.clone();
     let log = ctx.log.clone();
     let site = ctx.site.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        if nav_seq.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        if !nav.is_current(seq) { return; }
         let t0 = std::time::Instant::now();
         let want = url_identity(&url);
         let page_url = |browse: Arc<Browse>, tab: String| async move {
@@ -43,27 +122,32 @@ pub fn spawn_remote_sync(ctx: &AdapterContext, nav_seq: Arc<std::sync::atomic::A
                 .ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
         };
         let before = page_url(browse.clone(), tab.clone()).await;
+        if !nav.is_current(seq) { return; }
         if remote_matches(&before, want.as_deref()) {
             log(format!("op=remote_sync site={site} id={} ms={} result=ok via=already", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+            nav.finish(seq);
             return;
         }
-        let nav = browse.navigate(&tab, &url).await;
-        if let Err(e) = &nav {
+        let nav_res = browse.navigate(&tab, &url).await;
+        if let Err(e) = &nav_res {
             log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"navigate {url} 失败: {e}\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+            nav.finish(seq);
             return;
         }
-        let via = nav.ok().and_then(|v| v["via"].as_str().map(String::from)).unwrap_or_default();
+        let via = nav_res.ok().and_then(|v| v["via"].as_str().map(String::from)).unwrap_or_default();
         let mut last = String::new();
         for _ in 0..12 {
-            if nav_seq.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
+            if !nav.is_current(seq) { return; }
             last = page_url(browse.clone(), tab.clone()).await;
             if remote_matches(&last, want.as_deref()) {
                 log(format!("op=remote_sync site={site} id={} ms={} result=ok via={via}", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+                nav.finish(seq);
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
         log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"远端页面未切到 {url}，仍在 {last}（via={via}）\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+        nav.finish(seq);
     });
 }
 
@@ -80,7 +164,7 @@ pub fn remote_matches(page_url: &str, want: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod remote_sync_tests {
-    use super::remote_matches;
+    use super::{manual_cancels, nav_delay_ms, remote_matches, NavSync};
     #[test]
     fn remote_sync_verifies_current_id() {
         // April: hark remote never switched project; verification must
@@ -94,6 +178,50 @@ mod remote_sync_tests {
         assert!(remote_matches(&format!("https://muse.ai/thread/{id}"), Some(id)));
         assert!(!remote_matches("", Some(id)));
         assert!(!remote_matches("https://example.com/chat", None));
+    }
+
+    #[test]
+    fn single_click_dispatches_at_once_rapid_switches_coalesce() {
+        // Issue #13 item 3: no fixed 600 ms on a lone switch.
+        assert_eq!(nav_delay_ms(None), 0, "first click: immediate");
+        assert_eq!(nav_delay_ms(Some(5_000)), 0, "click long after the last: immediate");
+        assert_eq!(nav_delay_ms(Some(700)), 0);
+        assert_eq!(nav_delay_ms(Some(699)), 600, "repeat inside ~700 ms coalesces");
+        assert_eq!(nav_delay_ms(Some(50)), 600);
+        // Through NavSync: first begin immediate, immediate re-begin waits.
+        let nav = NavSync::new();
+        let (seq1, d1) = nav.begin("https://muse.ai/thread/aaa");
+        assert_eq!(d1, 0);
+        let (seq2, d2) = nav.begin("https://muse.ai/thread/bbb");
+        assert_eq!(d2, 600, "rapid second switch coalesces");
+        assert!(!nav.is_current(seq1) && nav.is_current(seq2), "only the last generation dispatches");
+    }
+
+    #[test]
+    fn manual_navigation_cancels_pending_hub_target_only() {
+        let target = "https://muse.ai/thread/aaa";
+        assert!(manual_cancels(Some(target), "https://muse.ai/thread/bbb"),
+            "user moved the page elsewhere: pending hub nav must not drag it back");
+        assert!(!manual_cancels(Some(target), "https://muse.ai/thread/aaa"),
+            "hub's own landing on its target does not cancel itself");
+        assert!(!manual_cancels(None, "https://muse.ai/thread/bbb"), "nothing pending");
+        // Pending Main vs manual thread, and vice versa.
+        assert!(manual_cancels(Some("https://muse.ai/"), "https://muse.ai/thread/bbb"));
+        assert!(!manual_cancels(Some("https://muse.ai/"), "https://muse.ai/"));
+        assert!(manual_cancels(Some(target), "https://muse.ai/"));
+        // Through NavSync: cancel bumps the generation so the queued
+        // sync re-checks and drops; landing on target keeps it.
+        let nav = NavSync::new();
+        let (seq, _) = nav.begin(target);
+        assert!(!nav.note_manual("https://muse.ai/thread/aaa"), "own landing kept");
+        assert!(nav.is_current(seq));
+        assert!(nav.note_manual("https://muse.ai/thread/bbb"), "manual elsewhere cancels");
+        assert!(!nav.is_current(seq), "queued sync generation invalidated");
+        assert!(!nav.note_manual("https://muse.ai/thread/ccc"), "pending cleared after cancel");
+        // finish() clears pending: a later manual nav cancels nothing.
+        let (seq2, _) = nav.begin(target);
+        nav.finish(seq2);
+        assert!(!nav.note_manual("https://muse.ai/thread/bbb"));
     }
 }
 
@@ -110,6 +238,13 @@ pub trait SiteAdapter: Send + Sync {
     fn site(&self) -> &SiteId;
     fn tab_id(&self) -> &str;
     fn browser_id(&self) -> Option<&str> { None }
+    /// The browser tab navigated (tab `navigated` event, url carried
+    /// through ext.rs -> Bus -> Sessions). Adapters with a pending
+    /// hub-driven remote sync cancel it when the manual URL's
+    /// identity differs from the pending target, so a queued hub
+    /// navigation never drags the page away from where the user
+    /// just put it. Default: nothing pending, nothing to cancel.
+    fn note_manual_navigation(&self, _url: &str) {}
     /// Open the tab if the user closed it and wait until the page is usable.
     async fn ensure_ready(&self) -> Result<()>;
     /// What the page is doing right now (busy / awaiting / blocked).

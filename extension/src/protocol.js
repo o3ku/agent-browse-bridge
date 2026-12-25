@@ -11,7 +11,7 @@ export const PROTO_VERSION = 2;
 // with this literal still at 0.4.7). The literal is only the node-test
 // fallback; scripts/check-js.mjs fails CI if it drifts from the manifest.
 export const EXT_VERSION =
-  globalThis.chrome?.runtime?.getManifest?.()?.version || '0.4.30';
+  globalThis.chrome?.runtime?.getManifest?.()?.version || '0.4.31';
 export const DEFAULT_HUB_URL = 'ws://127.0.0.1:3220/api/ext';
 
 // Frame caps are asymmetric (protocol §1): hub -> extension carries only
@@ -84,10 +84,14 @@ export function validBrowserId(id) {
 // hub address (or the last one that worked) and sends a pair_request; the hub
 // console confirms and issues the token over that connection. The only address
 // the user can edit is host/port on the options page — no pairing link.
+function validHubHost(host) {
+  return /^[A-Za-z0-9._-]+$/.test(host) || /^\[[0-9A-Fa-f:]+\]$/.test(host);
+}
+
 export function hubUrlFromHostPort(host, port) {
   const h = String(host ?? '').trim();
   const p = Number(port);
-  if (!/^[A-Za-z0-9._-]+$/.test(h) && !/^\[[0-9A-Fa-f:]+\]$/.test(h)) {
+  if (!validHubHost(h)) {
     throw new ExtError('invalid_params', 'hub 地址只能是 IP 或主机名');
   }
   if (!Number.isInteger(p) || p < 1 || p > 65535) {
@@ -97,15 +101,32 @@ export function hubUrlFromHostPort(host, port) {
 }
 
 // One hub address per extension (April 2026-12-25): the options page has a
-// single address field. Accept `host`, `host:port`, `[ipv6]:port`, or a
-// pasted ws://…/api/ext URL; port defaults to 3220.
+// single address field. Accept `host`, `host:port`, `[ipv6]:port` (bare:
+// ws + default port 3220), or a pasted ws://…/wss://… URL.
+// A full URL keeps its scheme and port semantics (issue #13 item 5):
+// wss never downgrades to ws, an explicit default port (ws://h:80,
+// wss://h:443) and a port-less URL keep meaning 80/443 — never rewritten
+// to 3220. URL normalization drops an explicit default port, so those
+// store in the equivalent port-less form. Any other scheme is rejected
+// explicitly instead of being silently reinterpreted as a hostname.
 export function hubUrlFromAddress(address) {
   let a = String(address ?? '').trim();
   if (!a) throw new ExtError('invalid_params', '请填写 hub 地址');
-  if (/^wss?:\/\//i.test(a)) {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(a)) {
     let url;
     try { url = new URL(a); } catch { throw new ExtError('invalid_params', 'hub 地址无效'); }
-    return hubUrlFromHostPort(url.hostname.includes(':') ? `[${url.hostname}]` : url.hostname, url.port || 3220);
+    if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
+      throw new ExtError('invalid_params', 'hub 地址协议只支持 ws:// 或 wss://');
+    }
+    if (url.username || url.password) {
+      throw new ExtError('invalid_params', 'hub 地址不能带用户名/密码');
+    }
+    // URL.hostname for IPv6 already carries the brackets ([::1]).
+    if (!validHubHost(url.hostname)) {
+      throw new ExtError('invalid_params', 'hub 地址只能是 IP 或主机名');
+    }
+    const port = url.port ? `:${url.port}` : '';
+    return `${url.protocol}//${url.hostname}${port}/api/ext`;
   }
   a = a.replace(/\/.*$/, '');
   const m = a.match(/^(\[[0-9A-Fa-f:]+\]|[^:]+)(?::(\d+))?$/);
@@ -114,8 +135,20 @@ export function hubUrlFromAddress(address) {
 }
 
 // Display form of the stored hubUrl for the single address field.
+// Plain ws with an explicit port displays as host:port; wss or a
+// port-less URL displays as the full URL, so re-saving the field
+// round-trips exactly (hubUrlFromAddress(addressOfHubUrl(u)) === u
+// for every normalized u) instead of downgrading wss or inventing
+// port 3220.
 export function addressOfHubUrl(hubUrl) {
-  return hostOfHubUrl(hubUrl) || '127.0.0.1:3220';
+  try {
+    const url = new URL(hubUrl);
+    if (url.protocol === 'ws:' && url.port) return url.host;
+    if (url.protocol === 'ws:' || url.protocol === 'wss:') {
+      return `${url.protocol}//${url.host}/api/ext`;
+    }
+  } catch { /* fall through to the default display */ }
+  return '127.0.0.1:3220';
 }
 
 // host:port a pairing token is bound to (protocol §10): a token is only ever
@@ -130,7 +163,8 @@ export function hostOfHubUrl(hubUrl) {
 export function parseHubUrl(hubUrl) {
   try {
     const url = new URL(hubUrl || DEFAULT_HUB_URL);
-    return { host: url.hostname, port: Number(url.port) || 3220 };
+    // Port-less URL means the scheme default (ws 80 / wss 443), not 3220.
+    return { host: url.hostname, port: Number(url.port) || (url.protocol === 'wss:' ? 443 : 80) };
   } catch {
     return { host: '127.0.0.1', port: 3220 };
   }
