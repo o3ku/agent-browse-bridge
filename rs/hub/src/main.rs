@@ -220,6 +220,20 @@ async fn run() -> Result<()> {
         });
     }
     let sessions = session::Sessions::with_prevent_sleep(hub.clone(), cfg.prevent_sleep.unwrap_or(true));
+    {
+        // Re-register (PR #14): deferred prunes补跑 AND the node's
+        // sites leave offline backoff at once — a reconnected node
+        // must not sit out the 60 s probe backoff. Replaces the
+        // prune-only hook set before `sessions` existed.
+        let (b, s, e) = (browse.clone(), sessions.clone(), ext.clone());
+        *ext.on_register.lock() = Some(Arc::new(move |browser: String| {
+            let b = b.clone();
+            let browser2 = browser.clone();
+            tokio::spawn(async move { b.run_deferred_prunes(&browser2).await; });
+            let sites = e.sites().into_iter().filter(|sb| sb.browser == browser).map(|sb| sb.site);
+            s.node_back_online(sites);
+        }));
+    }
     // Heartbeat: every N minutes probe each site and reopen a hung tab (src/index.ts heartbeat).
     {
         let hub = hub.clone(); let bus = bus.clone(); let minutes = cfg.heartbeat_minutes.unwrap_or(10).max(1);

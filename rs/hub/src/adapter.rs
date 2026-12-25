@@ -50,7 +50,9 @@ pub fn manual_cancels(pending_target: Option<&str>, manual_url: &str) -> bool {
 pub struct NavSync {
     seq: std::sync::atomic::AtomicU64,
     last_spawn: parking_lot::Mutex<Option<std::time::Instant>>,
-    pending: parking_lot::Mutex<Option<String>>,
+    /// (generation, target url): clearing is by generation, so a
+    /// stale finish/manual-cancel can never wipe a newer target.
+    pending: parking_lot::Mutex<Option<(u64, String)>>,
 }
 
 impl NavSync {
@@ -65,8 +67,12 @@ impl NavSync {
             *last = Some(now);
             d
         };
-        *self.pending.lock() = Some(url.to_string());
-        (self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, delay)
+        // Seq bump + pending set under the pending lock, atomic
+        // w.r.t. note_manual's decide+bump+clear.
+        let mut p = self.pending.lock();
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        *p = Some((seq, url.to_string()));
+        (seq, delay)
     }
     pub fn is_current(&self, seq: u64) -> bool {
         self.seq.load(std::sync::atomic::Ordering::SeqCst) == seq
@@ -74,17 +80,24 @@ impl NavSync {
     /// The sync for `seq` finished (landed/failed): clear the pending
     /// target only if it is still this generation's.
     pub fn finish(&self, seq: u64) {
-        if self.is_current(seq) { *self.pending.lock() = None; }
+        // Clear BY SEQ under the lock: checking is_current first and
+        // clearing after raced a newer begin() and wiped its pending
+        // target (manual-cancel then had nothing to compare against).
+        let mut p = self.pending.lock();
+        if p.as_ref().is_some_and(|(s, _)| *s == seq) { *p = None; }
     }
     /// Browser-side navigation observed: cancel a pending hub
     /// navigation to a DIFFERENT session (the user took the page
     /// elsewhere; dragging it back would hijack their focus).
     /// Returns true when a pending navigation was cancelled.
     pub fn note_manual(&self, manual_url: &str) -> bool {
-        let pending = self.pending.lock().clone();
-        if manual_cancels(pending.as_deref(), manual_url) {
+        // Decide + bump + clear atomically w.r.t. begin()/finish():
+        // a newer target registered in between must not be cleared
+        // by a cancel decision made against the older one.
+        let mut p = self.pending.lock();
+        if manual_cancels(p.as_ref().map(|(_, u)| u.as_str()), manual_url) {
             self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            *self.pending.lock() = None;
+            *p = None;
             true
         } else {
             false
@@ -238,6 +251,20 @@ mod remote_sync_tests {
         let (seq2, _) = nav.begin(target);
         nav.finish(seq2);
         assert!(!nav.note_manual("https://muse.ai/thread/bbb"));
+        // Pending is cleared BY SEQ: a stale finish (older sync
+        // landing after a newer begin) must not wipe the newer
+        // pending target — manual-cancel still sees it.
+        let (old, _) = nav.begin("https://muse.ai/thread/old");
+        let (new, _) = nav.begin("https://muse.ai/thread/new");
+        nav.finish(old);
+        assert!(nav.is_current(new));
+        assert!(nav.note_manual("https://muse.ai/thread/elsewhere"),
+            "newer pending target survived the stale finish");
+        // And a stale finish after a manual cancel clears nothing new.
+        let (s3, _) = nav.begin("https://muse.ai/thread/third");
+        nav.finish(new);
+        assert!(nav.note_manual("https://muse.ai/thread/elsewhere"));
+        assert!(!nav.is_current(s3));
     }
 }
 
@@ -287,7 +314,26 @@ pub trait SiteAdapter: Send + Sync {
     async fn current_task(&self) -> Result<Option<Task>>;
     async fn list_tasks(&self) -> Result<Vec<Task>>;
     /// Navigate the tab to the task (URL when known, else through the site's own navigation).
+    /// This is the user selecting the session in the hub: always follows the page.
     async fn open_task(&self, task: &Task) -> Result<()>;
+    /// Bind the addressed session with explicit page-follow semantics
+    /// (PR #14 / issue #13 #7). `follow=true` also pushes the remote
+    /// page to it; `follow=false` binds by id only and never moves
+    /// the user's tab. Default: open regardless of `follow`.
+    async fn open_task_following(&self, task: &Task, follow: bool) -> Result<()> {
+        let _ = follow; self.open_task(task).await
+    }
+    /// Whether ask/send for a session the page is NOT showing can be
+    /// tracked reliably without navigating (per-session busy /
+    /// completion signals). Only such adapters skip navigation for
+    /// background writes (follow = !tracks); the others keep
+    /// following the page, as before. hark: true (status/history by
+    /// conversation id). muse: false (non-current completion not yet
+    /// verified on a real account, issue #13 #18).
+    /// decide/older are characterised separately at their call
+    /// sites: both are id-addressed and need no completion tracking,
+    /// so they never follow on either site.
+    fn tracks_non_current_sessions(&self) -> bool { false }
     /// Send as the user. Returns the sent message's id in history-id
     /// space when the site reports one (ask round delimitation);
     /// `None` when unreported — the pre-send boundary still applies.

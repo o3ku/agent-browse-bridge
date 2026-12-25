@@ -244,11 +244,15 @@ impl SiteAdapter for HarkAdapter {
     async fn activity(&self) -> Result<Activity> {
         let v = self.api(json!({"op": "status"})).await?;
         let id = self.current.lock().as_ref().map(|t| t.id.clone());
-        let status = id.as_ref().and_then(|i| v["statuses"][i].as_str()).unwrap_or("");
-        let busy = !status.is_empty() && status != "idle";
+        // Known only when the status map actually carries the bound
+        // conversation: a missing entry is unknown, not idle (a
+        // non-current ask must not complete on an absent status).
+        let status = id.as_ref().and_then(|i| v["statuses"][i].as_str());
+        let busy = status.is_some_and(|s| !s.is_empty() && s != "idle");
         Ok(Activity {
-            text: if busy { status.to_string() } else { String::new() },
-            busy, blocked: None, awaiting: None,
+            text: if busy { status.unwrap_or("").to_string() } else { String::new() },
+            busy, known: status.is_some() || (id.is_none() && v["statuses"].is_object()),
+            blocked: None, awaiting: None,
         })
     }
 
@@ -283,12 +287,12 @@ impl SiteAdapter for HarkAdapter {
         let bound = self.current.lock().clone();
         let v = self.api(json!({"op": "status"})).await?;
         let id = bound.as_ref().map(|t| t.id.clone());
-        let status = id.as_ref().and_then(|i| v["statuses"][i].as_str()).unwrap_or("");
-        let busy = !status.is_empty() && status != "idle";
+        let status = id.as_ref().and_then(|i| v["statuses"][i].as_str());
+        let busy = status.is_some_and(|s| !s.is_empty() && s != "idle");
         Ok(Probe {
             task: bound,
-            activity: Activity { text: if busy { status.to_string() } else { String::new() }, busy, blocked: None, awaiting: None },
-            signature: status_signature(id.as_deref(), status, &v["unread"]),
+            activity: Activity { text: if busy { status.unwrap_or("").to_string() } else { String::new() }, busy, known: status.is_some() || (id.is_none() && v["statuses"].is_object()), blocked: None, awaiting: None },
+            signature: status_signature(id.as_deref(), status.unwrap_or(""), &v["unread"]),
         })
     }
 
@@ -314,10 +318,15 @@ impl SiteAdapter for HarkAdapter {
         Ok(tasks)
     }
 
+    async fn open_task(&self, task: &Task) -> Result<()> { self.open_task_following(task, true).await }
+
     /// Bind by conversation id and read history by that id; the
-    /// remote page is synced asynchronously. No ensure_ready ping
-    /// stack — a dead page surfaces as a segmented history error.
-    async fn open_task(&self, task: &Task) -> Result<()> {
+    /// remote page is pushed to it only when the USER opened it
+    /// (`follow`, PR #14 / issue #13 #7). Background ask/send/
+    /// upload/download bind without moving the user's tab: hark
+    /// status/history/send are per conversation id. No ensure_ready
+    /// ping stack — a dead page surfaces as a segmented history error.
+    async fn open_task_following(&self, task: &Task, follow: bool) -> Result<()> {
         // Resolve "main"/name-shaped ids from older hub state via the list.
         let resolved = if task.id.len() == 36 {
             task.clone()
@@ -332,9 +341,14 @@ impl SiteAdapter for HarkAdapter {
         *self.has_more.lock() = false;
         self.accumulated.lock().clear();
         self.pending.lock().clear();
-        self.sync_page_async(url);
+        if follow { self.sync_page_async(url); }
         Ok(())
     }
+
+    /// conversations/status + messages/history are keyed by
+    /// conversation id: a reply on a conversation the page is not
+    /// showing is tracked from the API alone.
+    fn tracks_non_current_sessions(&self) -> bool { true }
 
     async fn send(&self, text: &str) -> Result<Option<String>> {
         let id = self.current_id()?;
@@ -358,7 +372,7 @@ impl SiteAdapter for HarkAdapter {
         let (saw_user, after_user, len, approval) = state_after(&msgs, user_text, boundary, sent_id);
         // Activity error = unknown, not idle (issue #13 item 4).
         let (busy, activity_known) = match self.activity().await {
-            Ok(act) => (act.busy, true),
+            Ok(act) => (act.busy, act.known),
             Err(_) => (false, false),
         };
         let sig = msgs.last().map(|m| format!("{}|{}", msgs.len(), m.id)).unwrap_or_default();
@@ -411,7 +425,8 @@ impl SiteAdapter for HarkAdapter {
     }
 
     async fn download_attachment(&self, task: &Task, attachment_name: &str) -> Result<DownloadedFile> {
-        if !self.shows_task(task).await? { self.open_task(task).await?; }
+        // Id-addressed history + href fetch: never drag the page.
+        if !self.shows_task(task).await? { self.open_task_following(task, false).await?; }
         let tx = self.read_transcript().await?;
         let href = tx.messages.iter().flat_map(|m| m.attachments.iter())
             .find(|a| a.name == attachment_name)
@@ -436,7 +451,8 @@ impl SiteAdapter for HarkAdapter {
     }
 
     async fn upload_files(&self, task: &Task, paths: &[String]) -> Result<()> {
-        if !self.shows_task(task).await? { self.open_task(task).await?; }
+        // Upload is presign/finalize by conversation id: no page follow.
+        if !self.shows_task(task).await? { self.open_task_following(task, false).await?; }
         let id = self.current_id()?;
         for path in paths {
             let bytes = std::fs::read(path).map_err(|e| anyhow!("hark upload: cannot read {path}: {e}"))?;
@@ -461,6 +477,8 @@ impl SiteAdapter for HarkAdapter {
     }
 
     async fn decide(&self, _task: &Task, _message_id: &str, _option: &str) -> Result<String> {
+        // Characterised: unsupported, and errors before any bind or
+        // navigation — decide never moves the hark page.
         bail!("hark api: approval decide has no observed REST endpoint yet (probe a real approval first)")
     }
 

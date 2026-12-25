@@ -3881,7 +3881,7 @@ await test('muse api script: borrowed-connection list/history/send/decide/delete
   const run = async (req, h) => {
     handler = h;
     const sandbox = {
-      window: win, location: { href: 'https://muse.ai/thread/s1' },
+      window: win, location: { href: 'https://muse.ai/thread/s1', pathname: '/thread/s1' },
       localStorage: {
         getItem: (k) => (k in storage ? storage[k] : null),
         setItem: (k, v) => { storage[k] = String(v); },
@@ -3938,8 +3938,42 @@ await test('muse api script: borrowed-connection list/history/send/decide/delete
   assert.equal(hist.hasMore, true);
   const act = await run({ op: 'activity' }, () => ({}));
   assert.equal(act.busy, true);
+  assert.equal(act.known, true);
   assert.equal(act.awaiting, 'approval');
   assert.equal(typeof events['delta.presentation'], 'function', 'event tap subscribed');
+  // Session-scoped activity (PR #14): page shows s1 streaming with a
+  // pending approval; bound s2 must inherit neither, and with no
+  // delta of its own its state is UNKNOWN (known=false), not idle.
+  const actS2 = await run({ op: 'activity', sessionId: 's2' }, () => ({}));
+  assert.equal(actS2.busy, false);
+  assert.equal(actS2.known, false, 'no delta = unknown, never idle');
+  assert.equal(actS2.awaiting, '');
+  assert.equal(actS2.pendingApprovals, 0);
+  assert.equal(actS2.sessionScoped, true);
+  // Bound Main while the page shows a thread: also unknown, the
+  // side chat's streaming/approval must not leak into Main.
+  const actMain = await run({ op: 'activity', main: true }, () => ({}));
+  assert.equal(actMain.busy, false);
+  assert.equal(actMain.known, false, 'Main bound off-page = unknown');
+  assert.equal(actMain.pendingApprovals, 0);
+  // Exact session keeps the store signals.
+  const actS1 = await run({ op: 'activity', sessionId: 's1' }, () => ({}));
+  assert.equal(actS1.busy, true);
+  assert.equal(actS1.known, true);
+  assert.equal(actS1.awaiting, 'approval');
+  // s2's own recent delta proves busy; a stale delta is unknown again.
+  events['delta.presentation']({ session_id: 's2', seq: 1, message_id: 'd1' });
+  const actS2Busy = await run({ op: 'activity', sessionId: 's2' }, () => ({}));
+  assert.equal(actS2Busy.busy, true);
+  assert.equal(actS2Busy.known, true);
+  win.__abMuseTap.lastDelta.s2.at -= 20000;
+  const actS2Stale = await run({ op: 'activity', sessionId: 's2' }, () => ({}));
+  assert.equal(actS2Stale.busy, false);
+  assert.equal(actS2Stale.known, false, 'stale delta = unknown, not idle');
+  // probe carries the same scoping.
+  const probeS2 = await run({ op: 'probe', sessionId: 's2' }, () => ({}));
+  assert.equal(probeS2.activity.known, false);
+  assert.equal(probeS2.activity.pendingApprovals, 0);
   // Page's own calls feed the capture tap (node.register + subscribe +
   // a page chat.stream), exactly as April's logs showed them.
   const snap = win.__hatchEarlyGatewayRuntimeState.activeRuntime.getSnapshot();

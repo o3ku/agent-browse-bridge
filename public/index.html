@@ -1265,6 +1265,9 @@
     }
     const live = siteLive(site);
     if (live === false) return { kind: 'offline', label: '离线' + stale, short: '离线' };
+    // known=false: addressed session is not on the page and busy/idle
+    // is unproven — grey like idle, but never labelled 空闲.
+    if (act && act.known === false && live !== false) return { kind: 'idle', label: '状态未知' + stale, short: '未知' };
     if (live === true || act) return { kind: 'idle', label: '空闲' + stale, short: '空闲' };
     const tl = taskLists[site];
     if (tl && !tl.error && ((tl.tasks || []).length || !tl.loading)) return { kind: 'idle', label: '空闲' + stale, short: '空闲' };
@@ -1352,6 +1355,7 @@
       const act = (status?.activity || {})[site] || null;
       if (act?.awaiting) return { state: 'await', title: act.awaiting === 'choice' ? '等待你的选择' : '请求授权' };
       if (act?.busy) return { state: 'busy', title: act.text || '正在回复' };
+      if (act && act.known === false) return { state: 'idle', title: '浏览器页面当前显示这个会话（状态未知）' };
       return { state: 'idle', title: '浏览器页面当前显示这个会话（空闲）' };
     }
     return { state: 'idle', title: '空闲' };
@@ -1361,6 +1365,7 @@
   let prevBusy = {};
   function noteFocusActivity(s) {
     for (const site of Object.keys(s.activity || {})) {
+      if (s.activity[site]?.known === false) continue; // unknown is not a busy->idle edge
       const busy = !!s.activity[site]?.busy;
       const cur = s.current?.[site];
       if (prevBusy[site] && !busy && cur && !nameUnknown(cur.name)) {

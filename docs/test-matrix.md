@@ -37,6 +37,8 @@ Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-
 | TabGate 排队取消（issue #13 项1：外层 timeout/abort 高低队首与非队首、内部超时、后续可完成队列归零） | ✅ | Rust tab_gate_*（WaitGuard Drop 清理） | 真机 activity 4s 外层超时复现 |
 | 消息归属/并发切换（issue #13 项2：A→B→C→A 最终绑定 A、旧卡拒绝、失败草稿回原会话） | ✅ | Rust concurrent_a_b_c_a + ask 边界/旧卡 + muse validate_decide；console_contract 草稿 | 真机快速连点 |
 | 每站点快照/事件一次消费（issue #13 项3/4：invalidate 只清单站、慢节点不拖状态读、Hub 消费 page 事件无 SSE 亦刷新、并发 poll 合并探针） | ✅ | Rust per_site_current_snapshot_and_hub_event_consumption（探针计数+慢节点 300ms） | 多机实测 P95（项17 基准） |
+| 快照规模 1/5/10 节点（PR #14 移植：热读零探测、单站 invalidate 只重探该站、10 节点含 500ms 慢节点过期读 <150ms 且各恰一次后台刷新）；节点重连清退避 | ✅ | Rust snapshot_scale_* + node_back_online_* | 真实节点数 P95/P99（项17） |
+| 页面跟随（PR #14 移植：hark ask/send/upload/download 不抢页面、muse ask/send 跟随、decide/older 不切页；muse 活动按会话作用域，未知 known=false 不判完成、Main bound 不串话；NavSync pending 按 seq 清） | ✅ 行为 | Rust ask_send_follow_rule_* + adapter NavSync seq 测试；mock-hub muse activity session-scoped（s2/Main 未知、delta 证明 busy、过期 delta 未知） | 非当前会话专项真机（项18）：muse 非当前完成判定、hark 后台 ask 实机 |
 
 原则：能自动化的进 CI；页面 DOM 与真机时序类缺口靠 April 实机反馈，
 反馈后先补回归用例再修（2026-12-24 起的约定）。

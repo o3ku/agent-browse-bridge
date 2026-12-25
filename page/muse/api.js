@@ -388,20 +388,66 @@
     if (!primary) throw new Error('muse api: sessions.list has no primary (Main) session');
     return primary.id;
   };
+  // Session the page itself shows (store activity, else /thread/<id>).
+  const pageSessionId = (st) => {
+    const fromStore = str(st && st.activity && st.activity.currentChatSessionId);
+    if (fromStore) return fromStore;
+    const m = /\/thread\/([A-Za-z0-9_-]+)/.exec(location.pathname || '');
+    return m ? m[1] : '';
+  };
+  // Activity for ONE addressed session (PR #14 / issue #13 #7).
+  // req.sessionId = bound side thread; req.main = bound Main chat
+  // (real session_id is page-side only, so Main is addressed by
+  // marker — without it the page's side chat leaked into Main).
+  // Neither = the page's own session.
+  // Exact only when the page shows the addressed session: store
+  // isStreaming/pendingSend/pending-approvals describe the PAGE's
+  // chat, never another. For a session the page is not showing,
+  // the only own signal is its delta.presentation tap: a recent
+  // delta proves busy (known), but NO delta proves nothing — that
+  // is known=false (unknown), never idle, so completion logic
+  // cannot count it as quiet. Approvals never leak across chats.
   const activityOf = () => {
     const st = store() || {};
     const chat = st.chat || {};
     const act = st.activity || {};
+    const currentSessionId = pageSessionId(st);
+    const routeKey = str(act.currentChatRouteKey);
+    const onThreadPage = /\/thread\//.test(location.pathname || '');
+    const addressed = str(req.sessionId);
+    const exact = addressed ? addressed === currentSessionId
+      : req.main ? !onThreadPage
+      : true;
+    if (!exact) {
+      const tap = window.__abMuseTap;
+      const d = addressed && tap && tap.lastDelta ? tap.lastDelta[addressed] : null;
+      const since = d ? Date.now() - d.at : null;
+      const streaming = !!d && since < 15000;
+      return {
+        busy: streaming,
+        known: streaming,
+        text: streaming ? 'streaming' : '',
+        awaiting: '',
+        pendingApprovals: 0,
+        currentSessionId,
+        currentRouteKey: routeKey,
+        sessionScoped: true,
+        lastDeltaMs: since,
+      };
+    }
     const pending = act.snapshotPendingApprovalsById && typeof act.snapshotPendingApprovalsById === 'object'
       ? Object.keys(act.snapshotPendingApprovalsById).length : 0;
     const busy = !!(chat.isStreaming || chat.isExpectingBotResponse || (st.composer && st.composer.pendingSend));
     return {
       busy,
+      // No store at all (page rebooting): empty activity is
+      // unknown, not a proven idle.
+      known: !!(st.chat || st.activity),
       text: str(act.agentActivityText, act.agentActivityCode),
       awaiting: pending > 0 ? 'approval' : '',
       pendingApprovals: pending,
-      currentSessionId: str(act.currentChatSessionId),
-      currentRouteKey: str(act.currentChatRouteKey),
+      currentSessionId,
+      currentRouteKey: routeKey,
     };
   };
   const sigOf = () => {

@@ -442,6 +442,15 @@ impl Sessions {
         retry.remove(&Self::retry_key("activity", site));
     }
 
+    /// A browser node re-registered (ext on_register): lift its
+    /// sites' 60 s offline backoff + retry throttle at once and
+    /// mark snapshots stale, instead of waiting out the backoff
+    /// after the node is provably back (PR #14 / issue #13 #3).
+    /// Same clearing a page event does, per site of that browser.
+    pub fn node_back_online(&self, sites: impl IntoIterator<Item = SiteId>) {
+        for site in sites { self.invalidate_activity(&site); }
+    }
+
     pub async fn blocked(&self) -> HashMap<SiteId, String> {
         self.activities().await.into_iter().map(|(k, v)| (k, v.blocked.unwrap_or_default())).collect()
     }
@@ -763,11 +772,10 @@ impl Sessions {
         let key = sig_key(&r.site, &task);
         let sig = p.signature;
         let cached_sig = self.sig.lock().get(&key).cloned();
-        if !r.full.unwrap_or(false) && !sig.is_empty() && cached_sig.as_deref() == Some(sig.as_str()) && !activity.busy {
-            eprintln!("read unchanged {key}: sig={sig:?}");
+        // Unknown activity cannot prove "unchanged + idle": re-read.
+        if !r.full.unwrap_or(false) && !sig.is_empty() && cached_sig.as_deref() == Some(sig.as_str()) && !activity.busy && activity.known {
             return Ok(ReadOut { messages: vec![], has_more_older: true, task, url, showing: true, activity: Some(activity), unchanged: Some(true), superseded: None });
         }
-        eprintln!("read CHANGED {key}: sig={sig:?} cached={cached_sig:?} busy={}", activity.busy);
         let t = adapter.read_transcript().await?;
         // Re-verify after the read: the page may have switched mid-read
         // (user click in the browser, a superseding open). Discard rather
@@ -786,7 +794,11 @@ impl Sessions {
         let (task, _) = self.resolve(r).await?;
         self.hub.with_site(&r.site, |a| async move {
             a.ensure_ready().await?;
-            if !a.shows_task(&task).await? { a.open_task(&task).await?; }
+            // Characterised: older-history is id-addressed on both
+            // sites (hark cursor/history, muse chat.history limit)
+            // and needs no completion tracking, so it never drags
+            // the page — even for muse, whose ask/send do follow.
+            if !a.shows_task(&task).await? { a.open_task_following(&task, false).await?; }
             self.verify_page(&a, &task).await?;
             let before = a.read_transcript().await?;
             let before_len = before.messages.len();
@@ -827,7 +839,10 @@ impl Sessions {
         let awaiting2 = awaiting.clone();
         let (reply, timed_out) = self.hub.with_site(&r.site, |a| async move {
             a.ensure_ready().await?;
-            a.open_task(&task).await?;
+            // Page follow (PR #14): hark tracks a non-current
+            // conversation by id, so ask does not steal the page;
+            // muse completion off-page is unverified, so it follows.
+            a.open_task_following(&task, !a.tracks_non_current_sessions()).await?;
             self.verify_page(&a, &task).await?;
             if !files2.is_empty() { a.upload_files(&task, &files2).await?; }
             // Boundary first, send second: without the pre-send history
@@ -872,7 +887,8 @@ impl Sessions {
             let (task, _) = self.resolve(r).await?;
             self.hub.with_site(&r.site, |a| async move {
                 a.ensure_ready().await?;
-                a.open_task(&task).await?;
+                // Same follow rule as ask (hark no-steal, muse follows).
+                a.open_task_following(&task, !a.tracks_non_current_sessions()).await?;
                 self.verify_page(&a, &task).await?;
                 if !files.is_empty() { a.upload_files(&task, &files).await?; }
                 a.send(text).await.map(|_| ())
@@ -1064,6 +1080,11 @@ mod stress_tests {
         sample_flags: VecDeque<(bool, bool)>,
         cur_flags: Option<(bool, bool)>,
         manual_navs: Vec<String>,
+        // page-follow scripting (PR #14): bound (hub-addressed) vs
+        // current (page-showing) split, like the real adapters.
+        bound: Option<Task>,
+        tracks_non_current: bool,
+        follow_log: Vec<bool>,
     }
     struct Fake {
         site: SiteId,
@@ -1132,7 +1153,7 @@ mod stress_tests {
                 st.activity_calls += 1;
                 if st.offline { bail!("not_connected: extension offline"); }
                 (st.activity_delay_ms, Activity { text: st.activity_text.clone(),
-                    busy: !st.activity_text.is_empty(), ..Default::default() }) };
+                    busy: !st.activity_text.is_empty(), known: true, ..Default::default() }) };
             if delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
             Ok(act)
         }
@@ -1140,6 +1161,7 @@ mod stress_tests {
         async fn current_task(&self) -> Result<Option<Task>> {
             let (delay, out) = { let mut st = self.st.lock();
                 st.current_calls += 1;
+                if st.offline { bail!("not_connected: extension offline"); }
                 if st.offline { bail!("not_connected: extension offline"); }
                 let out = st.current.clone().map(|mut t| {
                     if st.name_unknown { t.name = t.url.clone().unwrap_or_default(); } t
@@ -1153,7 +1175,10 @@ mod stress_tests {
             if st.offline { bail!("not_connected: extension offline"); }
             Ok(st.tasks.clone())
         }
-        async fn open_task(&self, t: &Task) -> Result<()> {
+        async fn open_task(&self, t: &Task) -> Result<()> { self.open_task_following(t, true).await }
+        fn tracks_non_current_sessions(&self) -> bool { self.st.lock().tracks_non_current }
+        async fn open_task_following(&self, t: &Task, follow: bool) -> Result<()> {
+            self.st.lock().follow_log.push(follow);
             let (delay, gate) = { let mut st = self.st.lock();
                 if st.offline { bail!("not_connected: extension offline"); }
                 st.opens += 1; st.opened_urls.push(t.url.clone());
@@ -1171,13 +1196,17 @@ mod stress_tests {
             // Page lands on the task as the site knows it now (renamed
             // name wins); a deleted task lands nowhere identifiable.
             match st.tasks.iter().find(|x| task_identity(x) == task_identity(t)).cloned() {
-                Some(known) => { st.current = Some(known); Ok(()) }
-                None => { st.current = None; bail!("task not found on page"); }
+                Some(known) => {
+                    st.bound = Some(known.clone());
+                    if follow { st.current = Some(known); }
+                    Ok(())
+                }
+                None => { if follow { st.current = None; } bail!("task not found on page"); }
             }
         }
         async fn send(&self, text: &str) -> Result<Option<String>> {
             let mut st = self.st.lock();
-            let cur = st.current.clone().ok_or_else(|| anyhow!("no current task"))?;
+            let cur = st.bound.clone().or_else(|| st.current.clone()).ok_or_else(|| anyhow!("no current task"))?;
             st.sent.push((task_identity(&cur).unwrap_or_default(), text.to_string()));
             Ok(st.sent_id.clone())
         }
@@ -1195,10 +1224,14 @@ mod stress_tests {
         }
         async fn signature(&self) -> Result<String> {
             let st = self.st.lock();
-            Ok(format!("{}:{}", st.current.as_ref().map(|t| t.id.clone()).unwrap_or_default(), st.sent.len()))
+            let addressed = st.bound.as_ref().or(st.current.as_ref());
+            Ok(format!("{}:{}", addressed.map(|t| t.id.clone()).unwrap_or_default(), st.sent.len()))
         }
         async fn probe(&self) -> Result<Probe> {
-            Ok(Probe { task: self.current_task().await?, activity: Activity::default(),
+            // Real adapters: probe.task is the BOUND task.
+            let bound = self.st.lock().bound.clone();
+            Ok(Probe { task: match bound { Some(b) => Some(b), None => self.current_task().await? },
+                       activity: Activity { known: true, ..Default::default() },
                        signature: self.signature().await? })
         }
         async fn read_transcript(&self) -> Result<Transcript> {
@@ -1206,7 +1239,7 @@ mod stress_tests {
             if !st.transcript.is_empty() {
                 return Ok(Transcript { messages: st.transcript.clone(), has_more_older: st.transcript_has_more });
             }
-            let cur = st.current.clone().ok_or_else(|| anyhow!("no current task"))?;
+            let cur = st.bound.clone().or_else(|| st.current.clone()).ok_or_else(|| anyhow!("no current task"))?;
             let msg: TranscriptMessage = serde_json::from_value(json!({
                 "id": "m1", "role": "assistant", "text": format!("content of {}", cur.id) })).unwrap();
             Ok(Transcript { messages: vec![msg], has_more_older: false })
@@ -1224,7 +1257,12 @@ mod stress_tests {
             Ok(true)
         }
         async fn shows_task(&self, t: &Task) -> Result<bool> {
-            Ok(self.current_task().await?.is_some_and(|c| page_task_matches(t, &c)))
+            // Real adapters: bound identity, not page position.
+            let bound = self.st.lock().bound.clone();
+            match bound {
+                Some(b) => Ok(page_task_matches(t, &b)),
+                None => Ok(self.current_task().await?.is_some_and(|c| page_task_matches(t, &c))),
+            }
         }
         async fn download_attachment(&self, _t: &Task, _n: &str) -> Result<DownloadedFile> { bail!("n/a") }
         async fn upload_files(&self, _t: &Task, _p: &[String]) -> Result<()> { Ok(()) }
@@ -1234,11 +1272,13 @@ mod stress_tests {
             let mut st = self.st.lock();
             for x in st.tasks.iter_mut() { if task_identity(x) == task_identity(t) { x.name = name.into(); } }
             if let Some(c) = st.current.as_mut() { if task_identity(c) == task_identity(t) { c.name = name.into(); } }
+            if let Some(c) = st.bound.as_mut() { if task_identity(c) == task_identity(t) { c.name = name.into(); } }
             Ok(())
         }
         async fn delete_task(&self, t: &Task) -> Result<()> {
             let mut st = self.st.lock();
             st.tasks.retain(|x| task_identity(x) != task_identity(t));
+            if st.bound.as_ref().is_some_and(|b| task_identity(b) == task_identity(t)) { st.bound = None; }
             Ok(())
         }
         fn caps(&self) -> Caps {
@@ -1856,6 +1896,187 @@ mod stress_tests {
         let probes = fake.st.lock().current_calls - calls0;
         assert!(probes <= 6, "event storm caused {probes} probes");
     }
+
+    #[tokio::test]
+    async fn ask_send_follow_rule_and_older_never_drags_page() {
+        // PR #14: tracks_non_current (hark) ask binds by id and does
+        // NOT move the page; muse-like (tracks=false) send follows;
+        // older never follows on either.
+        let (s, fake, _bus) = ask_make(2_000);
+        fake.st.lock().tracks_non_current = true;
+        let old = vec![msg("u1", "user", "q"), msg("a1", "assistant", "OLD")];
+        let mut new = old.clone();
+        new.push(msg("u2", "user", "q"));
+        new.push(msg("a2", "assistant", "DONE"));
+        script(&fake, vec![(old, false), (new.clone(), true), (new.clone(), false), (new, false)]);
+        let out = s.ask(&r("bbb", "Beta"), "q", vec![], None).await.unwrap();
+        assert_eq!(out["outcome"], "done", "{out}");
+        {
+            let st = fake.st.lock();
+            assert_eq!(st.follow_log, vec![false], "hark ask must not follow");
+            assert_eq!(st.current.as_ref().unwrap().id, "aaa", "page stayed on Alpha");
+            assert_eq!(st.bound.as_ref().unwrap().id, "bbb");
+            assert_eq!(st.sent, vec![("bbb".to_string(), "q".to_string())]);
+        }
+        // Muse-like: send follows the page.
+        fake.st.lock().tracks_non_current = false;
+        fake.st.lock().follow_log.clear();
+        s.send(&r("ccc", "Gamma"), "hi gamma", vec![]).await.unwrap();
+        {
+            let st = fake.st.lock();
+            assert_eq!(st.follow_log, vec![true], "muse send follows");
+            assert_eq!(st.current.as_ref().unwrap().id, "ccc", "page moved to Gamma");
+        }
+        // Older: id-addressed, never follows even muse-like.
+        fake.st.lock().follow_log.clear();
+        { let mut st = fake.st.lock();
+          st.transcript = vec![msg("m2", "user", "two")];
+          st.transcript_has_more = true;
+          st.older_msgs = vec![msg("m1", "user", "one")];
+          st.older_has_more = false; }
+        let out = s.older(&r("aaa", "Alpha")).await.unwrap();
+        assert_eq!(out["messages"].as_array().unwrap().len(), 2);
+        let st = fake.st.lock();
+        assert_eq!(st.follow_log, vec![false], "older must not follow");
+        assert_eq!(st.current.as_ref().unwrap().id, "ccc", "page stayed on Gamma");
+        assert_eq!(st.bound.as_ref().unwrap().id, "aaa");
+    }
+
+    fn make_n_sites(n: usize, slow_idx: Option<usize>, slow_ms: u64)
+        -> (Arc<Sessions>, Vec<Arc<Fake>>) {
+        let mut adapters: HashMap<SiteId, Arc<dyn SiteAdapter>> = HashMap::new();
+        let mut fakes = Vec::new();
+        for i in 0..n {
+            let site = format!("muse@n{i}");
+            let fake = Arc::new(Fake { site: site.clone(), st: Mutex::new(FakeState {
+                tasks: vec![task("aaa", "Alpha"), task("bbb", "Beta")],
+                current: Some(task("aaa", "Alpha")),
+                activity_text: format!("act-{i}"),
+                current_delay_ms: if slow_idx == Some(i) { slow_ms } else { 0 },
+                activity_delay_ms: if slow_idx == Some(i) { slow_ms } else { 0 },
+                ..Default::default() }) });
+            adapters.insert(site, fake.clone() as Arc<dyn SiteAdapter>);
+            fakes.push(fake);
+        }
+        let hub = Hub::new(adapters, TrackerOptions::default(), Arc::new(Bus::default()));
+        (Sessions::with_prevent_sleep(hub, false), fakes)
+    }
+    fn probe_counts(fakes: &[Arc<Fake>]) -> Vec<(usize, usize)> {
+        fakes.iter().map(|f| { let st = f.st.lock(); (st.current_calls, st.activity_calls) }).collect()
+    }
+
+    #[tokio::test]
+    async fn snapshot_scale_1_5_10_nodes_warm_reads_and_single_invalidate() {
+        // PR #14 snapshot scale: at 1/5/10 nodes a warm status read
+        // probes NOTHING, and invalidating one site re-probes only
+        // that site (zero extra probes elsewhere).
+        for n in [1usize, 5, 10] {
+            let (s, fakes) = make_n_sites(n, None, 0);
+            // Cold fill (background for any slow-ish first probe).
+            for _ in 0..200 {
+                let cur = s.current().await;
+                let acts = s.activities().await;
+                if cur.values().all(|v| v.is_some()) && acts.values().all(|a| !a.text.is_empty()) { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let warm = probe_counts(&fakes);
+            let t0 = Instant::now();
+            let cur = s.current().await;
+            let acts = s.activities().await;
+            assert!(t0.elapsed() < Duration::from_millis(150), "n={n} warm read slow: {:?}", t0.elapsed());
+            assert_eq!(cur.len(), n); assert_eq!(acts.len(), n);
+            assert_eq!(probe_counts(&fakes), warm, "n={n} warm read must probe nothing");
+            // Invalidate site 0 only: exactly it re-probes (current).
+            fakes[0].st.lock().current = Some(task("bbb", "Beta"));
+            s.invalidate_activity("muse@n0");
+            let mut seen = String::new();
+            for _ in 0..200 {
+                seen = s.current().await["muse@n0"].as_ref().map(|t| t.id.clone()).unwrap_or_default();
+                if seen == "bbb" { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(seen, "bbb", "n={n} invalidated site refreshed");
+            let after = probe_counts(&fakes);
+            for i in 1..n {
+                assert_eq!(after[i].0, warm[i].0, "n={n} unrelated site {i} re-probed");
+            }
+            assert!(after[0].0 > warm[0].0, "n={n} invalidated site was re-probed");
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_scale_10_nodes_one_slow_expired_read_not_blocked() {
+        // 10 nodes, one 500 ms probe: expired snapshots answer the
+        // last good values at once (<150 ms), background refresh
+        // then updates every site exactly through its own probe.
+        let (s, fakes) = make_n_sites(10, Some(9), 500);
+        for _ in 0..400 {
+            let cur = s.current().await;
+            if cur.values().all(|v| v.is_some()) { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(s.current().await.values().all(|v| v.is_some()), "cold fill completed");
+        for f in &fakes { f.st.lock().current = Some(task("bbb", "Beta")); }
+        for i in 0..10 {
+            let site = format!("muse@n{i}");
+            let mut cache = s.current_cache.lock();
+            let snap = cache.get_mut(&site).unwrap();
+            snap.success_at -= Duration::from_secs(2);
+            snap.stale = false;
+        }
+        let before = probe_counts(&fakes);
+        let t0 = Instant::now();
+        let cur = s.current().await;
+        assert!(t0.elapsed() < Duration::from_millis(150),
+            "expired 10-node read waited on the slow node: {:?}", t0.elapsed());
+        assert!(cur.values().all(|v| v.as_ref().is_some_and(|t| t.id == "aaa")),
+            "last good values answered for every node");
+        let mut done = false;
+        for _ in 0..400 {
+            if s.current().await.values().all(|v| v.as_ref().is_some_and(|t| t.id == "bbb")) { done = true; break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(done, "background refresh updated all 10 nodes");
+        let after = probe_counts(&fakes);
+        for i in 0..10 {
+            assert_eq!(after[i].0, before[i].0 + 1,
+                "node {i}: exactly one background refresh probe");
+        }
+    }
+
+    #[tokio::test]
+    async fn node_back_online_lifts_offline_backoff_and_resumes_probing() {
+        // PR #14: re-register clears the 60 s offline backoff +
+        // retry throttle for that browser's sites immediately.
+        let (s, fake, _bus) = make();
+        assert_eq!(s.current().await["muse@node"].as_ref().unwrap().id, "aaa");
+        fake.st.lock().offline = true;
+        s.invalidate_activity("muse@node");
+        s.current().await; // triggers the background probe that fails
+        for _ in 0..200 {
+            if fake.st.lock().current_calls >= 2 { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(s.offline("muse@node"), "offline backoff armed");
+        let calls = fake.st.lock().current_calls;
+        s.current().await;
+        assert_eq!(fake.st.lock().current_calls, calls, "backoff suppresses probes");
+        // Node reconnects: backoff lifts, probing resumes at once.
+        fake.st.lock().offline = false;
+        fake.st.lock().current = Some(task("bbb", "Beta"));
+        s.node_back_online(["muse@node".to_string()]);
+        assert!(!s.offline("muse@node"), "backoff lifted on re-register");
+        assert!(!s.throttled("current", "muse@node") && !s.throttled("activity", "muse@node"));
+        let mut seen = String::new();
+        for _ in 0..200 {
+            seen = s.current().await["muse@node"].as_ref().map(|t| t.id.clone()).unwrap_or_default();
+            if seen == "bbb" { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(seen, "bbb", "probing resumed without waiting out backoff");
+    }
+
     #[tokio::test]
     async fn hot_reload_keeps_adapter_instance_for_unchanged_site() {
         // #13 I: config save rebuilds adapters; unchanged site

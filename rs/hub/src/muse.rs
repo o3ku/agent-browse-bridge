@@ -97,6 +97,20 @@ impl MuseAdapter {
     async fn api_write(&self, req: Value) -> Result<Value> { self.api_ms(req, 30_000).await }
     async fn api_quick(&self, req: Value) -> Result<Value> { self.api_ms(req, 8_000).await }
     fn bound(&self) -> Option<Task> { self.current.lock().clone() }
+    /// Activity/probe request scoped to the BOUND session (PR #14 /
+    /// issue #13 #7): side thread by sessionId, Main explicitly by
+    /// `main:true` (its real session_id is page-side; without the
+    /// marker api.js would report the page's side chat as Main's).
+    /// Unbound: no marker, the page's own session.
+    fn scoped_req(&self, op: &str) -> Value {
+        let mut req = json!({ "op": op });
+        match self.bound() {
+            Some(t) if t.kind == TaskKind::Main => { req["main"] = json!(true); }
+            Some(t) => if let Some(id) = task_identity(&t) { req["sessionId"] = json!(id); },
+            None => {}
+        }
+        req
+    }
     /// Session id history/send address: the bound task when open_task
     /// ran (Main -> None, api.js resolves the primary session), else
     /// whatever thread the page itself shows.
@@ -118,6 +132,11 @@ impl MuseAdapter {
         Activity {
             text: v["text"].as_str().unwrap_or("").to_string(),
             busy: v["busy"].as_bool().unwrap_or(false),
+            // api.js sets known=false when the bound session is not
+            // the page's and no recent per-session delta proves
+            // busy: unknown, not idle. Absent (older page script)
+            // keeps the previous page-scoped meaning.
+            known: v["known"].as_bool().unwrap_or(true),
             blocked: None,
             awaiting: match v["awaiting"].as_str() {
                 Some(a @ ("choice" | "approval")) => Some(a.to_string()),
@@ -200,7 +219,7 @@ impl SiteAdapter for MuseAdapter {
     }
 
     async fn activity(&self) -> Result<Activity> {
-        let v = self.api_quick(json!({"op": "activity"})).await?;
+        let v = self.api_quick(self.scoped_req("activity")).await?;
         Ok(Self::activity_from(&v))
     }
 
@@ -253,13 +272,25 @@ impl SiteAdapter for MuseAdapter {
     /// rebooting after an earlier navigation — the v0.3.109 timeout:
     /// navigate -> runtime missing -> verify retry -> 25 s). The
     /// remote page is synced asynchronously for April's direct use.
-    async fn open_task(&self, task: &Task) -> Result<()> {
+    async fn open_task(&self, task: &Task) -> Result<()> { self.open_task_following(task, true).await }
+
+    /// Bind the addressed session; push the remote page only when
+    /// the USER opened it (`follow`) or a background write needs
+    /// the page for completion tracking (ask/send pass
+    /// follow = !tracks_non_current_sessions = true for muse, so
+    /// they follow exactly as before; decide/older pass false).
+    async fn open_task_following(&self, task: &Task, follow: bool) -> Result<()> {
         let bound = normalize_open(task)?;
         let url = bound.url.clone().unwrap_or_else(|| HOME.into());
         *self.current.lock() = Some(bound);
-        self.sync_page_async(url);
+        if follow { self.sync_page_async(url); }
         Ok(())
     }
+
+    /// Non-current completion (busy/idle for a thread the page is
+    /// not showing) is not yet verified on a real account
+    /// (issue #13 #18): muse ask/send keep following the page.
+    fn tracks_non_current_sessions(&self) -> bool { false }
 
     async fn send(&self, text: &str) -> Result<Option<String>> {
         if text.trim().is_empty() {
@@ -287,8 +318,11 @@ impl SiteAdapter for MuseAdapter {
         // cache): fresh=true. Activity error = unknown, not idle.
         let (msgs, _) = self.history_messages().await?;
         let (saw_user, after_user, len, approval) = state_after(&msgs, user_text, boundary, sent_id);
+        // Unknown activity (bound session not on the page, no
+        // recent delta) propagates as activity_known=false:
+        // wait_reply must not count it as quiet/idle.
         let (busy, activity_known) = match self.activity().await {
-            Ok(act) => (act.busy, true),
+            Ok(act) => (act.busy, act.known),
             Err(_) => (false, false),
         };
         let sig = msgs.last().map(|m| format!("{}|{}|{}", msgs.len(), m.id, m.text.len())).unwrap_or_default();
@@ -313,7 +347,7 @@ impl SiteAdapter for MuseAdapter {
     /// shows. The remote page's own session is current_task()'s job
     /// (sidebar ring), kept separate so neither hijacks the other.
     async fn probe(&self) -> Result<Probe> {
-        let v = self.api_quick(json!({"op": "probe"})).await?;
+        let v = self.api_quick(self.scoped_req("probe")).await?;
         let task = match self.bound() {
             Some(t) => Some(t),
             None => {
@@ -335,7 +369,7 @@ impl SiteAdapter for MuseAdapter {
     }
 
     async fn signature(&self) -> Result<String> {
-        let v = self.api_quick(json!({"op": "probe"})).await?;
+        let v = self.api_quick(self.scoped_req("probe")).await?;
         Ok(v["sig"].as_str().unwrap_or("").to_string())
     }
 
@@ -396,7 +430,10 @@ impl SiteAdapter for MuseAdapter {
         if label.eq_ignore_ascii_case("approve") || label.eq_ignore_ascii_case("deny") {
             bail!("muse: 审批 decide 方法未确认，不能用 approve/deny；选择卡请传选项原文");
         }
-        if !self.shows_task(task).await? { self.open_task(task).await?; }
+        // Characterised: decide is id-addressed (history validation
+        // + chat.stream to this session) and needs no completion
+        // tracking, so it never drags the page — unlike ask/send.
+        if !self.shows_task(task).await? { self.open_task_following(task, false).await?; }
         // Validate against the pending card in THIS session (same
         // last-card-unselected rule ask uses): stale/selected cards,
         // repeat picks and invalid options error instead of sending

@@ -84,8 +84,9 @@ curl -s --max-time 900 -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Typ
   - `{outcome:"awaiting", awaiting:"choice"|"approval", options:[...], text, messageId, summary, timedOut:false, elapsedMs}` — 对方停在选择卡（muse）或授权卡（hark）等用户决定，`text` 是已生成的部分。把 `options` 原样呈现给用户、等用户明确选了再代点（见 §5），**不要替用户同意授权**。
   - 参数/定位错误回 4xx `{error}`，鉴权失败 401。
 - `ask` 只发纯文本，不能带附件（附件见 §6）。
+- 页面跟随：只有 `open`（用户在 Hub 里选会话）必切浏览器标签页；hark 的 `ask`/`send`/上传/下载按 conversation id 寻址，**不抢页面**；muse 的 `ask`/`send` 仍跟随页面（非当前会话完成判定未实测）；`decide`（muse 按 id 发选项、hark 未支持）与加载更早历史都不切页。用户在浏览器手动切换会取消 Hub 尚未执行的导航。
 
-只发不等：`POST /api/session/send {site,name,text}` 立即回 `{ok:true}` 就异步发送，**不保证送达**（错误被吞）；要确认结果用 `ask`。
+只发不等：`POST /api/session/send {site,name,text}` 等站点确认提交后回 `{ok:true}`（提交失败回错误并带原因，不再异步吞错）；不等回复，要等回复用 `ask`。
 
 ## 5. 选择 / 审批卡代点：`decide`
 
@@ -104,7 +105,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 ```bash
 curl -s -X POST -H "Authorization: Bearer $TOKEN" \
   -F 'ref={"site":"muse","name":"<任务名>"}' -F 'text=<附言>' -F 'file=@<本地路径>' \
-  "$HUB/api/session/send"   # 异步发送，同上不保证送达；要等回复就发送后轮询 open
+  "$HUB/api/session/send"   # 同步确认提交（失败回错误）；要等回复就发送后轮询 open
 ```
 
 下载：先从转录 `messages[].attachments[].name` 拿到文件名，再

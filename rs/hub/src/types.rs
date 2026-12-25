@@ -195,16 +195,28 @@ pub fn state_after(
 }
 
 /// What each site instance is doing right now (Activity).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Activity {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
     pub busy: bool,
+    /// False = busy/idle is NOT actually known for the addressed
+    /// session (e.g. muse bound to a thread the page is not showing
+    /// and no recent per-session delta): `busy=false` then means
+    /// "unknown", never "idle" — completion must not count it as
+    /// quiet (activity_known=false in PageState). Default (no data
+    /// at all) is unknown; only a real probe sets known=true.
+    #[serde(default = "default_true")]
+    pub known: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting: Option<String>,
+}
+fn default_true() -> bool { true }
+impl Default for Activity {
+    fn default() -> Self { Activity { text: String::new(), busy: false, known: false, blocked: None, awaiting: None } }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
