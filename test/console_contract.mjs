@@ -12,7 +12,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(root, p), 'utf8');
-const html = read('public/index.html');
+// Windows checkout may be CRLF; extraction regexes assume LF.
+const html = read('public/index.html').replace(/\r\n/g, '\n');
 const conn = read('extension/src/connection.js');
 const bg = read('extension/src/background.js');
 const opts = read('extension/options.js');
