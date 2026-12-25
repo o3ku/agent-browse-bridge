@@ -762,7 +762,7 @@ mod stress_tests {
             st.tasks.retain(|x| task_identity(x) != task_identity(t));
             Ok(())
         }
-        fn caps(&self) -> Caps { Caps { create: true, stop: true, rename: true, archive: true, unarchive: true, del: true } }
+        fn caps(&self) -> Caps { Caps { create: true, stop: true, rename: true, archive: true, unarchive: true, del: true, upload: true, download: true } }
     }
 
     #[tokio::test]
