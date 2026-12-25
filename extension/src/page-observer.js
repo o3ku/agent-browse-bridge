@@ -68,9 +68,57 @@
     existing.stopped = true;
     try { existing.obs?.disconnect?.(); } catch { /* orphan */ }
     if (existing.timer) clearTimeout(existing.timer);
+    if (existing.keepalive) clearInterval(existing.keepalive);
   }
-  const state = { stopped: false, generation, timer: 0, obs: null, cur: null, stop: null };
+  const state = { stopped: false, generation, timer: 0, obs: null, cur: null, stop: null, keepalive: 0 };
   window[KEY] = state;
+
+  // muse gateway keepalive (April: list only refreshed after manually
+  // focusing the muse window — background/unfocused, the page releases
+  // its gateway runtime, activeRuntime goes null, and hub calls fail
+  // "gateway runtime not found" until focus wakes it). The claim tab
+  // is already autoDiscardable=false; what remains is the page's own
+  // idle release. Heartbeat: retain the runtime for this document
+  // (once per runtime instance), prepare it when idle, and if it is
+  // already released call the page's INIT hook to re-create it. All
+  // guarded by typeof; on hark (no such globals) this is a no-op.
+  // Page timers throttle in background tabs, so the SW alarm also
+  // pokes the claim tab once a minute (tabs.keepaliveMuse).
+  const keepaliveMuse = () => {
+    if (state.stopped || window[KEY] !== state) return;
+    try {
+      const g = window.__hatchEarlyGatewayRuntimeState;
+      const rt = g && typeof g === 'object' ? g.activeRuntime : null;
+      if (rt && typeof rt === 'object') {
+        if (!rt.__abRetained) {
+          rt.__abRetained = true;
+          if (typeof rt.retainForDocument === 'function') rt.retainForDocument();
+          else if (typeof rt.retain === 'function') window.__abMuseRelease = rt.retain();
+        }
+        let idle = false;
+        try { idle = typeof rt.isIdle === 'function' && !!rt.isIdle(); } catch { /* ignore */ }
+        if (idle && typeof rt.prepare === 'function') {
+          const r = rt.prepare();
+          if (r && typeof r.catch === 'function') r.catch(() => {});
+        }
+      } else if (g || window.__HATCH_GATEWAY_INIT__) {
+        const init = window.__HATCH_GATEWAY_INIT__;
+        if (typeof init === 'function') {
+          const r = init();
+          if (r && typeof r.catch === 'function') r.catch(() => {});
+        }
+        if (g && typeof g === 'object') {
+          for (const m of ['start', 'prepare', 'retain']) {
+            if (typeof g[m] === 'function') {
+              const r = g[m]();
+              if (r && typeof r.catch === 'function') r.catch(() => {});
+            }
+          }
+        }
+      }
+    } catch { /* keepalive is best-effort, never break the page */ }
+  };
+  state.keepaliveMuse = keepaliveMuse;
 
   const fingerprint = () => {
     // Message rows: muse rows carry data-message-id (data-message-item on
@@ -130,6 +178,8 @@
     state.stopped = true;
     if (state.timer) clearTimeout(state.timer);
     state.timer = 0;
+    if (state.keepalive) clearInterval(state.keepalive);
+    state.keepalive = 0;
     if (state.obs) state.obs.disconnect();
     window.removeEventListener('message', onMessage);
     window.removeEventListener('popstate', schedule);
@@ -166,4 +216,9 @@
   // Inherited baseline: sample once so a delta accumulated across the
   // generation swap fires instead of being absorbed.
   if (inherited) schedule();
+  // Retain/wake the muse gateway now and on a heartbeat (see
+  // keepaliveMuse); background timer throttling is backstopped by
+  // the SW alarm poke.
+  keepaliveMuse();
+  state.keepalive = setInterval(keepaliveMuse, 20000);
 })();

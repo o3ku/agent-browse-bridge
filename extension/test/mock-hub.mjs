@@ -46,6 +46,18 @@ class FakeTimers {
     return id;
   };
   clearTimeout = (id) => this.pending.delete(id);
+  setInterval = (fn, ms) => {
+    const id = ++this.seq;
+    const tick = () => {
+      fn();
+      // advance() already removed this entry; reschedule unless the
+      // callback cleared the interval (tracked via cleared set).
+      if (!this.cleared?.has(id)) this.pending.set(id, { fn: tick, at: this.now + ms });
+    };
+    this.pending.set(id, { fn: tick, at: this.now + ms });
+    return id;
+  };
+  clearInterval = (id) => { (this.cleared ??= new Set()).add(id); this.pending.delete(id); };
   async advance(ms) {
     const target = this.now + ms;
     for (;;) {
@@ -1795,6 +1807,8 @@ function makeObserverPage(timers) {
     MutationObserver: FakeMutationObserver,
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
   };
   return {
     page,
@@ -3908,6 +3922,33 @@ await test('muse api script: idle-released runtime woken via INIT, retained, dia
     assert.ok(out.error.includes('started=true'), out.error);
     assert.ok(out.error.includes('wakeAttempts='), out.error);
   }
+});
+
+await test('observer keepalive: retain muse runtime, INIT-wake when released, stop clears', async () => {
+  const timers = new FakeTimers();
+  const { win, install, stop } = makeObserverPage(timers);
+  const flags = {};
+  win.__hatchEarlyGatewayRuntimeState = {
+    activeRuntime: {
+      retainForDocument: () => { flags.retained = (flags.retained || 0) + 1; },
+      isIdle: () => true,
+      prepare: async () => { flags.prepared = (flags.prepared || 0) + 1; },
+    },
+  };
+  install();
+  assert.equal(flags.retained, 1, 'retained at install');
+  assert.equal(flags.prepared, 1, 'idle runtime prepared');
+  await timers.advance(20000);
+  assert.equal(flags.retained, 1, 'retain once per runtime instance');
+  assert.equal(flags.prepared, 2, 'heartbeat prepares again while idle');
+  // Background release: activeRuntime null -> INIT wake on heartbeat.
+  win.__hatchEarlyGatewayRuntimeState.activeRuntime = null;
+  win.__HATCH_GATEWAY_INIT__ = () => { flags.init = (flags.init || 0) + 1; };
+  await timers.advance(20000);
+  assert.equal(flags.init, 1, 'INIT called when runtime released');
+  stop();
+  await timers.advance(60000);
+  assert.equal(flags.init, 1, 'stop clears keepalive heartbeat');
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

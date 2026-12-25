@@ -183,6 +183,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     // Sweep expired cross-machine upload assemblies out of pages (§4):
     // hub crash / SW restart must not leave up to 64 MiB sitting in a page.
     tabs.sweepUploads().catch((e) => log(e.message));
+    // muse gateway keepalive: background page releases its runtime;
+    // retain/INIT-poke the claim tab so hub calls work unfocused.
+    tabs.keepaliveMuse().catch((e) => log(e.message));
   }
 });
 

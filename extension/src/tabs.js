@@ -97,6 +97,42 @@ export class TabManager {
     return this.debugger.abortAllUploads();
   }
 
+  // muse gateway keepalive poke (alarm, 1 min): background/unfocused,
+  // the muse page releases its gateway runtime (activeRuntime null)
+  // and hub calls fail until the user focuses the window. The page
+  // observer heartbeats retain/INIT in-page, but background timers
+  // throttle hard; this SW-driven eval is the backstop. Best-effort:
+  // a discarded/loading tab just misses this round.
+  async keepaliveMuse() {
+    await this.loadState();
+    const tabId = this.claims.get('muse');
+    if (tabId == null) return;
+    const tab = await this.adapter.getTab(tabId).catch(() => null);
+    if (!tab || siteForUrl(tab.url) !== 'muse' || tab.discarded) return;
+    const expr = `(() => { try {
+      const g = window.__hatchEarlyGatewayRuntimeState;
+      const rt = g && typeof g === 'object' ? g.activeRuntime : null;
+      if (rt && typeof rt === 'object') {
+        if (!rt.__abRetained) { rt.__abRetained = true;
+          if (typeof rt.retainForDocument === 'function') rt.retainForDocument();
+          else if (typeof rt.retain === 'function') window.__abMuseRelease = rt.retain(); }
+        let idle = false; try { idle = typeof rt.isIdle === 'function' && !!rt.isIdle(); } catch {}
+        if (idle && typeof rt.prepare === 'function') { const r = rt.prepare(); if (r && r.catch) r.catch(() => {}); }
+        return 'retained';
+      }
+      const init = window.__HATCH_GATEWAY_INIT__;
+      if (typeof init === 'function') { const r = init(); if (r && r.catch) r.catch(() => {}); return 'init'; }
+      if (g && typeof g === 'object') {
+        for (const m of ['start', 'prepare', 'retain']) {
+          if (typeof g[m] === 'function') { const r = g[m](); if (r && r.catch) r.catch(() => {}); }
+        }
+        return 'state-wake';
+      }
+      return 'no-globals';
+    } catch (e) { return 'error:' + String(e && e.message || e).slice(0, 80); } })()`;
+    await this.adapter.executeScript(tabId, expr).catch(() => {});
+  }
+
   // Marks and claims share storage.session's lifetime: after an SW restart
   // both are restored before prune/claim decisions, so a prune arriving
   // before the hub re-claims cannot close the previous claim page. The load
