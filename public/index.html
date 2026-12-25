@@ -164,7 +164,10 @@
   .provider { display:inline-grid; place-items:center; flex:none; width:20px; height:20px; border-radius:6px; font:700 11px/1 system-ui; color:var(--brand); background:color-mix(in srgb,var(--brand) 12%,var(--panel)); overflow:hidden; }
   .provider img { width:16px; height:16px; display:block; }
   .provider.off img, .provider.off { filter:grayscale(1); opacity:.55; }
-  .sitegroup.offline .title .name { color:var(--mut); }
+  .sitegroup.offline .title .name, .sitegroup.unavail .title .name { color:var(--mut); text-decoration:line-through; text-decoration-thickness:1px; text-decoration-color:color-mix(in srgb,var(--mut) 55%,transparent); }
+  .sitegroup .title .errinfo { flex:none; width:16px; height:16px; border:1px solid var(--line); border-radius:50%; background:transparent; color:var(--mut); font:italic 600 10px/1 Georgia,serif; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; padding:0; }
+  .sitegroup .title .errinfo:hover { color:var(--fg); }
+  .sitegroup .errdetail { margin:2px 7px 6px; padding:6px 8px; border:1px solid var(--line); border-radius:8px; font-size:11px; line-height:1.5; color:var(--mut); white-space:pre-wrap; word-break:break-word; max-height:160px; overflow:auto; }
   [data-family=muse] { --brand:light-dark(#6051c2,#bbb0ff); }
   [data-family=hark] { --brand:light-dark(#a95c16,#ffbc68); }
   .taskitem { display:flex; align-items:center; gap:7px; padding:2px 6px 2px 10px; border-radius:7px; cursor:pointer; min-height:28px; }
@@ -1384,6 +1387,7 @@
       quick.innerHTML = ['42%','58%','35%','50%'].map((w) => '<div class="skel" aria-hidden="true"><i class="sk-dot"></i><i class="sk-badge"></i><i class="sk-name" style="width:' + w + '"></i><i class="sk-meta"></i></div>').join('');
     } else quick.replaceChildren(Object.assign(document.createElement('div'), { className:'hint', textContent:overviewHint }));
   }
+  const errExpanded = new Set(); // sites whose full error is expanded via the i icon
   function renderTasks() {
     const list = $('#taskList'); list.innerHTML = '';
     let visibleCount = 0;
@@ -1393,6 +1397,7 @@
       const t = taskLists[site] || { tasks: [] };
       const ag0 = agentStateOf(site);
       const offline = ag0.kind === 'offline';
+      const unavail = offline || !!t.error;
       const shownTasks = offline ? [] : t.tasks.filter((task) => !query || (task.name + ' ' + siteName(site)).toLocaleLowerCase().includes(query))
         .map((task, i) => [task, i]).sort((a, b) => ((a[0].kind === 'main' ? 0 : 1) - (b[0].kind === 'main' ? 0 : 1)) || (recentAt(site, b[0]) - recentAt(site, a[0])) || (a[1] - b[1])).map(([task]) => task);
       if (query && !shownTasks.length && !(offline && siteName(site).toLocaleLowerCase().includes(query))) continue;
@@ -1402,11 +1407,24 @@
       g.dataset.family = familyOf(site);
       const ag = ag0;
       if (offline) g.classList.add('offline');
+      if (unavail) g.classList.add('unavail');
       // Offline site (April 2026-12-25): site name only, grayscale
       // favicon, no sessions, no count/create.
-      g.innerHTML = '<div class="title" title="' + esc(siteName(site) + ' (' + site + ')') + '">' + provider(site, offline) + '<span class="name">' + esc(siteName(site)) + '</span>' +
-        (ag.kind === 'idle' ? '' : '<span class="astate ' + ag.kind + '" title="' + esc(ag.label) + '">' + esc(ag.short) + '</span>') +
+      const shortState = offline ? '离线' : t.error ? '加载失败' : ag.kind === 'idle' ? '' : ag.short;
+      g.innerHTML = '<div class="title" title="' + esc(siteName(site) + ' (' + site + ')') + '">' + provider(site, unavail) + '<span class="name">' + esc(siteName(site)) + '</span>' +
+        (shortState ? '<span class="astate ' + ag.kind + '" title="' + esc(t.error || ag.label) + '">' + esc(shortState) + '</span>' : '') +
         (offline ? '' : '<span class="cnt">' + (t.loading ? '更新中…' : shownTasks.length) + '</span>') + '</div>';
+      if (t.error) {
+        // i icon: full error on demand (expand), hidden by default.
+        const ib = document.createElement('button'); ib.className = 'errinfo'; ib.textContent = 'i';
+        ib.title = '查看错误详情'; ib.setAttribute('aria-label', '查看错误详情');
+        ib.onclick = (ev) => { ev.stopPropagation(); errExpanded.has(site) ? errExpanded.delete(site) : errExpanded.add(site); renderTasks(); };
+        g.querySelector('.title').appendChild(ib);
+        if (errExpanded.has(site)) {
+          const d = document.createElement('div'); d.className = 'errdetail'; d.textContent = t.error;
+          g.appendChild(d);
+        }
+      }
       if (!offline && ((status?.caps || {})[site] || {}).create) {
         const nb = document.createElement('button'); nb.className = 'more'; nb.textContent = '＋'; nb.title = '新建会话';
         nb.onclick = (ev) => { ev.stopPropagation(); createTask(site); };
@@ -1439,9 +1457,6 @@
         const e = document.createElement('div'); e.className = 'curhint'; e.title = cn;
         e.textContent = cn.startsWith('https://') || /^[0-9a-f-]{36}$/i.test(cn) ? '页面当前会话未在列表中' : '页面当前显示：' + cn; g.appendChild(e);
       }
-      // One short status line only; full error in tooltip/diagnostics,
-      // never a paragraph in the sidebar (April 2026-12-25).
-      if (!offline && t.error) { const e = document.createElement('div'); e.className = 'hint'; e.style.padding = '4px 8px'; e.textContent = '会话加载失败'; e.title = t.error; g.appendChild(e); }
       list.appendChild(g);
     }
     if (!siteKeys().length) list.innerHTML = '<div class="list-empty">' + esc(NO_SITES_HINT) + '</div>';

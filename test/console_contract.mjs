@@ -74,7 +74,7 @@ ok(html.includes("a[0].kind === 'main'") && html.includes('recentAt(site, b[0])'
 // Open failure: bounded wait, previous selection/content restored.
 ok(html.includes("'/api/session/open', { ...t, full: !myTx.messages.length }, 25000"), 'open has 25s UI timeout');
 ok(html.includes('t.favIconUrl') && html.includes("'/favicon/' + fam + '.svg'") && !html.includes('hark.com/favicon.ico'), 'extension-reported favicon, hub built-in fallback (no external favicon.ico)');
-ok(html.includes('provider(site, offline)') && html.includes('grayscale(1)'), 'offline favicon grayscale');
+ok(html.includes('provider(site, unavail)') && html.includes('grayscale(1)'), 'offline favicon grayscale');
 ok(html.includes('const shownTasks = offline ? []'), 'offline site shows name only, no sessions');
 ok(html.includes('.taskitem .st.busy { background:var(--ok)') && html.includes('border-radius:50%; background:var(--mut)'), 'session colors: busy green, idle gray solid');
 ok(html.includes("ag.kind === 'idle' ? ''"), 'site header state text only when not idle');
@@ -154,8 +154,10 @@ ok(sess.includes('frequent_switching_never_crosses_content')
 {
   ok(html.includes('siteUnavailable') && html.includes("agentStateOf(k).kind === 'offline'"),
     'unavailable sites sink in sidebar order');
-  ok(html.includes("e.textContent = '会话加载失败'") && html.includes('e.title = t.error'),
-    'sidebar error is one short line, detail in tooltip');
+  ok(html.includes("'加载失败'") && html.includes('errinfo') && html.includes('errdetail'),
+    'sidebar error short in header, full detail behind i icon expand');
+  ok(html.includes('provider(site, unavail)') && html.includes('.sitegroup.unavail .title .name'),
+    'unavailable group header: grey favicon + grey struck name');
   ok(!html.includes('e.textContent = t.error'), 'no full error paragraph in sidebar');
 }
 
