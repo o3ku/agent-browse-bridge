@@ -38,12 +38,12 @@
   const KEY = '__abApiProbe';
   const generation = window.__abPageGeneration;
   const existing = window[KEY];
-  if (existing && !existing.stopped && existing.generation === generation) {
-    return; // same SW generation already installed
-  }
   if (existing && !existing.stopped) {
-    try { existing.stop?.(); } catch { /* orphan */ }
-    existing.stopped = true;
+    // Already installed — possibly at document_start, where the
+    // WebSocket hook beat page scripts. Replacing it now would lose
+    // that early hook, so keep the first instance regardless of
+    // generation; stop still works via the stop post.
+    return;
   }
   const state = { stopped: false, generation, stop: null };
   window[KEY] = state;

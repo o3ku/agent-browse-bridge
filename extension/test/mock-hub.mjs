@@ -2217,7 +2217,7 @@ await test('observer/bridge generation: orphan replaced, baseline inherited, att
   // next event, so nothing is lost to the orphan.
   bridge.setSend(() => { throw new Error('Extension context invalidated'); });
   bridge.install('gen-2');
-  assert.deepEqual(bridge.win.posts, [], 'replacement does not stop the observer');
+  assert.ok(bridge.win.posts.every(([d]) => d.__abLocateFlush === 1), 'replacement does not stop the observer (locate flush only)');
   bridge.setSend(async (msg) => { bridge.sent.push(msg); });
   bridge.post('activity');
   assert.equal(bridge.sent.length, 2, 'only the new bridge forwards, exactly once');
@@ -3441,6 +3441,63 @@ await test('api probe toggle: claim-only lines, inject flag, stop on disable', a
   await observerIdle(tabs);
   assert.deepEqual(adapter.stopProbeCalls, [41], 'disabling stops only the probe');
   assert.equal(await tabs.onApiProbe(41, 'fetch GET muse.ai/api/y -> 200'), false);
+});
+
+
+await test('muse locate probe: ws construct/send stacks, no token values, stop restores', async () => {
+  const win = fakeWindow('https://muse.ai', '/');
+  win.location.href = 'https://muse.ai/';
+  win.document = { readyState: 'loading' };
+  const origFetch = async () => ({ status: 200 });
+  win.fetch = origFetch;
+  class FakeWS {
+    constructor(url) { this.url = url; this.listeners = {}; }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    send() {}
+    close() {}
+  }
+  win.WebSocket = FakeWS;
+  const sandbox = { window: win, document: win.document, location: win.location, URL, Date, JSON, Map, Set, ArrayBuffer, Blob, setInterval, clearInterval, setTimeout, clearTimeout };
+  loadPageScript('muse-locate.js', sandbox);
+  const lines = () => win.posts.filter(([d]) => d.__abApiProbe === 1).map(([d]) => d.line);
+  const ws = new win.WebSocket('wss://hatch.metaaivm.com/v1/noise?vm_id=1&auth_token=SECRETTOKEN&request_id=2');
+  ws.send(new Uint8Array([1, 2, 3]));
+  assert.ok(lines().some((l) => l.includes('[locate] ws#1 construct hatch.metaaivm.com/v1/noise?vm_id&auth_token&request_id')), lines().join(' | '));
+  assert.ok(lines().some((l) => l.includes('ws#1 send#1 bytes(3)')), lines().join(' | '));
+  assert.ok(!lines().join(' ').includes('SECRETTOKEN'), 'no token values in locate lines');
+  win.dispatch('message', { source: win, origin: 'https://muse.ai', data: { __abApiProbeStop: 1 } });
+  assert.equal(win.WebSocket, FakeWS, 'WebSocket restored');
+  assert.equal(win.fetch, origFetch, 'fetch restored');
+});
+
+await test('hark api script: list/send/history shapes via fake fetch, errors surface', async () => {
+  const code = readFileSync(new URL('../../page/hark/api.js', import.meta.url), 'utf8');
+  const calls = [];
+  const run = async (req, handler) => {
+    const sandbox = {
+      window: {}, Intl, URLSearchParams, crypto: { randomUUID: () => 'uuid-1' },
+      fetch: async (url, opts = {}) => {
+        calls.push([opts.method || 'GET', String(url), opts.body ? JSON.parse(opts.body) : null]);
+        const r = handler(String(url), opts);
+        return { ok: r.status < 400, status: r.status, statusText: '', headers: { get: () => 'application/json' },
+          text: async () => JSON.stringify(r.json), arrayBuffer: async () => new ArrayBuffer(0) };
+      },
+    };
+    const out = await vm.runInNewContext(code.replace('{{=req}}', JSON.stringify(req)), sandbox);
+    return JSON.parse(out);
+  };
+  const list = await run({ op: 'list' }, (url) => url.includes('/main')
+    ? { status: 200, json: { conversationId: 'main-id' } }
+    : { status: 200, json: { conversations: [{ id: 'main-id', title: 'x' }] } });
+  assert.equal(list.mainId, 'main-id');
+  const hist = await run({ op: 'history', id: 'c1' }, () => ({ status: 200, json: {
+    log: [{ id: 'm1', kind: 'message' }], messages: { m1: { id: 'm1', role: 'user', content: 'hi', timestamp: 1700000000000 } },
+    hasMore: true, older: { hasMore: true, cursor: { id: 'm1', createdAt: 1700000000000 } },
+  } }));
+  assert.equal(hist.messages[0].text, 'hi');
+  assert.equal(hist.cursor.id, 'm1');
+  const err = await run({ op: 'rename', id: 'c1', title: 't' }, () => ({ status: 401, json: { error: 'unauthorized' } }));
+  assert.ok(err.error.includes('401') && err.error.includes('unauthorized'), err.error);
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

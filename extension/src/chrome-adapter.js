@@ -219,21 +219,30 @@ export function createChromeAdapter() {
       await seed('MAIN');
       // API probe first (when enabled): hook fetch/WS before the
       // observer so the earliest page calls after commit are seen.
-      if (probe) await injectFile('MAIN', 'src/api-probe.js');
+      if (probe) {
+        await injectFile('MAIN', 'src/api-probe.js');
+        // Locate probe: document_start registration is the real path;
+        // late injection still catches send stacks on the live socket
+        // only if it wraps before construct — on an already-loaded
+        // page it mainly arms globals scan. Harmless if already on.
+        try { await injectFile('MAIN', 'src/muse-locate.js'); } catch { /* hark tab: file still injects, hooks are generic */ }
+      }
       await injectFile('MAIN', 'src/page-observer.js');
-      for (const [world, key] of [
+      for (const [world, key, genOverride] of [
         ['ISOLATED', '__abPageBridge'],
         ['MAIN', '__abPageObserver'],
-        ...(probe ? [['MAIN', '__abApiProbe']] : []),
+        // Probe may be the document_start instance (no generation):
+        // verify presence only, via the k/gen check below with gen null.
+        ...(probe ? [['MAIN', '__abApiProbe', null]] : []),
       ]) {
         const results = await chrome.scripting.executeScript({
           target: { tabId },
           world,
           func: (k, gen) => {
             const s = window[k];
-            return !!(s && !s.stopped && s.generation === gen);
+            return !!(s && !s.stopped && (gen === null || s.generation === gen));
           },
-          args: [key, generation],
+          args: [key, genOverride === undefined ? generation : genOverride],
         });
         if (results?.[0]?.result !== true) {
           throw new Error(`observer injection did not install (${world})`);
@@ -252,6 +261,24 @@ export function createChromeAdapter() {
     // Probe toggle off: stop only the MAIN probe, observer keeps running.
     async stopProbe(tabId, generation) {
       await chrome.tabs.sendMessage(tabId, { type: 'ab-probe-stop', generation });
+    },
+    // Probe document_start registration (muse locate + api probe):
+    // hooking WebSocket construction must beat page scripts, which
+    // programmatic injection after commit cannot. Registered only
+    // while the probe toggle is on (default off); lines still only
+    // reach the log from claim tabs (tabs.js onApiProbe).
+    async setDocumentStartProbe(enabled) {
+      const ids = ['ab-probe-bridge', 'ab-probe-api', 'ab-probe-locate'];
+      try { await chrome.scripting.unregisterContentScripts({ ids }); } catch { /* none registered */ }
+      if (!enabled) return;
+      await chrome.scripting.registerContentScripts([
+        { id: 'ab-probe-bridge', matches: ['https://muse.ai/*', 'https://hark.com/*'],
+          js: ['src/page-bridge.js'], runAt: 'document_start', world: 'ISOLATED' },
+        { id: 'ab-probe-api', matches: ['https://muse.ai/*', 'https://hark.com/*'],
+          js: ['src/api-probe.js'], runAt: 'document_start', world: 'MAIN' },
+        { id: 'ab-probe-locate', matches: ['https://muse.ai/*'],
+          js: ['src/muse-locate.js'], runAt: 'document_start', world: 'MAIN' },
+      ]);
     },
     // chrome.debugger (protocol §6): attach is on-demand only, driven by
     // debugger.js; the adapter just forwards. sendCommand resolves with

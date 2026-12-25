@@ -127,6 +127,9 @@
   };
 
   window.addEventListener('message', onMessage);
+  // Ask a document_start locate probe to replay its buffered lines:
+  // it may have reported before this bridge was listening.
+  try { window.postMessage({ __abLocateFlush: 1 }, location.origin); } catch { /* ignore */ }
   try {
     chrome.runtime.onMessage.addListener(onRuntime);
   } catch (e) {

@@ -1,1 +1,0 @@
-JSON.stringify([...(document.querySelector('[data-message-id="{{=messageId}}"]') || document).querySelectorAll('button')].map((b) => (b.getAttribute('aria-label') || b.textContent || '').trim()).filter(Boolean))

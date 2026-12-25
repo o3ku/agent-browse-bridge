@@ -296,3 +296,5 @@ c（被控）──生成访问链接（标签 a）──▶ a 粘贴添加 ─�
 - v0.3.56 CDP 页面事件推送：CDP 会话改后台读任务分发响应/事件，注入 MutationObserver（指纹门控+200ms 节流，addBinding 回调，导航自动重注入），事件经 SSE `page` 推控制台触发重读，远程经 `GET /api/fed/events` 长连接转发（旧 peer 404 降级）；前端转录轮询改链式（busy 读完+400ms，事件驱动时 5s 校准，idle 本地 5s/远程 8s 不变），Browse 模式靠链式兜底。待实机验证段感改善。
 
 - v0.3.60 手机适配审计（Chromium 真渲染 360/390/430 + 横屏 + 桌面回归，mock API）：触摸目标统一 ≥36–44px、输入框 16px 防 iOS 聚焦缩放、节点名截断、更新条/横幅换行、远程节点表改换行行、访问链接行换行、安全区（刘海/横屏）、设置/弹窗跟随 visualViewport（键盘）、横屏矮屏回收垂直空间；修 `[hidden]` 被 display:grid 覆盖导致远程身份仍显示设置/诊断图标。桌面布局不变。待真机验证：iOS Safari 键盘/安全区、Android Chrome、手势滚动。
+
+- v0.3.103（扩展 0.4.16）接口版转向（April 定：一个方案执行到极致，不要兜底）：hark 纯接口版——页面内 fetch REST（conversations 列表/新建/改名/归档/删除、messages/history 分页、messages/send、conversations/status、files presign→S3→finalize 上传、附件下载），hark DOM 适配器与 page/hark/*.js 抓取脚本全删，接口失败直接报错不降级；hark 审批 decide 无已观测 REST 端点，明确报错待探针。muse 对象定位探针：探针开关开时注册 document_start 内容脚本，赶在页面脚本前 hook WebSocket 构造/send 与 auth/check，记录调用栈/实例特征/全局新增键，只记结构不记正文/token，[locate] 行进诊断日志；muse DOM 适配器在定位结果回来前暂时保留（借页面连接尚未定位，删了 muse 功能即不可用），定位成功后删除。

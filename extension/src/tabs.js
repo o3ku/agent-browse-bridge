@@ -252,6 +252,9 @@ export class TabManager {
     const next = !!enabled;
     if (next === this.probeEnabled) return;
     this.probeEnabled = next;
+    // document_start registration first: the next page load must hook
+    // WebSocket construction before page scripts (muse locate probe).
+    try { await this.adapter.setDocumentStartProbe?.(next); } catch (e) { this.log?.(`probe 注册失败：${e.message}`); }
     await this.loadState();
     const tabIds = [...new Set(this.claims.values())];
     if (next) {

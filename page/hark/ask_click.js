@@ -1,1 +1,0 @@
-(() => { const row = document.querySelector('[data-message-id="{{=messageId}}"]'); const b = row && [...row.querySelectorAll('button')].find((x) => { const l = (x.getAttribute('aria-label') || x.textContent || '').trim().toLowerCase(); return l === {{=want}} || l.startsWith({{=want}}); }); if (!b) return 'no'; b.scrollIntoView({ block: 'center' }); b.click(); return 'ok'; })()
