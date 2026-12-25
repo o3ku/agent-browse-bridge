@@ -194,6 +194,14 @@ ok(sess.includes('frequent_switching_never_crosses_content')
   ok(JSON.stringify(orderOf({ 'hark@b': {}, 'muse@a': {}, 'hark@a': {}, 'muse@b': {} }))
       === JSON.stringify(['muse@a', 'muse@b', 'hark@a', 'hark@b']),
     'all available: muse tier before hark tier, node breaks ties');
+  // Debugger recovery propagation (April 2026-12-25 22:04): page
+  // recovered but taskLists error kept muse unavailable. The page
+  // event must re-read tasks at once; once the fresh list clears the
+  // error, muse returns to the first tier.
+  ok(html.includes("e.kind === 'recovered' || e.kind === 'reconnected'"),
+    'recovered/reconnected page event reloads task list immediately');
+  ok(orderOf({ 'hark@a': {}, 'muse@a': {} })[0] === 'muse@a',
+    'error cleared by fresh list: muse back in first tier');
   ok(html.includes("'加载失败'") && html.includes('errinfo') && html.includes('errdetail'),
     'sidebar error short in header, full detail behind i icon expand');
   ok(html.includes('provider(site, unavail)') && html.includes('.sitegroup.unavail .title .name'),

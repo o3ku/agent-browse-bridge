@@ -65,7 +65,7 @@ fn log_fn() -> Arc<dyn Fn(String) + Send + Sync> {
 /// Build one adapter per config `tabs` entry. Called at startup and again
 /// on every site-set change (pairing/revoke/rename/config save) so sites
 /// hot-reload without a hub restart.
-fn build_adapters(cfg: &config::Config, browse: &Arc<browse::Browse>, pages: &Arc<pages::Pages>, log: &Arc<dyn Fn(String) + Send + Sync>) -> (HashMap<String, Arc<dyn SiteAdapter>>, Vec<(String, String, Option<String>)>) {
+fn build_adapters(cfg: &config::Config, browse: &Arc<browse::Browse>, pages: &Arc<pages::Pages>, log: &Arc<dyn Fn(String) + Send + Sync>, bus: &Arc<hub::Bus>) -> (HashMap<String, Arc<dyn SiteAdapter>>, Vec<(String, String, Option<String>)>) {
 let mut adapters: HashMap<String, Arc<dyn SiteAdapter>> = HashMap::new();
 let mut sites_out = Vec::new();
 // The relay keys its tab registry by tab id ALONE and only accepts slug ids: `tabs new {id: muse, browser:
@@ -101,7 +101,7 @@ for (site, tab) in tab_ids {
     let browser = cfg.browser_id_for(&site);
     browse.register_browser(&tab, browser.clone());
     browse.register_family(&tab, family);
-    let ctx = AdapterContext { browse: browse.clone(), pages: pages.clone(), group: cfg.group().to_string(), browser: browser.clone(), site: site.clone(), tab_id: tab.clone(), log: log.clone() };
+    let ctx = AdapterContext { bus: Some(bus.clone()), browse: browse.clone(), pages: pages.clone(), group: cfg.group().to_string(), browser: browser.clone(), site: site.clone(), tab_id: tab.clone(), log: log.clone() };
     let a: Arc<dyn SiteAdapter> = match family { "hark" => hark::HarkAdapter::new(ctx), _ => muse::MuseAdapter::new(ctx) };
     adapters.insert(site.clone(), a);
     (log)(format!("site {site}: tab {tab}{}", browser.as_ref().map(|b| format!(" in browser {b}")).unwrap_or_default()));
@@ -169,7 +169,7 @@ async fn run() -> Result<()> {
     // Dead config sections (channels/notify/browsers/defaultTask/web.enabled) parse but do nothing; say so
     // once at startup instead of letting an old config.yaml look configured. See config::dead_key_warnings.
     for w in &cfg.dead_config_warnings { log(w.clone()); }
-    let (adapters, sites_out) = build_adapters(&cfg, &browse, &pages, &log);
+    let (adapters, sites_out) = build_adapters(&cfg, &browse, &pages, &log, &bus);
     let tracker = { let t = cfg.tracker(); types::TrackerOptions { poll_ms: t.poll_ms, quiet_polls: t.quiet_polls, timeout_ms: t.timeout_ms } };
     let hub = hub::Hub::new(adapters, tracker, bus.clone());
     // Hot site reload: pairing/revoke/rename/config-save rebuild adapters
@@ -177,11 +177,11 @@ async fn run() -> Result<()> {
     // live too. No hub restart for site add/remove.
     let sites_shared: Arc<Mutex<Vec<(String, String, Option<String>)>>> = Arc::new(Mutex::new(sites_out.clone()));
     let reload_sites: Arc<dyn Fn() + Send + Sync> = {
-        let (hub, browse, pages, log, cfg_path, ext, sites_shared) = (hub.clone(), browse.clone(), pages.clone(), log.clone(), cfg_path.clone(), ext.clone(), sites_shared.clone());
+        let (hub, browse, pages, log, cfg_path, ext, sites_shared, bus) = (hub.clone(), browse.clone(), pages.clone(), log.clone(), cfg_path.clone(), ext.clone(), sites_shared.clone(), bus.clone());
         Arc::new(move || {
             let Ok(cfg) = config::Config::load(&cfg_path) else { log("site reload: config.yaml 读取失败，保留旧站点".into()); return };
             browse.set_ext(if cfg.driver_is_extension() { Some(ext.clone()) } else { None });
-            let (adapters, sites_out) = build_adapters(&cfg, &browse, &pages, &log);
+            let (adapters, sites_out) = build_adapters(&cfg, &browse, &pages, &log, &bus);
             let names: Vec<String> = { let mut v: Vec<_> = adapters.keys().cloned().collect(); v.sort(); v };
             hub.replace_adapters(adapters);
             *sites_shared.lock() = sites_out;

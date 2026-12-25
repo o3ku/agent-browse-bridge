@@ -148,7 +148,24 @@ impl Sessions {
                             let Some(s) = weak.upgrade() else { break };
                             if kind == "page" {
                                 if let Some(site) = e.get("site").and_then(|x| x.as_str()) {
-                                    s.invalidate_activity(site);
+                                    // Debugger recovery (April 2026-12-25
+                                    // 22:04): page recovered but hub kept
+                                    // showing muse unavailable — snapshot
+                                    // throttle/backoff and the failed task
+                                    // list outlived the adapter breaker.
+                                    // Clear + fresh-probe/list at once.
+                                    // recovery_failed clears nothing.
+                                    if e.get("kind").and_then(|x| x.as_str()) == Some("recovered") {
+                                        s.site_recovered(site);
+                                    } else if e.get("kind").and_then(|x| x.as_str()) == Some("reconnected") {
+                                        // node_back_online already cleared +
+                                        // fresh-probed; this event is for the
+                                        // console (reload task list now).
+                                    } else if e.get("kind").and_then(|x| x.as_str()) == Some("recovery_failed") {
+                                        s.note_recovery_failed(site);
+                                    } else {
+                                        s.invalidate_activity(site);
+                                    }
                                     // Tab navigated with its URL: a manual
                                     // move cancels a pending hub page sync
                                     // to a different session (issue #13
@@ -385,7 +402,17 @@ impl Sessions {
                 act
             }
             Err(e) => {
-                self.note_probe_failure("activity", site, Some(&e), gen);
+                // Circuit-breaker stale answer: the adapter breaker
+                // IS the backoff. Arming snapshot throttle on top
+                // double-waited and pushed streak-3 recovery out by
+                // tens of seconds (April 2026-12-25 3m07s to attach).
+                // Mark stale only; next status poll re-probes and
+                // the first poll after breaker expiry evals for real.
+                if e.to_string().contains("eval circuit breaker") {
+                    if let Some(snap) = self.activity_cache.lock().get_mut(site) { snap.stale = true; }
+                } else {
+                    self.note_probe_failure("activity", site, Some(&e), gen);
+                }
                 cached.unwrap_or_default()
             }
         }
@@ -476,7 +503,49 @@ impl Sessions {
     /// after the node is provably back (PR #14 / issue #13 #3).
     /// Same clearing a page event does, per site of that browser.
     pub fn node_back_online(&self, sites: impl IntoIterator<Item = SiteId>) {
-        for site in sites { self.invalidate_activity(&site); }
+        for site in sites {
+            // Fresh-probe/list NOW, not at the next status/task
+            // timer: extension (re)connect + claim must not sit
+            // behind old snapshot/task backoff (April 2026-12-25:
+            // SW start -> first muse eval ~2.5 min -> attach 3m07s).
+            self.invalidate_activity(&site);
+            self.fresh_probe_and_list(&site);
+            self.hub.bus.page_event(&site, "reconnected", None);
+        }
+    }
+
+    fn fresh_probe_and_list(&self, site: &str) {
+        self.spawn_refresh("activity", site);
+        self.spawn_refresh("current", site);
+        if let Some(me) = self.self_weak.lock().as_ref().and_then(|w| w.upgrade()) {
+            let site = site.to_string();
+            tokio::spawn(async move {
+                // refresh=false: a just-retried list that already
+                // populated a fresh cache is not re-read; an absent/
+                // expired cache (the failed-list case) fetches now.
+                let _ = me.tasks(&site, false).await;
+            });
+        }
+    }
+
+    /// Debugger recovery succeeded for this site: the adapter breaker
+    /// is already clear; now clear snapshot throttle/backoff and
+    /// fresh-probe activity/current + task list immediately, instead
+    /// of waiting out backoff / the console's 60 s task timer with
+    /// muse still shown unavailable (April 2026-12-25 22:04).
+    /// Availability still comes only from those fresh reads: if hub
+    /// eval/list still fails, snapshots stay stale and the task
+    /// entry keeps its error — recovery alone never fakes available.
+    pub fn site_recovered(&self, site: &str) {
+        self.invalidate_activity(site);
+        self.fresh_probe_and_list(site);
+    }
+
+    /// Debugger recovery failed: snapshots are stale, but throttle/
+    /// backoff stay — no eval storm, no faked availability.
+    pub fn note_recovery_failed(&self, site: &str) {
+        if let Some(s) = self.activity_cache.lock().get_mut(site) { s.stale = true; }
+        if let Some(s) = self.current_cache.lock().get_mut(site) { s.stale = true; }
     }
 
     pub async fn blocked(&self) -> HashMap<SiteId, String> {
@@ -1086,6 +1155,8 @@ mod stress_tests {
         current: Option<Task>,
         sent: Vec<(String, String)>, // (task id, text)
         offline: bool,
+        eval_down: bool, // hub eval/list still failing (not not_connected)
+        activity_error: Option<String>,
         name_unknown: bool, // sidebar collapsed / home: probe name = URL
         open_delay_ms: u64,
         opens: usize,
@@ -1193,6 +1264,8 @@ mod stress_tests {
         async fn activity(&self) -> Result<Activity> {
             let (delay, act) = { let mut st = self.st.lock();
                 st.activity_calls += 1;
+                if let Some(e) = &st.activity_error { bail!("{e}"); }
+                if st.eval_down { bail!("eval: timeout: timed out after 3500 ms waiting for page (eval)"); }
                 if st.offline { bail!("not_connected: extension offline"); }
                 (st.activity_delay_ms, Activity { text: st.activity_text.clone(),
                     busy: !st.activity_text.is_empty(), known: true, ..Default::default() }) };
@@ -1203,7 +1276,7 @@ mod stress_tests {
         async fn current_task(&self) -> Result<Option<Task>> {
             let (delay, out) = { let mut st = self.st.lock();
                 st.current_calls += 1;
-                if st.offline { bail!("not_connected: extension offline"); }
+                if st.eval_down { bail!("eval: timeout: timed out after 3500 ms waiting for page (eval)"); }
                 if st.offline { bail!("not_connected: extension offline"); }
                 let out = st.current.clone().map(|mut t| {
                     if st.name_unknown { t.name = t.url.clone().unwrap_or_default(); } t
@@ -1214,6 +1287,7 @@ mod stress_tests {
         }
         async fn list_tasks(&self) -> Result<Vec<Task>> {
             let st = self.st.lock();
+            if st.eval_down { bail!("muse api list 失败：eval: timeout: timed out after 15000 ms waiting for page (eval)"); }
             if st.offline { bail!("not_connected: extension offline"); }
             Ok(st.tasks.clone())
         }
@@ -2117,6 +2191,100 @@ mod stress_tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(seen, "bbb", "probing resumed without waiting out backoff");
+    }
+
+    #[tokio::test]
+    async fn debugger_recovery_propagates_to_snapshot_and_task_list() {
+        // April 2026-12-25 22:04, v0.3.136: debugger_recovery
+        // recovered (lifecycle/focus/probe ok, 504 ms) and the page's
+        // own sessions.list worked, but hub still showed no available
+        // muse node — snapshot throttle/backoff + failed task list
+        // outlived the adapter breaker. Recovery must clear throttle
+        // and fresh-probe/list at once; still-failing hub eval must
+        // not fake availability.
+        let (s, fake, bus) = make();
+        fake.st.lock().eval_down = true;
+        // Eval timeouts: activity probe fails (throttle armed),
+        // task list errors (console unavailable tier).
+        let _ = s.activities().await;
+        for _ in 0..200 {
+            if s.throttled("activity", "muse@node") { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(s.throttled("activity", "muse@node"), "probe failure throttled");
+        let entry = s.task_list("muse@node", true).await;
+        assert!(entry.error.is_some(), "failed list carries error: {:?}", entry.error);
+        // Page recovers; hub eval/list work again.
+        fake.st.lock().eval_down = false;
+        fake.st.lock().activity_text = "working".into();
+        bus.page_event("muse@node", "recovered", None);
+        // Fresh activity snapshot + task cache without waiting out
+        // throttle/backoff or any manual refresh.
+        let mut fresh = false;
+        for _ in 0..400 {
+            let (acts, meta) = s.activities_with_meta().await;
+            let cached = s.cached_lists();
+            if acts["muse@node"].known && acts["muse@node"].busy
+                && !meta["muse@node"].0
+                && cached["muse@node"].error.is_none()
+                && cached["muse@node"].stale == Some(false)
+                && cached["muse@node"].tasks.len() == 3 {
+                fresh = true; break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(fresh, "recovery propagated to fresh snapshot + task list");
+        assert!(!s.throttled("activity", "muse@node"));
+
+        // Recovery reported but hub eval/list STILL failing: no fake
+        // availability — task entry keeps its error, activity stays
+        // stale/unknown after the fresh probe fails again.
+        let (s2, fake2, bus2) = make();
+        fake2.st.lock().eval_down = true;
+        bus2.page_event("muse@node", "recovered", None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let entry2 = s2.task_list("muse@node", true).await;
+        assert!(entry2.error.is_some(), "still-failing list keeps error");
+        let (_acts2, meta2) = s2.activities_with_meta().await;
+        assert!(meta2["muse@node"].0, "activity snapshot stays stale when probe still fails");
+        assert!(s2.cached_lists()["muse@node"].tasks.is_empty(),
+            "no tasks faked from a failed list");
+    }
+
+    #[tokio::test]
+    async fn reconnect_fresh_probes_immediately_and_breaker_stale_adds_no_throttle() {
+        // April 2026-12-25: SW start 14:00:19 -> debugger attach
+        // 14:03:27 (3m07s; recovery itself 504 ms). Delay was hub
+        // not probing muse promptly + snapshot/breaker double
+        // backoff between the 3 timeouts. Reconnect must fresh-
+        // probe/list without waiting for a status/task timer, and a
+        // circuit-breaker stale answer must not arm snapshot
+        // throttle on top of the breaker.
+        let (s, fake, _bus) = make();
+        s.node_back_online(["muse@node".to_string()]);
+        let mut probed = false;
+        for _ in 0..200 {
+            let st = fake.st.lock();
+            if st.activity_calls >= 1 && st.current_calls >= 1
+                && s.cached_lists()["muse@node"].tasks.len() == 3 {
+                probed = true; break;
+            }
+            drop(st);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(probed, "reconnect fresh-probed activity/current/list with no poll");
+        // Breaker stale: no snapshot throttle armed.
+        fake.st.lock().activity_error =
+            Some("muse activity stale (eval circuit breaker open)".into());
+        s.invalidate_activity("muse@node");
+        let _ = s.activities().await;
+        for _ in 0..200 {
+            if fake.st.lock().activity_calls >= 2 { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!s.throttled("activity", "muse@node"),
+            "breaker stale must not double-backoff behind snapshot throttle");
     }
 
     #[tokio::test]

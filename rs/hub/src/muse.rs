@@ -760,9 +760,15 @@ fn runtime_not_found(msg: &str) -> bool {
 }
 
 fn breaker_ms_for_streak(streak: u64) -> u64 {
+    // Short first steps (April 2026-12-25: SW start -> debugger
+    // attach took 3m07s; recovery itself 504 ms). Poll evals are
+    // single-flight and breaker-gated, so 2 s/5 s cannot stack
+    // evals, and streak 3 (recovery threshold) is reached in
+    // ~15 s of hung polls instead of ~35 s. Threshold stays 3:
+    // no earlier attach, no误 attach on a single slow eval.
     match streak {
-        0 | 1 => 5_000,
-        2 => 10_000,
+        0 | 1 => 2_000,
+        2 => 5_000,
         3 => 20_000,
         4 => 40_000,
         _ => 60_000,
@@ -838,6 +844,18 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
             // against a page recovery just failed to revive.
             h.breaker_until = Some(last + RECOVERY_COOLDOWN);
         }
+    }
+    // State propagation (April 2026-12-25 22:04): recovery cleared
+    // this adapter's breaker, but Sessions still held snapshot
+    // retry-throttle/backoff and the console still held the failed
+    // task-list error, so hub kept showing muse unavailable while
+    // the page had recovered. Publish the transition: Sessions
+    // clears throttle + fresh-probes/list, console reloads tasks.
+    // A failed recovery publishes too (status refresh only; no
+    // throttle clearing, so availability is never faked).
+    if let Some(bus) = &ctx.bus {
+        bus.page_event(&ctx.site,
+            if recovered { "recovered" } else { "recovery_failed" }, None);
     }
     let tab = &v["tab"];
     let field = |k: &str| match &tab[k] {
@@ -941,7 +959,8 @@ mod tests {
         assert!(!is_write_op("list") && !is_write_op("history"));
         assert!(is_poll_op("activity") && is_poll_op("probe") && !is_poll_op("list"));
         // Circuit breaker backoff: polls stop stacking, capped at 60 s.
-        assert_eq!(breaker_ms_for_streak(1), 5_000);
+        assert_eq!(breaker_ms_for_streak(1), 2_000);
+        assert_eq!(breaker_ms_for_streak(2), 5_000);
         assert_eq!(breaker_ms_for_streak(3), 20_000);
         assert_eq!(breaker_ms_for_streak(99), 60_000);
         assert_eq!(EVAL_TIMEOUT_RECOVERY_THRESHOLD, 3);
@@ -991,6 +1010,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ab-muse-caps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = AdapterContext {
+            bus: None,
             browse: Arc::new(crate::browse::Browse::new("http://127.0.0.1:1".into(), String::new(), None, false, Arc::new(|_| {}))),
             pages: crate::pages::Pages::load(&dir).unwrap(),
             group: "g".into(), browser: None, site: "muse".into(), tab_id: "muse".into(),

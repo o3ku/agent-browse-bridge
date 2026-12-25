@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AdapterContext {
+    /// Hub event bus: adapters publish state transitions the console
+    /// and Sessions must react to at once (muse debugger recovery).
+    pub bus: Option<Arc<crate::hub::Bus>>,
     pub browse: Arc<Browse>,
     pub pages: Arc<Pages>,
     pub group: String,

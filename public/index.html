@@ -3029,6 +3029,12 @@
       // is the hub user's focus and never follows a remote switch.
       gated('pageStatusTimer', 300, async () => {
         await loadStatus(true);
+        // Debugger recovery: the failed task-list error in taskLists
+        // is what kept muse in the unavailable tier after the page
+        // recovered (April 2026-12-25) — re-read the list now, not
+        // at the 60 s/backoff task timer. A still-failing list keeps
+        // its error, so availability is never faked.
+        if (e.kind === 'recovered' || e.kind === 'reconnected') loadTasks(true);
         const cur = status?.current?.[e.site];
         const known = (taskLists[e.site]?.tasks || []).some((x) => isPageCurrent(e.site, x));
         if (e.kind === 'navigated' && cur && !known) {
