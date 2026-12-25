@@ -1216,21 +1216,31 @@
     const src = reported || ('/favicon/' + fam + '.svg');
     return '<span class="provider ' + fam + (off ? ' off' : '') + '" aria-hidden="true">' +
       '<img src="' + esc(src) + '" alt="" onerror="this.onerror=null;this.src=\'/favicon/' + fam + '.svg\'"></span>'; };
-  // Sidebar order (April 2026-12-25): available sites first, grouped
-  // by node with muse before hark inside a node; offline/failed
-  // sites sink to the end, still node-grouped muse-before-hark.
+  // Sidebar order (April 2026-12-25): grouped by node, muse ALWAYS
+  // before hark inside a node. An unavailable site only greys out —
+  // it never sinks below its sibling site (muse down + hark up keeps
+  // muse first). Only a node whose every site is unavailable sinks
+  // as a whole, still muse-before-hark inside it.
+  // [site-order]
   const siteUnavailable = (k) => {
     if ((taskLists[k] || {}).error) return 1;
     try { return agentStateOf(k).kind === 'offline' ? 1 : 0; } catch { return 0; }
   };
+  const nodeUnavailable = (node) => {
+    const ks = new Set(Object.keys(taskLists || {}));
+    for (const x of status?.sites || []) if (x.site) ks.add(x.site);
+    const mine = [...ks].filter((k) => (siteBrowserId(k) || '') === node);
+    return mine.length && mine.every((k) => siteUnavailable(k)) ? 1 : 0;
+  };
   const siteOrder = (a, b) => {
-    const u = siteUnavailable(a) - siteUnavailable(b); if (u) return u;
     const na = siteBrowserId(a) || '', nb = siteBrowserId(b) || '';
+    const u = nodeUnavailable(na) - nodeUnavailable(nb); if (u) return u;
     const n = na.localeCompare(nb); if (n) return n;
     const f = (k) => { const i = ['muse', 'hark'].indexOf(familyOf(k)); return i < 0 ? 9 : i; };
     const d = f(a) - f(b); if (d) return d;
     return a.localeCompare(b);
   };
+  // [/site-order]
   const allSiteKeys = () => { const ks = new Set(Object.keys(taskLists || {})); for (const x of status?.sites || []) if (x.site) ks.add(x.site); return [...ks].sort(siteOrder); };
   const siteKeys = allSiteKeys;
   const chatKeyOf = (t) => `web:${t.site}:${t.name}`;
