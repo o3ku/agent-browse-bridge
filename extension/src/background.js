@@ -177,6 +177,9 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 // ---- wake paths ----
 
 chrome.alarms.create('agent-bridge-keepalive', { periodInMinutes: 1 });
+// SW timers are not page-throttled; 20 s keepalive beats the muse
+// page's idle release. Alarm above backstops SW recycling.
+setInterval(() => { tabs.keepaliveMuse().catch(() => {}); }, 20000);
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'agent-bridge-keepalive') {
     connection.ensureConnected();

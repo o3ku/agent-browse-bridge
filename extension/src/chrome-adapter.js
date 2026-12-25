@@ -259,6 +259,9 @@ export function createChromeAdapter() {
       await chrome.tabs.sendMessage(tabId, { type: 'ab-observer-stop', generation });
     },
     // Probe toggle off: stop only the MAIN probe, observer keeps running.
+    async keepaliveTab(tabId) {
+      await chrome.tabs.sendMessage(tabId, { type: 'ab-keepalive' });
+    },
     async stopProbe(tabId, generation) {
       await chrome.tabs.sendMessage(tabId, { type: 'ab-probe-stop', generation });
     },

@@ -188,6 +188,7 @@
 
   const onMessage = (event) => {
     if (event.source !== window || event.origin !== location.origin) return;
+    if (event.data && event.data.__abKeepalive === 1) { keepaliveMuse(); return; }
     if (!event.data || event.data.__abPageObserverStop !== 1) return;
     if (state.generation && event.data.generation !== state.generation) return;
     stop();
@@ -220,5 +221,6 @@
   // keepaliveMuse); background timer throttling is backstopped by
   // the SW alarm poke.
   keepaliveMuse();
-  state.keepalive = setInterval(keepaliveMuse, 20000);
+  // No in-page interval: background timers throttle to ~1/min, so the
+  // SW drives keepalive via bridge message every 20 s (tabs.js).
 })();

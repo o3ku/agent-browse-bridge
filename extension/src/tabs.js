@@ -109,6 +109,12 @@ export class TabManager {
     if (tabId == null) return;
     const tab = await this.adapter.getTab(tabId).catch(() => null);
     if (!tab || siteForUrl(tab.url) !== 'muse' || tab.discarded) return;
+    // Resident bridge channel first: message delivery is not subject
+    // to background timer throttling; eval poke is the fallback when
+    // no bridge is listening (observer not yet injected).
+    if (typeof this.adapter.keepaliveTab === 'function') {
+      try { await this.adapter.keepaliveTab(tabId); return; } catch { /* fall through */ }
+    }
     const expr = `(() => { try {
       const g = window.__hatchEarlyGatewayRuntimeState;
       const rt = g && typeof g === 'object' ? g.activeRuntime : null;
@@ -506,6 +512,9 @@ export class TabManager {
         title: t.title || '',
         favIconUrl: t.favIconUrl || '',
         active: !!t.active,
+        discarded: !!t.discarded,
+        frozen: !!t.frozen,
+        autoDiscardable: t.autoDiscardable !== false,
         lastAccessed: t.lastAccessed || 0,
         marked: Object.prototype.hasOwnProperty.call(this.marks, String(t.id)),
       }))
@@ -756,9 +765,31 @@ export class TabManager {
   async setAutoDiscardable(tabId, value) {
     try {
       await this.adapter.updateTab(tabId, { autoDiscardable: value });
+      // Verify it stuck: Vivaldi's own hibernation may ignore the
+      // Chromium flag, and silent failure looked exactly like tab
+      // sleep (April 2026-12-25). Log the read-back once per claim.
+      const tab = await this.adapter.getTab(tabId).catch(() => null);
+      if (tab && (tab.autoDiscardable !== false) !== value) {
+        this.logEvent?.('warn', 'tabs',
+          `autoDiscardable=${value} 未生效 tab ${tabId}（读回 ${tab.autoDiscardable}，discarded=${!!tab.discarded} frozen=${!!tab.frozen}）`);
+      }
     } catch {
       // Best effort: some browsers reject it for pinned/visible tabs.
     }
+  }
+
+  // Eval into a discarded (hibernated) tab hangs to cap: executeScript
+  // never runs. Detect and reload-wake first; frozen tabs still run
+  // scripts on message/eval, so only discarded needs the reload.
+  async wakeIfDiscarded(site, tab) {
+    if (!tab.discarded) return tab;
+    this.logEvent?.('warn', 'tabs',
+      `${site} tab ${tab.id} 已休眠（discarded，autoDiscardable=${tab.autoDiscardable} frozen=${!!tab.frozen}），reload 唤醒`);
+    const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
+    await this.adapter.reloadTab(tab.id);
+    await committed;
+    this.observerInBackground(this.ensureObserver(tab.id, tab.url, { force: true }));
+    return (await this.adapter.getTab(tab.id)) || tab;
   }
 
   // ---- eval / navigate / reload / status (protocol §4) ----
@@ -767,7 +798,7 @@ export class TabManager {
     if (typeof expression !== 'string' || !expression) {
       throw new ExtError('invalid_params', 'eval requires expression');
     }
-    const tab = await this.requireClaimedTab(site);
+    const tab = await this.wakeIfDiscarded(site, await this.requireClaimedTab(site));
     let outcome;
     try {
       outcome = await this.raceEval(tab.id, this.adapter.executeScript(tab.id, expression), context);

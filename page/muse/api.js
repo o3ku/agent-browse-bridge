@@ -27,6 +27,34 @@
     return '';
   };
   const topKeys = (v) => (v && typeof v === 'object' ? Object.keys(v).slice(0, 20).join(',') : typeof v);
+  // Background-tab timers are intensively throttled (hidden >5 min:
+  // setTimeout clamped to ~1/min), which hung every eval to its cap
+  // while the page itself was fine (April 2026-12-25 13:41 logs:
+  // muse eval timeouts, hark normal, focus fixed it). MessageChannel
+  // macrotasks are not timer-throttled, so all waiting below yields
+  // through a channel and checks the wall clock. Bounded by op
+  // budgets; each yield still lets page/WS tasks run.
+  const tick = () => new Promise((res) => {
+    try {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => { try { ch.port1.close(); ch.port2.close(); } catch {} res(); };
+      ch.port2.postMessage(0);
+    } catch { if (typeof setTimeout === 'function') setTimeout(res, 0); else res(); }
+  });
+  const sleep = async (ms) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) await tick();
+  };
+  const raceTimeout = async (p, ms, makeErr) => {
+    let settled = false; let value; let error;
+    Promise.resolve(p).then((v) => { settled = true; value = v; },
+      (e) => { settled = true; error = e; });
+    const end = Date.now() + ms;
+    while (!settled && Date.now() < end) await tick();
+    if (!settled) throw makeErr();
+    if (error) throw error;
+    return value;
+  };
 
   // ---- send-context capture (node_id / capabilities / timezone) ----
   const CTX_KEY = '__abMuseSendCtx';
@@ -148,8 +176,8 @@
     const attempt = async (label, fn) => {
       try {
         const r = fn();
-        const v = r && typeof r.then === 'function' && typeof setTimeout === 'function'
-          ? await Promise.race([r, new Promise((res) => setTimeout(() => res(undefined), 3000))])
+        const v = r && typeof r.then === 'function'
+          ? await raceTimeout(r, 3000, () => new Error('wake attempt timed out')).catch(() => undefined)
           : await r;
         if (v && (typeof v === 'object' || typeof v === 'function')) window.__abMuseInitResult = v;
         return true;
@@ -223,7 +251,7 @@
         await wakeRuntime().catch(() => { /* diag carries the error */ });
         try { return snapshotNow(); } catch { /* keep waiting */ }
         if (Date.now() - t0 >= ms) throw e;
-        await new Promise((r) => setTimeout(r, 250));
+        await sleep(250);
       }
     }
   };
@@ -262,15 +290,9 @@
     const g = window.__hatchEarlyGatewayRuntimeState;
     if (g && g.activeTargetKey) opts.expectedGatewayTargetKey = g.activeTargetKey;
     const p = snap.sendRequest(name, params, opts);
-    if (typeof setTimeout !== 'function') return p;
-    let timer = null;
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(
-        `muse api: ${name} timed out after ${timeoutMs}ms ` +
-        `(connectionState=${str(snap.connectionState) || '?'} isConnected=${String(snap.isConnected)}; gateway reconnecting?)`)), timeoutMs);
-    });
-    try { return await Promise.race([p, timeout]); }
-    finally { if (timer && typeof clearTimeout === 'function') clearTimeout(timer); }
+    return raceTimeout(p, timeoutMs, () => new Error(
+      `muse api: ${name} timed out after ${timeoutMs}ms ` +
+      `(connectionState=${str(snap.connectionState) || '?'} isConnected=${String(snap.isConnected)}; gateway reconnecting?)`));
   };
   const call = async (name, params) => {
     const timeoutMs = req.callTimeoutMs || 6000;

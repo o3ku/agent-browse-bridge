@@ -119,6 +119,10 @@
       );
       return;
     }
+    if (message.type === 'ab-keepalive') {
+      window.postMessage({ __abKeepalive: 1 }, location.origin);
+      return;
+    }
     if (message.type !== 'ab-observer-stop') return;
     // Generation validation: only the SW generation that installed this
     // bridge may stop it (see header). Missing/mismatched tags are stale.

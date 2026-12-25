@@ -1824,6 +1824,9 @@ function makeObserverPage(timers) {
     stop: () => win.dispatch('message', {
       source: win, origin: 'https://muse.ai', data: { __abPageObserverStop: 1 },
     }),
+    keepalive: () => win.dispatch('message', {
+      source: win, origin: 'https://muse.ai', data: { __abKeepalive: 1 },
+    }),
   };
 }
 
@@ -3969,7 +3972,7 @@ await test('muse api script: idle-released runtime woken via INIT, retained, dia
 
 await test('observer keepalive: retain muse runtime, INIT-wake when released, stop clears', async () => {
   const timers = new FakeTimers();
-  const { win, install, stop } = makeObserverPage(timers);
+  const { win, install, stop, keepalive } = makeObserverPage(timers);
   const flags = {};
   win.__hatchEarlyGatewayRuntimeState = {
     activeRuntime: {
@@ -3981,17 +3984,70 @@ await test('observer keepalive: retain muse runtime, INIT-wake when released, st
   install();
   assert.equal(flags.retained, 1, 'retained at install');
   assert.equal(flags.prepared, 1, 'idle runtime prepared');
-  await timers.advance(20000);
+  keepalive(); // SW-driven; in-page interval removed (timer throttling)
   assert.equal(flags.retained, 1, 'retain once per runtime instance');
   assert.equal(flags.prepared, 2, 'heartbeat prepares again while idle');
   // Background release: activeRuntime null -> INIT wake on heartbeat.
   win.__hatchEarlyGatewayRuntimeState.activeRuntime = null;
   win.__HATCH_GATEWAY_INIT__ = () => { flags.init = (flags.init || 0) + 1; };
-  await timers.advance(20000);
+  keepalive();
   assert.equal(flags.init, 1, 'INIT called when runtime released');
   stop();
-  await timers.advance(60000);
+  keepalive();
   assert.equal(flags.init, 1, 'stop clears keepalive heartbeat');
+});
+
+await test('muse api script: completes with setTimeout fully throttled (background tab)', async () => {
+  // April 2026-12-25 13:41: muse evals timed out at cap while hark
+  // was fine; focusing the muse window fixed it. Intensive timer
+  // throttling clamps hidden-page setTimeout to ~1/min, so api.js
+  // waiting must not depend on it. Here setTimeout never fires.
+  const code = readFileSync(new URL('../../page/muse/api.js', import.meta.url), 'utf8');
+  let calls = 0;
+  const win = {
+    __hatchEarlyGatewayRuntimeState: { activeTargetKey: 'tk', activeRuntime: {
+      getSnapshot: () => ({ isConnected: true, connectionState: 'connected',
+        onEvent: () => {}, ensureLiveConnection: () => {},
+        sendRequest: () => { calls += 1; return calls === 1
+          ? new Promise(() => {})
+          : Promise.resolve({ sessions: [{ session_id: 'm', is_primary: true }] }); } }),
+      retainForDocument: () => {},
+    } },
+    __hatch_store__: { getState: () => ({}) },
+  };
+  const sandbox = { window: win, location: { href: 'https://muse.ai/' },
+    document: { readyState: 'complete' },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    crypto: { randomUUID: () => 'u' },
+    setTimeout: () => 0, clearTimeout: () => {}, MessageChannel };
+  const out = JSON.parse(await vm.runInNewContext(
+    code.replace('{{=req}}', JSON.stringify({ op: 'list', callTimeoutMs: 60 })), sandbox));
+  assert.equal(out.sessions.length, 1, 'hung call timed out + retried without timers');
+  assert.equal(calls, 2);
+});
+
+await test('discarded claim tab: eval reload-wakes, payload reports sleep state', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{ id: 41, url: 'https://muse.ai/' }]);
+  const logs = [];
+  const tabs = new TabManager(adapter, { sendEvent: () => true, timers,
+    logEvent: (level, tag, msg) => logs.push(msg) });
+  await tabs.claim({ site: 'muse', tabId: 41 });
+  const tab = await adapter.getTab(41);
+  assert.equal(tab.autoDiscardable, false, 'claim sets autoDiscardable=false');
+  // Browser hibernated it anyway (Vivaldi may ignore the flag).
+  tab.discarded = true; tab.frozen = true;
+  const payload = await tabs.tabsPayload();
+  assert.equal(payload[0].discarded, true);
+  assert.equal(payload[0].frozen, true);
+  assert.equal(payload[0].autoDiscardable, false);
+  let reloaded = false;
+  const origReload = adapter.reloadTab.bind(adapter);
+  adapter.reloadTab = async (id) => { reloaded = true; tab.discarded = false; await origReload(id); };
+  const out = await tabs.eval({ site: 'muse', expression: '1' }, {});
+  assert.equal(reloaded, true, 'eval reload-wakes discarded tab first');
+  assert.ok(out.value);
+  assert.ok(logs.some((m) => m.includes('已休眠')), logs.join(';'));
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);
