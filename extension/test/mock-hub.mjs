@@ -3753,11 +3753,36 @@ await test('muse api script: borrowed-connection list/history/send/create/decide
   const hist = await run({ op: 'history', sessionId: 's1', limit: 50 }, () => ({ channel: 'web', chat_events: [
     { message_id: 'm1', agent_id: null, display_text: 'hi', event_name: 'message.created', chat_context: { chat_id: 's1', chat_kind: 'thread' } },
     { message_id: 'm2', agent_id: 'agent-1', fallback_text: 'hello', event_name: 'delta.presentation', data: { images: [{ label: 'a.png' }] } },
+    // Fake-widget regression: no real text -> no placeholder card.
+    { message_id: 'w1', agent_id: 'agent-1', display_text: '', fallback_text: '', event_name: 'delta.presentation', kind: 'widget' },
+    { message_id: 'w2', agent_id: 'agent-1', display_text: '交互式内容无法在此显示，请在原页面查看', event_name: 'delta.presentation', kind: 'widget' },
+    { message_id: 'w3', agent_id: 'agent-1', display_text: 'Add support for agent-browse-bridge', display_text_ready: false, event_name: 'delta.presentation', kind: 'widget' },
+    { message_id: 'w4', agent_id: 'agent-1', display_text: 'hidden thing', visibility: 'hidden', event_name: 'delta.presentation' },
+    { message_id: 'w5', agent_id: 'agent-1', display_text: 'state', event_name: 'widget.state_updated' },
+    // Widget with real text -> ordinary message, kind cleared.
+    { message_id: 'w6', agent_id: 'agent-1', fallback_text: '选项摘要文本', event_name: 'delta.presentation', kind: 'widget' },
+    // Real choice selector: options inside data.widget, question as text.
+    { message_id: 'c1', agent_id: 'agent-1', display_text: '选哪个方案？', event_name: 'delta.presentation', kind: 'widget',
+      data: { widget: { widget_id: 'wg1', options: [{ label: '方案 A' }, { label: '方案 B' }] } } },
+    // Options as plain strings, already selected via widget state.
+    { message_id: 'c2', agent_id: 'agent-1', display_text: '', event_name: 'delta.presentation',
+      data: { title: '继续吗？', options: ['继续', '停止'], state: { selectedText: '继续' } } },
   ], has_more: true, transcript_revision: 7 }));
   assert.equal(hist.messages[0].role, 'user', 'agent_id null + display_text = user event');
   assert.equal(hist.messages[0].text, 'hi');
   assert.equal(hist.messages[1].role, 'assistant');
   assert.equal(hist.messages[1].attachments[0].name, 'a.png');
+  assert.equal(hist.messages.length, 5, 'empty/placeholder/not-ready/hidden/state widget events skipped');
+  assert.equal(hist.messages[2].text, '选项摘要文本');
+  assert.equal(hist.messages[2].kind, '', 'widget text renders as ordinary message, no fake card');
+  assert.ok(hist.messages.every((m) => m.kind !== 'widget'));
+  assert.deepEqual(hist.messages[3].approval.options, ['方案 A', '方案 B'], 'choice options extracted verbatim');
+  assert.equal(hist.messages[3].approval.kind, 'choice');
+  assert.equal(hist.messages[3].approval.messageId, 'c1');
+  assert.equal(hist.messages[3].approval.selected, null);
+  assert.deepEqual(hist.messages[4].approval.options, ['继续', '停止']);
+  assert.equal(hist.messages[4].text, '继续吗？', 'question title kept when display_text empty');
+  assert.equal(hist.messages[4].approval.selected, '继续', 'selected state mapped');
   assert.equal(hist.hasMore, true);
   const act = await run({ op: 'activity' }, () => ({}));
   assert.equal(act.busy, true);

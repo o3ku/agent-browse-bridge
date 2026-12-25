@@ -69,7 +69,7 @@
     };
     return snap;
   };
-  const snapshot = () => {
+  const snapshotNow = () => {
     const g = window.__hatchEarlyGatewayRuntimeState;
     const rt = g && g.activeRuntime;
     if (!rt || typeof rt.getSnapshot !== 'function') {
@@ -87,6 +87,18 @@
       throw new Error('muse api: gateway snapshot has no sendRequest');
     }
     return snap;
+  };
+  // After a page (re)load the gateway runtime appears seconds later;
+  // wait bounded instead of failing the first op (v0.3.109 open
+  // timeout: navigate -> runtime missing -> verify retry -> 25 s).
+  const waitSnapshot = async (ms = 6000) => {
+    const t0 = Date.now();
+    for (;;) {
+      try { return snapshotNow(); } catch (e) {
+        if (Date.now() - t0 >= ms) throw e;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
   };
   const store = () => {
     const s = window.__hatch_store__;
@@ -110,7 +122,7 @@
     on('activity.updated', () => { tap.activityAt = Date.now(); });
   };
   const call = async (name, params) => {
-    const snap = snapshot();
+    const snap = await waitSnapshot();
     tapEvents(snap);
     // expectedGatewayTargetKey: the page passes it; mirror when known.
     const opts = {};
@@ -190,6 +202,59 @@
     const deltas = tap ? Object.values(tap.lastDelta).map((d) => `${d.id}:${d.seq}`).join(',') : '';
     return `${ids.length}|${ids[ids.length - 1] || ''}|${chat.isStreaming ? 1 : 0}|${deltas}`;
   };
+  // Choice options live inside the presentation/widget payload
+  // (data.widget.options / data.options / elements[].options ...),
+  // entries as strings or {label|text|title|value}. Extract labels
+  // verbatim — clicking sends the option text via chat.stream
+  // (decide), exactly what the page's own selector does.
+  const optionLabels = (arr) => {
+    if (!Array.isArray(arr) || arr.length < 2 || arr.length > 8) return null;
+    const labels = [];
+    for (const o of arr) {
+      const label = typeof o === 'string' ? o
+        : o && typeof o === 'object' ? str(o.label, o.text, o.title, o.value, o.name) : '';
+      if (!label || label.length > 200) return null;
+      labels.push(label);
+    }
+    return new Set(labels).size === labels.length ? labels : null;
+  };
+  const findOptions = (root) => {
+    const seen = new Set();
+    const walk = (v, depth) => {
+      if (!v || typeof v !== 'object' || depth > 6 || seen.has(v)) return null;
+      seen.add(v);
+      if (!Array.isArray(v)) {
+        for (const k of ['options', 'choices', 'buttons']) {
+          const labels = optionLabels(v[k]);
+          if (labels) return labels;
+        }
+      }
+      for (const val of Object.values(v)) {
+        const found = walk(val, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(root, 0);
+  };
+  const findSelected = (root) => {
+    const seen = new Set();
+    const walk = (v, depth) => {
+      if (!v || typeof v !== 'object' || depth > 6 || seen.has(v)) return '';
+      seen.add(v);
+      if (!Array.isArray(v)) {
+        const sel = str(v.selectedText, v.selected_option, v.selectedOption,
+          typeof v.selected === 'string' ? v.selected : '');
+        if (sel) return sel;
+      }
+      for (const val of Object.values(v)) {
+        const found = walk(val, depth + 1);
+        if (found) return found;
+      }
+      return '';
+    };
+    return walk(root, 0);
+  };
   const uuid = () => {
     try { if (crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID(); } catch { /* fall through */ }
     return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
@@ -235,7 +300,7 @@
   try {
     switch (req.op) {
       case 'ping': {
-        const snap = snapshot();
+        const snap = await waitSnapshot();
         tapEvents(snap);
         const ctx = loadCtx();
         return JSON.stringify({
@@ -268,15 +333,43 @@
           const role = /user|human/i.test(roleRaw) || /user|human/i.test(kind)
             || (!roleRaw && (m.agent_id === null || m.agent_id === undefined) && !/system|notice/i.test(kind))
             ? 'user' : 'assistant';
-          const text = str(m.display_text, m.fallback_text, m.text, payload.display_text, payload.text,
-            typeof m.content === 'string' ? m.content : '');
-          if (!text && !/presentation|widget|card/i.test(kind)) continue;
+          // Widget/presentation events are NOT placeholder cards:
+          // April saw a fake widget card whose content does not exist
+          // on the page. Real text becomes an ordinary message;
+          // empty/placeholder/not-ready, hidden and state-update
+          // events are skipped.
+          const eventName = str(m.event_name);
+          if (/(^|\.)state_updated$|chat\.seen$/.test(eventName)) continue;
+          if (/hidden|internal|private/i.test(str(m.visibility))) continue;
+          const placeholder = (t) => /交互式内容|无法在此显示|interactive content|cannot be displayed/i.test(t || '');
+          let text = m.display_text_ready !== false ? str(m.display_text) : '';
+          if (!text || placeholder(text)) {
+            text = str(m.fallback_text, m.text, payload.display_text, payload.text,
+              typeof m.content === 'string' ? m.content : '');
+          }
+          if (placeholder(text)) text = '';
           const images = (m.data && Array.isArray(m.data.images)) ? m.data.images : [];
+          const options = findOptions(m.data) || findOptions(m.widget) || findOptions(payload);
+          if (!text && options) {
+            text = str(m.title, m.data && (m.data.title || m.data.question || m.data.prompt),
+              m.widget && (m.widget.title || m.widget.question));
+          }
+          if (!text && !images.length && !options) continue;
+          const selected = options ? (findSelected(m.data) || findSelected(m.widget) || findSelected(payload)) : '';
           messages.push({
             id: str(m.message_id, m.id),
             role,
             text,
-            kind: /widget|presentation/i.test(kind) ? 'widget' : '',
+            kind: '',
+            approval: options ? {
+              kind: 'choice',
+              messageId: str(m.message_id, m.id),
+              summary: text,
+              options,
+              selected: selected && options.includes(selected) ? selected : null,
+              yesOption: options[0],
+              noOption: options[options.length - 1],
+            } : null,
             ts: m.occurred_at_ms || m.created_at_ms || m.timestamp_ms || m.ts_ms || null,
             attachments: images.map((im) => ({
               name: str(im.label, im.path, 'image'),
@@ -290,10 +383,13 @@
         return JSON.stringify({ messages, hasMore, sessionId });
       }
       case 'activity':
-        tapEvents(snapshot());
+        // Tolerant: during a page reboot the runtime may be missing;
+        // store activity (or empty) still answers instead of erroring
+        // every poll behind the navigation.
+        try { tapEvents(snapshotNow()); } catch { /* runtime not up yet */ }
         return JSON.stringify(activityOf());
       case 'probe': {
-        tapEvents(snapshot());
+        try { tapEvents(snapshotNow()); } catch { /* runtime not up yet */ }
         const st = store() || {};
         const titles = (st.chat && st.chat.threadTitlesBySession) || {};
         return JSON.stringify({

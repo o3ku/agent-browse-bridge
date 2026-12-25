@@ -221,6 +221,17 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         let ok = st.get("connected").and_then(|c| c.as_bool()).unwrap_or(false) || st.get("extension").and_then(|e| e.get("browserConnected")).and_then(|b| b.as_bool()).unwrap_or(false);
         return Ok(jresp(if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, json!({ "ok": ok })));
     }
+    // Hub built-in site icons: fallback when no extension-reported
+    // favIconUrl is available (external favicon.ico fetches fail:
+    // hark.com answers 401 unauthenticated). Same-origin, no CSP issue.
+    if method == Method::GET && (path == "/favicon/muse.svg" || path == "/favicon/hark.svg") {
+        let svg = if path.contains("muse") {
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='#7c5cd6'/><circle cx='11' cy='11' r='3' fill='#fff'/><circle cx='21' cy='11' r='3' fill='#fff' opacity='.65'/><circle cx='16' cy='21' r='3' fill='#fff' opacity='.85'/></svg>"
+        } else {
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='#0e8a7b'/><path d='M9 23V9h4v5h6V9h4v14h-4v-5h-6v5z' fill='#fff'/></svg>"
+        };
+        return Ok(Response::builder().status(StatusCode::OK).header("content-type", "image/svg+xml").header("cache-control", "public, max-age=86400").body(Full::new(Bytes::from(svg))).unwrap().map(|b| b.boxed()));
+    }
     if (method == Method::GET || method == Method::HEAD) && (path == "/" || path == "/index.html" || path == "/favicon.ico") {
         match std::fs::read(deps.public_dir.join("index.html")) {
             // Never let the browser cache the console page: a self-update swaps this file, and a cached copy keeps

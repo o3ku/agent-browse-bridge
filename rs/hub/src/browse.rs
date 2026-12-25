@@ -576,6 +576,11 @@ impl Browse {
     pub async fn eval_long(&self, tab: &str, expression: &str) -> Result<Value> {
         self.eval_budget(tab, expression, 120_000).await
     }
+    /// Caller-chosen budget (muse borrowed-connection ops: one gateway
+    /// round trip must fail segmented, well under the console's 25 s).
+    pub async fn eval_timeout(&self, tab: &str, expression: &str, timeout_ms: u64) -> Result<Value> {
+        self.eval_budget(tab, expression, timeout_ms).await
+    }
     async fn eval_budget(&self, tab: &str, expression: &str, timeout_ms: u64) -> Result<Value> {
         let r = self.call("eval", json!({"tab":tab,"expression":expression}), timeout_ms).await?;
         if let Some(o) = r.as_object() {

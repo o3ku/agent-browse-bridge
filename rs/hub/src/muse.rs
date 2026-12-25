@@ -22,6 +22,15 @@ const HOME: &str = "https://muse.ai/";
 pub struct MuseAdapter {
     pruned: std::sync::atomic::AtomicBool,
     pub ctx: AdapterContext,
+    /// Conversation the hub is currently addressing (open/send/read),
+    /// hark-style: history/send address it by session_id through the
+    /// borrowed connection, so open never navigates the page (v0.3.110:
+    /// full-page navigation rebooted the app, the gateway runtime was
+    /// missing when verify ran, and the retry burned the console's
+    /// 25 s). The remote page is synced to it asynchronously instead.
+    current: Mutex<Option<Task>>,
+    /// Latest async page-sync generation; a newer open cancels older.
+    nav_seq: Arc<std::sync::atomic::AtomicU64>,
     /// chat.history limit; load_older raises it (no cursor observed yet).
     history_limit: Mutex<usize>,
     last_history_count: Mutex<usize>,
@@ -29,7 +38,7 @@ pub struct MuseAdapter {
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), history_limit: Mutex::new(200), last_history_count: Mutex::new(0) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)), history_limit: Mutex::new(200), last_history_count: Mutex::new(0) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
@@ -38,22 +47,55 @@ impl MuseAdapter {
         crate::browse::TabOpts { id: self.ctx.tab_id.clone(), url: HOME.into(), browser: self.ctx.browser.clone(), keep_visible: true, keep_open: true, group: Some(self.ctx.group.clone()) }
     }
 
-    /// One borrowed-connection op through page/muse/api.js.
-    async fn api(&self, req: Value) -> Result<Value> {
+    /// One borrowed-connection op through page/muse/api.js, with a
+    /// per-op budget well under the console's 25 s and segmented errors
+    /// (which step, how long) instead of one opaque timeout.
+    async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> {
+        let op = req["op"].as_str().unwrap_or("?").to_string();
         let js = self.base().page("api", &[("req", req.to_string())])?;
-        let raw = self.ctx.browse.eval_long(&self.ctx.tab_id, &js).await?;
+        let t0 = std::time::Instant::now();
+        let raw = self.ctx.browse.eval_timeout(&self.ctx.tab_id, &js, budget_ms).await
+            .map_err(|e| anyhow::anyhow!("muse api {op} 失败（{:.1}s，预算 {}s）：{e}", t0.elapsed().as_secs_f64(), budget_ms / 1000))?;
         let v: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
-        if let Some(e) = v.get("error").and_then(|e| e.as_str()) { bail!("{e}"); }
-        if v.is_null() { bail!("muse api: empty response"); }
+        if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+            bail!("muse api {op} 失败（{:.1}s）：{e}", t0.elapsed().as_secs_f64());
+        }
+        if v.is_null() { bail!("muse api {op}: empty response"); }
         Ok(v)
     }
-    async fn api_quick(&self, req: Value) -> Result<Value> {
-        let js = self.base().page("api", &[("req", req.to_string())])?;
-        let raw = self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?;
-        let v: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
-        if let Some(e) = v.get("error").and_then(|e| e.as_str()) { bail!("{e}"); }
-        if v.is_null() { bail!("muse api: empty response"); }
-        Ok(v)
+    async fn api(&self, req: Value) -> Result<Value> { self.api_ms(req, 15_000).await }
+    /// chat.stream writes: longer budget (VM wake), still segmented.
+    async fn api_write(&self, req: Value) -> Result<Value> { self.api_ms(req, 30_000).await }
+    async fn api_quick(&self, req: Value) -> Result<Value> { self.api_ms(req, 8_000).await }
+    fn bound(&self) -> Option<Task> { self.current.lock().clone() }
+    /// Session id history/send address: the bound task when open_task
+    /// ran (Main -> None, api.js resolves the primary session), else
+    /// whatever thread the page itself shows.
+    async fn addressed_session_id(&self) -> Option<String> {
+        match self.bound() {
+            Some(t) => addressed_id(Some(&t), ""),
+            None => addressed_id(None, &self.base().url().await.unwrap_or_default()),
+        }
+    }
+    /// Sync the remote page to `url` in the background (April: hub
+    /// switching drives the remote session). Delayed so the open's own
+    /// history read queues on the per-tab chain first, and generation-
+    /// checked so rapid switching only navigates to the final target.
+    /// Failure only logs: addressing never depends on the page landing.
+    fn sync_page_async(&self, url: String) {
+        let seq = self.nav_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let nav_seq = self.nav_seq.clone();
+        let browse = self.ctx.browse.clone();
+        let tab = self.ctx.tab_id.clone();
+        let log = self.ctx.log.clone();
+        let site = self.ctx.site.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            if nav_seq.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
+            if let Err(e) = browse.navigate(&tab, &url).await {
+                log(format!("{site}: 远端页面异步同步失败（不影响 hub 读/发）：{e}"));
+            }
+        });
     }
     fn activity_from(v: &Value) -> Activity {
         Activity {
@@ -66,15 +108,9 @@ impl MuseAdapter {
             },
         }
     }
-    /// Session id chat.history / chat.stream should address: thread id
-    /// from the page URL, None for Main (api.js resolves the primary
-    /// session_id from sessions.list, as the page itself always passes one).
-    async fn current_session_id(&self) -> Option<String> {
-        url_identity(&self.base().url().await.unwrap_or_default())
-    }
     async fn history_messages(&self) -> Result<(Vec<TranscriptMessage>, bool)> {
         let mut req = json!({"op": "history", "limit": *self.history_limit.lock()});
-        if let Some(id) = self.current_session_id().await { req["sessionId"] = json!(id); }
+        if let Some(id) = self.addressed_session_id().await { req["sessionId"] = json!(id); }
         let v = self.api(req).await?;
         let msgs: Vec<TranscriptMessage> = v["messages"].as_array().cloned().unwrap_or_default().into_iter().map(|m| {
             let ts = m["ts"].as_i64().filter(|t| *t > 0);
@@ -96,19 +132,13 @@ impl MuseAdapter {
                 id,
                 role: m["role"].as_str().unwrap_or("assistant").to_string(),
                 text, html: String::new(), time, date, ts, attachments,
-                approval: None,
+                approval: serde_json::from_value::<ApprovalRequest>(m["approval"].clone()).ok(),
                 kind: clean_kind(m["kind"].as_str().unwrap_or("")),
                 title: String::new(), reactions: Vec::new(), reply_to: None,
             }
         }).collect();
         *self.last_history_count.lock() = msgs.len();
         Ok((msgs, v["hasMore"].as_bool().unwrap_or(false)))
-    }
-    async fn current_thread_name(&self) -> Result<Option<String>> {
-        let url = self.base().url().await.unwrap_or_default();
-        let Some(id) = url_identity(&url) else { return Ok(None) };
-        let tasks = self.list_tasks().await?;
-        Ok(tasks.into_iter().find(|t| t.id == id).map(|t| t.name))
     }
 }
 
@@ -134,18 +164,14 @@ impl SiteAdapter for MuseAdapter {
         }
         self.ctx.browse.ensure_tab(opts.clone()).await?;
         // Readiness = gateway snapshot reachable (borrowed connection).
+        // One bounded wait (api.js itself waits up to 6 s for the runtime
+        // to appear after a page load); no reload-and-wait-again loop —
+        // that stacked to 40 s+ and blew the console's 25 s (v0.3.110).
         let ready = self.base().wait_for(|| async {
             Ok(self.api_quick(json!({"op": "ping"})).await.is_ok())
-        }, 20_000, true).await?;
+        }, 10_000, true).await?;
         if !ready {
-            // One reload, then surface the ping error verbatim.
-            self.ctx.browse.reload(&self.ctx.tab_id).await?;
-            let ready = self.base().wait_for(|| async {
-                Ok(self.api_quick(json!({"op": "ping"})).await.is_ok())
-            }, 20_000, true).await?;
-            if !ready {
-                self.api(json!({"op": "ping"})).await?;
-            }
+            self.api(json!({"op": "ping"})).await?;
         }
         Ok(())
     }
@@ -162,13 +188,17 @@ impl SiteAdapter for MuseAdapter {
         }
     }
 
+    /// The session the remote page itself shows (sidebar ring), from
+    /// the URL only — no sessions.list round trip; session.current()
+    /// enriches the name from the cached listing by identity.
     async fn current_task(&self) -> Result<Option<Task>> {
         let url = self.base().url().await?;
         if let Some(id) = url_identity(&url) {
-            let name = self.current_thread_name().await?.unwrap_or_else(|| url.clone());
-            Ok(Some(Task { id, name, kind: TaskKind::Side, url: Some(url) }))
-        } else {
+            Ok(Some(Task { id: id.clone(), name: url.clone(), kind: TaskKind::Side, url: Some(url) }))
+        } else if crate::util::url_host(&url).as_deref() == Some("muse.ai") {
             Ok(Some(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) }))
+        } else {
+            Ok(None)
         }
     }
 
@@ -194,33 +224,17 @@ impl SiteAdapter for MuseAdapter {
         Ok(tasks)
     }
 
+    /// Bind the addressed session; do NOT navigate. History/send go
+    /// by session_id through the borrowed connection, so opening is
+    /// instant even while the page shows another chat (or is still
+    /// rebooting after an earlier navigation — the v0.3.109 timeout:
+    /// navigate -> runtime missing -> verify retry -> 25 s). The
+    /// remote page is synced asynchronously for April's direct use.
     async fn open_task(&self, task: &Task) -> Result<()> {
-        self.ensure_ready().await?;
-        if task.kind == TaskKind::Main {
-            if self.base().url().await? != HOME { self.ctx.browse.navigate(&self.ctx.tab_id, HOME).await?; }
-            let landed = self.base().wait_for(|| async {
-                let at = self.base().url().await.unwrap_or_default();
-                Ok(url_identity(&at).is_none() && crate::util::url_host(&at).as_deref() == Some("muse.ai"))
-            }, 15_000, true).await?;
-            if !landed {
-                let at = self.base().url().await.unwrap_or_default();
-                bail!("muse: 打开 Main chat 后页面仍在 {}，拒绝把该内容当 Main chat", crate::util::truncate_chars(&at, 80));
-            }
-            return Ok(());
-        }
-        // Identity is the thread id (task.url, else task.id); navigate by
-        // canonical URL and REQUIRE landing on that identity. No sidebar
-        // row clicking remains.
-        let want_id = task_identity(task).ok_or_else(|| anyhow::anyhow!("muse: 任务「{}」没有 thread id（id={} url={:?}），无法按 id 打开；请刷新任务列表", task.name, task.id, task.url))?;
-        let url = format!("https://muse.ai/thread/{want_id}");
-        if url_identity(&self.base().url().await?).as_deref() != Some(want_id.as_str()) {
-            self.ctx.browse.navigate(&self.ctx.tab_id, &url).await?;
-        }
-        let landed = self.base().wait_for(|| async { Ok(url_identity(&self.base().url().await?).as_deref() == Some(want_id.as_str())) }, 15_000, true).await?;
-        if !landed {
-            let at = self.base().url().await.unwrap_or_default();
-            bail!("muse: 打开「{}」未落到目标会话（want thread {want_id}，页面在 {}），拒绝显示其它会话内容", task.name, crate::util::truncate_chars(&at, 80));
-        }
+        let bound = normalize_open(task)?;
+        let url = bound.url.clone().unwrap_or_else(|| HOME.into());
+        *self.current.lock() = Some(bound);
+        self.sync_page_async(url);
         Ok(())
     }
 
@@ -230,11 +244,11 @@ impl SiteAdapter for MuseAdapter {
         }
         let act = self.activity().await.unwrap_or_default();
         if let Some(b) = &act.blocked { bail!("muse: 无法发送——{b}"); }
-        // open_task already navigated; address that session explicitly.
-        // Main: no sessionId, api.js resolves the primary session.
+        // Address the bound session explicitly. Main: no sessionId,
+        // api.js resolves the primary session.
         let mut req = json!({"op": "send", "text": text});
-        if let Some(id) = self.current_session_id().await { req["sessionId"] = json!(id); }
-        let v = self.api(req).await?;
+        if let Some(id) = self.addressed_session_id().await { req["sessionId"] = json!(id); }
+        let v = self.api_write(req).await?;
         // chat.stream result is definitive (message_id); no composer
         // polling, and no retry that could double-send.
         if v["messageId"].as_str().unwrap_or("").is_empty() {
@@ -271,17 +285,26 @@ impl SiteAdapter for MuseAdapter {
         })
     }
 
-    /// Borrowed-connection probe: URL identity + store activity + sig.
+    /// Borrowed-connection probe. `task` is the ADDRESSED session
+    /// (bound by open_task) when set — read/verify compare against it,
+    /// and history reads that session regardless of what the page
+    /// shows. The remote page's own session is current_task()'s job
+    /// (sidebar ring), kept separate so neither hijacks the other.
     async fn probe(&self) -> Result<Probe> {
         let v = self.api_quick(json!({"op": "probe"})).await?;
-        let url = v["url"].as_str().unwrap_or("").to_string();
-        let task = if let Some(id) = url_identity(&url) {
-            let title = v["titles"][&id].as_str().unwrap_or("").trim().to_string();
-            let name = if title.is_empty() { url.clone() } else { title };
-            Some(Task { id, name, kind: TaskKind::Side, url: Some(url) })
-        } else if crate::util::url_host(&url).as_deref() == Some("muse.ai") {
-            Some(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) })
-        } else { None };
+        let task = match self.bound() {
+            Some(t) => Some(t),
+            None => {
+                let url = v["url"].as_str().unwrap_or("").to_string();
+                if let Some(id) = url_identity(&url) {
+                    let title = v["titles"][&id].as_str().unwrap_or("").trim().to_string();
+                    let name = if title.is_empty() { url.clone() } else { title };
+                    Some(Task { id, name, kind: TaskKind::Side, url: Some(url) })
+                } else if crate::util::url_host(&url).as_deref() == Some("muse.ai") {
+                    Some(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) })
+                } else { None }
+            }
+        };
         Ok(Probe {
             task,
             activity: Self::activity_from(&v["activity"]),
@@ -310,12 +333,18 @@ impl SiteAdapter for MuseAdapter {
     }
 
     async fn shows_task(&self, task: &Task) -> Result<bool> {
-        let url = self.base().url().await?;
-        self.shows_task_with(&url, task).await
+        Ok(match self.bound() {
+            Some(b) => bound_matches(&b, task),
+            None => {
+                let url = self.base().url().await.unwrap_or_default();
+                self.shows_task_with(&url, task).await?
+            }
+        })
     }
     /// Strict identity only: side task matches by thread id (url or id),
     /// never by name alone.
     async fn shows_task_with(&self, url: &str, task: &Task) -> Result<bool> {
+        if let Some(b) = self.bound() { return Ok(bound_matches(&b, task)); }
         Ok(match task.kind {
             TaskKind::Main => url_identity(url).is_none() && crate::util::url_host(url).as_deref() == Some("muse.ai"),
             _ => match (task_identity(task), url_identity(url)) {
@@ -345,7 +374,6 @@ impl SiteAdapter for MuseAdapter {
         if label.eq_ignore_ascii_case("approve") || label.eq_ignore_ascii_case("deny") {
             bail!("muse: 审批 decide 方法未确认，不能用 approve/deny；选择卡请传选项原文");
         }
-        self.ensure_ready().await?;
         if !self.shows_task(task).await? { self.open_task(task).await?; }
         // Observed widget-option flow sends the option text via
         // chat.stream; do exactly that, addressed to this session.
@@ -354,7 +382,7 @@ impl SiteAdapter for MuseAdapter {
             let id = task_identity(task).ok_or_else(|| anyhow::anyhow!("muse: 任务「{}」没有 thread id，无法 decide", task.name))?;
             req["sessionId"] = json!(id);
         }
-        let v = self.api(req).await?;
+        let v = self.api_write(req).await?;
         if v["messageId"].as_str().unwrap_or("").is_empty() {
             bail!("muse: decide 的 chat.stream 未返回 message_id，结果未知（不要重复点，先看转录确认）");
         }
@@ -378,7 +406,7 @@ impl SiteAdapter for MuseAdapter {
             bail!("muse: 新建会话需要首条消息（空 side chat 的创建方法未确认，不猜）");
         }
         self.ensure_ready().await?;
-        let v = self.api(json!({"op": "create", "text": first_text.trim()})).await?;
+        let v = self.api_write(json!({"op": "create", "text": first_text.trim()})).await?;
         let id = v["sessionId"].as_str().unwrap_or("").to_string();
         if id.is_empty() { bail!("muse: 新建未返回 session_id，结果未知（先刷新列表确认，不要重发）"); }
         let url = format!("https://muse.ai/thread/{id}");
@@ -416,9 +444,77 @@ impl SiteAdapter for MuseAdapter {
         }
         let still = self.list_tasks().await.map(|tasks| tasks.iter().any(|t| t.id == id)).unwrap_or(false);
         if still { bail!("muse: 删除后列表里还有「{}」（session.delete 返回 deleted 但列表未消失）", task.name); }
+        if self.bound().as_ref().and_then(task_identity).as_deref() == Some(id.as_str()) {
+            *self.current.lock() = None;
+        }
         if url_identity(&self.base().url().await.unwrap_or_default()).as_deref() == Some(id.as_str()) {
-            self.ctx.browse.navigate(&self.ctx.tab_id, HOME).await?;
+            self.sync_page_async(HOME.into());
         }
         Ok(())
+    }
+}
+
+/// Normalize an open target into the bound task: Main binds synthetic,
+/// a side chat must carry its thread id (identity, name display-only).
+fn normalize_open(task: &Task) -> Result<Task> {
+    if task.kind == TaskKind::Main {
+        return Ok(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) });
+    }
+    let id = task_identity(task).ok_or_else(|| anyhow::anyhow!(
+        "muse: 任务「{}」没有 thread id（id={} url={:?}），无法按 id 打开；请刷新任务列表", task.name, task.id, task.url))?;
+    Ok(Task { id: id.clone(), name: task.name.clone(), kind: TaskKind::Side, url: Some(format!("https://muse.ai/thread/{id}")) })
+}
+
+/// Session id to address given the bound task (None bound = page URL).
+/// Bound Main -> None (api.js resolves the primary session_id).
+fn addressed_id(bound: Option<&Task>, page_url: &str) -> Option<String> {
+    match bound {
+        Some(t) if t.kind == TaskKind::Main => None,
+        Some(t) => task_identity(t),
+        None => url_identity(page_url),
+    }
+}
+
+fn bound_matches(bound: &Task, task: &Task) -> bool {
+    if task.kind == TaskKind::Main { return bound.kind == TaskKind::Main; }
+    bound.kind != TaskKind::Main
+        && matches!((task_identity(bound), task_identity(task)), (Some(a), Some(b)) if a == b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn side(id: &str, name: &str) -> Task {
+        Task { id: id.into(), name: name.into(), kind: TaskKind::Side, url: Some(format!("https://muse.ai/thread/{id}")) }
+    }
+    #[test]
+    fn open_binds_by_id_without_navigation() {
+        // v0.3.109 regression: open navigated the page, the gateway
+        // runtime was missing during verify, retry burned 25 s. Open
+        // now only binds; history/send address the bound session_id
+        // even while the page shows another chat.
+        let deploy = side("d2d0f334-0000-4000-8000-000000000000", "Deploy updated Cloudflare worker");
+        let bound = normalize_open(&deploy).unwrap();
+        assert_eq!(addressed_id(Some(&bound), "https://muse.ai/").as_deref(), Some("d2d0f334-0000-4000-8000-000000000000"));
+        assert!(bound_matches(&bound, &deploy));
+        assert!(!bound_matches(&bound, &side("003819dd-0000-4000-8000-000000000000", "Fix Word")));
+        // Renamed since listing: identity still matches.
+        assert!(bound_matches(&bound, &side("d2d0f334-0000-4000-8000-000000000000", "Renamed")));
+    }
+    #[test]
+    fn open_main_and_unbound_addressing() {
+        let main = Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) };
+        let bound = normalize_open(&main).unwrap();
+        // Bound Main addresses primary even if the page shows a thread.
+        assert_eq!(addressed_id(Some(&bound), "https://muse.ai/thread/abc"), None);
+        assert!(bound_matches(&bound, &main));
+        // Unbound falls back to the page's own thread.
+        assert_eq!(addressed_id(None, "https://muse.ai/thread/abc").as_deref(), Some("abc"));
+        assert_eq!(addressed_id(None, HOME), None);
+    }
+    #[test]
+    fn open_side_without_id_errors() {
+        let t = Task { id: "Deploy".into(), name: "Deploy".into(), kind: TaskKind::Side, url: None };
+        assert!(normalize_open(&t).is_err());
     }
 }

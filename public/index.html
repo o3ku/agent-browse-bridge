@@ -1105,10 +1105,14 @@
   };
   // Actual site favicon (April 2026-12-25), letter only as load fallback;
   // offline sites render it grayscale.
-  const FAVICON = { muse: 'https://muse.ai/favicon.ico', hark: 'https://hark.com/favicon.ico' };
-  const provider = (site, off) => { const fam = familyOf(site); const src = FAVICON[fam];
+  // Extension-reported tab favicon first (actual site icon; direct
+  // favicon.ico fetch fails — hark.com 401s unauthenticated), hub
+  // built-in SVG as fallback. Offline grayscale via .provider.off.
+  const provider = (site, off) => { const fam = familyOf(site);
+    const reported = (status?.tabs || []).find((t) => t.site === site && t.favIconUrl)?.favIconUrl;
+    const src = reported || ('/favicon/' + fam + '.svg');
     return '<span class="provider ' + fam + (off ? ' off' : '') + '" aria-hidden="true">' +
-      (src ? '<img src="' + src + '" alt="" onerror="this.remove()">' : esc(fam[0]?.toUpperCase())) + '</span>'; };
+      '<img src="' + esc(src) + '" alt="" onerror="this.onerror=null;this.src=\'/favicon/' + fam + '.svg\'"></span>'; };
   // Group by provider, with unavailable browsers last in each group.
   const siteOrder = (a, b) => {
     const f = (k) => { const i = ['muse', 'hark'].indexOf(familyOf(k)); return i < 0 ? 9 : i; };
@@ -1890,7 +1894,18 @@
     try {
       const r = await api('POST', '/api/session/open', { ...t, full: !myTx.messages.length }, 25000);
       if (selected !== me || tx !== myTx || mySeq !== selectSeq) return;
-      if (r?.superseded || (r && urlIdOf(t.url) && urlIdOf(r.url) && urlIdOf(t.url) !== urlIdOf(r.url))
+      if (r?.showing && idOfTask(t) && urlIdOf(r.url) && idOfTask(t) !== urlIdOf(r.url)) {
+        // Showing claimed for a different conversation id: never
+        // silent — toast and restore the previous selection.
+        toast('打开「' + t.name + '」失败：hub 返回的是其它会话', 'error');
+        if (prevSelected && !sameTask(prevSelected, t)) {
+          selected = prevSelected; tx = prevTx; tx.opening = false;
+          try { localStorage.setItem(LS.chat, JSON.stringify(prevSelected)); } catch {}
+          renderTx(); renderAgentBar(); renderTasks(); schedulePoll();
+          return;
+        }
+        myTx.showing = false;
+      } else if (r?.superseded || (r && urlIdOf(t.url) && urlIdOf(r.url) && urlIdOf(t.url) !== urlIdOf(r.url))
           || (r?.showing && r.task?.name && (r.task.name === 'Main chat') !== (t.name === 'Main chat'))) {
         // Never leave showing=true with another task's cached messages and
         // no hint: the page-elsewhere banner offers 切回此会话.
@@ -2002,7 +2017,7 @@
     const me = selected, myTx = tx;
     const busy = !!tx.activity?.busy || tx.activity?.awaiting || awaiting.has(chatKeyOf(selected));
     const eventDriven = Date.now() - (pageEventAt.get(selected.site) || 0) < 10000;
-    const base = tx.opening ? 1000 : busy ? (eventDriven ? 5000 : 400) : 5000;
+    const base = tx.opening ? 1000 : busy ? (eventDriven ? 5000 : familyOf(selected.site) === 'hark' ? 3000 : 400) : 5000; // hark history rate-limits (429): busy poll at 3 s, hub also throttles/caches
     const delay = tx.readFails ? Math.min(30000, base * 2 ** tx.readFails) : base; // failure backoff (C11)
     pollTimer = setTimeout(() => {
       pollTimer = 0;

@@ -468,6 +468,7 @@ export class TabManager {
         tabId: t.id,
         url: t.url,
         title: t.title || '',
+        favIconUrl: t.favIconUrl || '',
         active: !!t.active,
         lastAccessed: t.lastAccessed || 0,
         marked: Object.prototype.hasOwnProperty.call(this.marks, String(t.id)),

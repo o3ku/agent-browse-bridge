@@ -95,6 +95,17 @@ pub fn ext_cap_ms(method: &str) -> u64 {
 }
 /// Remove auto-provisioned site keys from the config `tabs` map; a tab whose value the user changed
 /// away from the family name is theirs now and stays. Returns whether anything was removed.
+/// Extension-reported tab favicon, accepted only from the site's own
+/// host (hark.com/favicon.ico is 401 unauthenticated, so the console
+/// cannot fetch it directly; the logged-in tab's favIconUrl can).
+fn valid_favicon(url: Option<&str>, family: Option<&str>) -> Value {
+    let host = match family { Some("muse") => "muse.ai", Some("hark") => "hark.com", _ => return Value::Null };
+    match url {
+        Some(u) if u.len() <= 512 && url_host(u).as_deref() == Some(host) && u.starts_with("https://") => json!(u),
+        _ => Value::Null,
+    }
+}
+
 fn remove_auto_tabs(map: &mut serde_yaml::Mapping, keys: &[String]) -> bool {
     let Some(tabs) = map.get_mut("tabs").and_then(|t| t.as_mapping_mut()) else { return false };
     let mut removed = false;
@@ -477,7 +488,8 @@ impl ExtRegistry {
         self.pending_pairs.lock().iter().filter(|p| p.expires_at > now).count()
     }
     /// Test-only since auto-pairing: production tokens are minted by `approve_pair` only.
-    #[cfg(test)]
+    
+#[cfg(test)]
     pub fn create_token(&self, label: &str) -> Result<ExtTokenCfg> {
         let t = ExtTokenCfg { id: rand_hex(8), label: label.trim().to_string(), key: rand_hex(32), created_at: now_ms(), browser: None, prev_browser: None };
         self.tokens.lock().push(t.clone());
@@ -1462,6 +1474,7 @@ impl ExtRegistry {
                     "claimed": family.is_some(),
                     "family": family,
                     "site": family.as_deref().and_then(|f| self.site_key_for(&c.browser_id, f)),
+                    "favIconUrl": valid_favicon(t.get("favIconUrl").and_then(|v| v.as_str()), family.as_deref()),
                 })
             }).collect::<Vec<_>>()
         }).collect();
@@ -2027,6 +2040,20 @@ mod tests {
         // A tab marked for the OTHER family does not win this family's claim.
         let other = json!({ "tabId": 8, "url": "https://muse.ai/thread/o", "marked": true, "markedSite": "hark", "lastAccessed": 1.0, "active": false });
         assert_eq!(pick_claim(&[&other, &c], None, "muse").unwrap()["tabId"], 3);
+    }
+
+    #[test]
+    fn favicon_only_from_own_host() {
+        // hark.com/favicon.ico 401s unauthenticated; the extension
+        // reports the logged-in tab's favIconUrl instead, accepted
+        // only from the site's own host.
+        assert_eq!(valid_favicon(Some("https://hark.com/icon.png"), Some("hark")), json!("https://hark.com/icon.png"));
+        assert_eq!(valid_favicon(Some("https://muse.ai/favicon.ico"), Some("muse")), json!("https://muse.ai/favicon.ico"));
+        assert_eq!(valid_favicon(Some("https://evil.example/icon.png"), Some("hark")), Value::Null);
+        assert_eq!(valid_favicon(Some("https://hark.com.evil.example/icon.png"), Some("hark")), Value::Null);
+        assert_eq!(valid_favicon(Some("http://hark.com/icon.png"), Some("hark")), Value::Null);
+        assert_eq!(valid_favicon(None, Some("hark")), Value::Null);
+        assert_eq!(valid_favicon(Some("https://hark.com/icon.png"), None), Value::Null);
     }
 
     #[test]
