@@ -103,6 +103,18 @@ function collect() {
   }
 }
 
+// Options page must show the runtime manifest version, never a literal.
+{
+  const optionsHtml = readFileSync(join(root, 'extension', 'options.html'), 'utf8');
+  const optionsJs = readFileSync(join(root, 'extension', 'options.js'), 'utf8');
+  if (!optionsHtml.includes('id="ext-version"') ||
+      !optionsJs.includes("chrome.runtime.getManifest().version") ||
+      /ext-version[\s\S]{0,120}['"]v?[0-9]+\.[0-9]+\.[0-9]+/.test(optionsJs)) {
+    console.error('FAIL options version must come from chrome.runtime.getManifest().version');
+    process.exit(1);
+  }
+}
+
 const units = collect();
 const tmp = mkdtempSync(join(tmpdir(), 'agent-bridge-check-js-'));
 let failures = 0;

@@ -112,6 +112,11 @@ ok(optsHtml.includes('id="address"') && !optsHtml.includes('id="host"') && !opts
 ok(opts.includes('hubUrlFromAddress') && opts.includes('addressOfHubUrl'),
   'options uses single-address parse/display');
 ok(opts.includes('paused: true'), 'disconnect pauses the extension');
+// Options page shows the runtime manifest version, never a literal.
+ok(optsHtml.includes('id="ext-version"')
+  && opts.includes("chrome.runtime.getManifest().version")
+  && !opts.includes(manifest.version),
+  'options version from runtime manifest, not hard-coded');
 
 // Structured op logs + complex-scenario stress coverage (2026-12-24).
 ok(hubRs.includes('pub fn op(') && hubRs.includes('op={op} site={site} id='), 'hub structured op log format');
@@ -194,6 +199,71 @@ ok(sess.includes('frequent_switching_never_crosses_content')
   ok(html.includes('provider(site, unavail)') && html.includes('.sitegroup.unavail .title .name'),
     'unavailable group header: grey favicon + grey struck name');
   ok(!html.includes('e.textContent = t.error'), 'no full error paragraph in sidebar');
+}
+
+// Favicon flicker (April 2026-12-25): sidebar rebuilds on polls must
+// reuse the icon node, keep a sticky src when the reported favIconUrl
+// briefly vanishes/alternates, remember failed srcs, and not toggle
+// grayscale on short availability jitter.
+{
+  const m = html.match(/\/\/ \[provider-icon\][\s\S]*?\n([\s\S]*?)\n  \/\/ \[\/provider-icon\]/);
+  ok(!!m, 'provider-icon block present');
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = tag; this.children = []; this.dataset = {};
+      this.className = ''; this.attrs = {}; this.srcSets = 0; this._src = '';
+    }
+    setAttribute(k, v) { this.attrs[k] = v; }
+    appendChild(c) { this.children.push(c); return c; }
+    set src(v) { this.srcSets += 1; this._src = v; }
+    get src() { return this._src; }
+  }
+  const env = {
+    status: { tabs: [{ site: 'muse@a', favIconUrl: 'https://muse.ai/a.ico' }] },
+    familyOf: (site) => String(site).split('@')[0],
+    esc: (v) => String(v),
+    document: { createElement: (tag) => new FakeEl(tag) },
+    renderTasks: () => {},
+    setTimeout: () => 1,
+  };
+  const P = new Function('env', `with (env) { ${m[1]}\nreturn { providerNode }; }`)(env);
+  const node1 = P.providerNode('muse@a', false, 'sidebar', 1000);
+  const img1 = node1.children[0];
+  ok(img1.src === 'https://muse.ai/a.ico' && img1.width === 16 && img1.height === 16,
+    'provider icon reported src + fixed 16x16');
+  const node2 = P.providerNode('muse@a', false, 'sidebar', 2000);
+  ok(node2 === node1 && img1.srcSets === 1,
+    'same data refresh reuses icon node and does not reset src');
+  env.status = { tabs: [] };
+  P.providerNode('muse@a', false, 'sidebar', 3000);
+  ok(img1.src === 'https://muse.ai/a.ico' && img1.srcSets === 1,
+    'reported favicon briefly vanishing keeps sticky src (no fallback swap)');
+  env.status = { tabs: [{ site: 'muse@a', favIconUrl: 'https://muse.ai/b.ico' }] };
+  P.providerNode('muse@a', false, 'sidebar', 4000);
+  P.providerNode('muse@a', false, 'sidebar', 7000);
+  ok(img1.src === 'https://muse.ai/a.ico', 'alternating reported src not adopted immediately');
+  P.providerNode('muse@a', false, 'sidebar', 8001);
+  ok(img1.src === 'https://muse.ai/b.ico', 'persistent new reported src adopted after stable window');
+  // Availability jitter: short off/on flips never toggle grayscale.
+  P.providerNode('muse@a', true, 'sidebar', 9000);
+  P.providerNode('muse@a', false, 'sidebar', 10000);
+  ok(!node1.className.includes('off'), 'short unavailable jitter does not flash grayscale');
+  P.providerNode('muse@a', true, 'sidebar', 11000);
+  ok(!node1.className.includes('off'), 'unavailable still stabilizing');
+  P.providerNode('muse@a', true, 'sidebar', 15001);
+  ok(node1.className.includes('off'), 'persistent unavailable eventually grayscales');
+  // Failed reported src falls back once and is never retried.
+  env.status = { tabs: [{ site: 'hark@a', favIconUrl: 'https://hark.com/c.ico' }] };
+  const harkNode = P.providerNode('hark@a', false, 'sidebar', 20000);
+  const harkImg = harkNode.children[0];
+  harkImg.onerror();
+  ok(harkImg.src === '/favicon/hark.svg', 'failed reported favicon falls back to built-in');
+  const sets = harkImg.srcSets;
+  P.providerNode('hark@a', false, 'sidebar', 21000);
+  ok(harkImg.src === '/favicon/hark.svg' && harkImg.srcSets === sets,
+    'failed favicon src remembered, not retried on refresh');
+  ok(html.includes('syncProviderIcons(list)') && html.includes('syncProviderIcons(quick)'),
+    'sidebar/overview sync cached provider icons');
 }
 
 // Issue #12 review regressions — behaviour, not source strings:

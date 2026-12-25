@@ -277,6 +277,7 @@ class FakeAdapter {
     this.dbgAttachGate = null; // optional promise gating attach IPC
     this.dbgDetachGate = null; // optional promise gating detach IPC
     this.dbgExtraTargets = []; // extra getTargets() entries (reconcile)
+    this.dbgErrors = new Map(); // method -> Error (unsupported CDP etc.)
     this.evalCalls = []; // [tabId, expression]
     this.selectAllCalls = [];
     this.axNodes = defaultAxNodes();
@@ -391,6 +392,7 @@ class FakeAdapter {
   }
   async debuggerSend(tabId, method, params = {}) {
     this.dbgCalls.push([method, params]);
+    if (this.dbgErrors.has(method)) throw this.dbgErrors.get(method);
     switch (method) {
       case 'DOM.enable':
       case 'Accessibility.enable':
@@ -400,6 +402,8 @@ class FakeAdapter {
       case 'Input.insertText':
       case 'Input.dispatchKeyEvent':
       case 'DOM.setFileInputFiles':
+      case 'Page.setWebLifecycleState':
+      case 'Emulation.setFocusEmulationEnabled':
         return {};
       case 'Accessibility.getFullAXTree':
         if (this.axGate) await this.axGate;
@@ -1513,6 +1517,8 @@ await test('stage3 pure helpers: ax outline grammar, key specs, timeouts', async
   assert.equal(METHOD_TIMEOUTS_MS.press, 30_000);
   assert.equal(METHOD_TIMEOUTS_MS.fill, 60_000);
   assert.equal(METHOD_TIMEOUTS_MS.upload, 120_000);
+  assert.equal(METHOD_TIMEOUTS_MS.recover_runtime, 45_000);
+  assert.equal(PROTO_VERSION, 3);
 });
 
 await test('snapshot attach + outline/maxItems/within, idle detach, stale_ref', async () => {
@@ -4382,5 +4388,118 @@ await test('ensureSiteTabs: opens+claims missing muse/hark tabs, cooldown preven
   await tabs.ensureSiteTabs();
   assert.ok(!(await adapter.listTabs()).some((t) => t.url.startsWith('https://muse.ai')), 'cooldown holds');
 });
+
+await test('debugger recovery: narrow trigger, CDP wake, reload, detach, cooldown, single-flight', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{
+    id: 61, url: 'https://muse.ai/', discarded: true, frozen: true,
+    active: false, lastAccessed: 123,
+  }]);
+  const logs = [];
+  const tabs = new TabManager(adapter, {
+    sendEvent: () => true, timers, now: () => timers.now,
+    logEvent: (level, tag, msg) => logs.push(msg),
+  });
+  await tabs.claim({ site: 'muse', tabId: 61 });
+  const tab = await adapter.getTab(61);
+  tab.discarded = false;
+  // Conventional success never attaches.
+  await tabs.eval({ site: 'muse', expression: '1' }, {});
+  assert.equal(adapter.dbg('attach').length, 0, 'normal eval does not attach');
+  const params = (probeExpression, probeAfterReloadExpression = probeExpression) => ({
+    site: 'muse', reason: 'eval_timeout_streak', triggerCount: 3,
+    probeExpression, probeAfterReloadExpression,
+  });
+  // Narrow trigger: wrong site/reason never attaches.
+  await assert.rejects(tabs.recoverRuntime({ ...params('probe-ok'), site: 'hark' }, {}),
+    (e) => e.code === 'invalid_params');
+  await assert.rejects(tabs.recoverRuntime({ ...params('probe-ok'), reason: 'business_error' }, {}),
+    (e) => e.code === 'invalid_params');
+  assert.equal(adapter.dbg('attach').length, 0);
+  tab.discarded = true;
+  adapter.evalImpl = async (tabId, expression) => {
+    if (expression === 'probe-ok') return JSON.stringify({ ok: true });
+    if (expression === 'probe-bad') return JSON.stringify({ ok: false, error: 'gateway runtime not found' });
+    return { tabId, expression };
+  };
+  let reloads = 0;
+  const origReload = adapter.reloadTab.bind(adapter);
+  adapter.reloadTab = async (id) => { reloads += 1; tab.discarded = false; await origReload(id); };
+
+  // Probe succeeds after lifecycle/focus: no reload, prompt detach.
+  let r = await tabs.recoverRuntime(params('probe-ok'), {});
+  assert.equal(r.recovered, true);
+  assert.equal(r.attach, 'attached');
+  assert.equal(r.reload, false);
+  assert.equal(r.detach, 'detached');
+  assert.deepEqual(r.tab, { discarded: true, frozen: true, active: false, lastAccessed: 123 });
+  assert.deepEqual(adapter.dbg('Page.setWebLifecycleState'), [{ state: 'active' }]);
+  assert.deepEqual(adapter.dbg('Emulation.setFocusEmulationEnabled'),
+    [{ enabled: true }, { enabled: false }], 'focus emulation cleaned up before detach');
+  assert.ok(!adapter.dbgAttached.has(61), 'detached after recovery');
+  assert.ok(logs.some((m) => m.includes('op=debugger_recovery')
+    && m.includes('trigger_count=3') && m.includes('discarded=true')
+    && m.includes('frozen=true') && m.includes('lastAccessed=123')), logs.join(';'));
+
+  // Cooldown: immediate retry skips without attach.
+  r = await tabs.recoverRuntime(params('probe-ok'), {});
+  assert.equal(r.skipped, true);
+  assert.equal(adapter.dbg('attach').length, 1, 'cooldown prevents attach storm');
+
+  // Unsupported CDP commands are recorded, recovery continues to
+  // attached reload + second probe.
+  await timers.advance(60_000);
+  adapter.dbgErrors.set('Page.setWebLifecycleState', new Error("'Page.setWebLifecycleState' wasn't found"));
+  adapter.dbgErrors.set('Emulation.setFocusEmulationEnabled', new Error('method not found'));
+  r = await tabs.recoverRuntime(params('probe-bad', 'probe-ok'), {});
+  assert.equal(r.recovered, true);
+  assert.equal(r.reload, true);
+  assert.equal(reloads, 1);
+  assert.ok(r.commands.filter((c) => !c.ok).every((c) => c.unsupported),
+    'unsupported commands recorded as unsupported, not success');
+  assert.equal(r.detach, 'detached');
+  adapter.dbgErrors.clear();
+
+  // DevTools occupying the tab: clear debugger_busy, no reload loop.
+  await timers.advance(60_000);
+  adapter.dbgAttachError = new Error('Another debugger is already attached to the tab');
+  r = await tabs.recoverRuntime(params('probe-ok'), {});
+  assert.equal(r.recovered, false);
+  assert.equal(r.error.code, 'debugger_busy');
+  assert.match(r.error.message, /关闭 DevTools/);
+  assert.equal(r.reload, false);
+  adapter.dbgAttachError = null;
+
+  // Failed recovery detaches and does not loop.
+  await timers.advance(60_000);
+  const attachesBefore = adapter.dbg('attach').length;
+  r = await tabs.recoverRuntime(params('probe-bad'), {});
+  assert.equal(r.recovered, false);
+  assert.equal(r.reload, true);
+  assert.equal(r.detach, 'detached');
+  r = await tabs.recoverRuntime(params('probe-bad'), {});
+  assert.equal(r.skipped, true);
+  assert.equal(adapter.dbg('attach').length, attachesBefore + 1, 'no recovery loop');
+
+  // Concurrent calls single-flight on one attach.
+  await timers.advance(60_000);
+  let releaseProbe;
+  adapter.evalImpl = async () => {
+    await new Promise((resolve) => { releaseProbe = resolve; });
+    return JSON.stringify({ ok: true });
+  };
+  const attaches2 = adapter.dbg('attach').length;
+  const p1 = tabs.recoverRuntime(params('probe-ok'), {});
+  const p2 = tabs.recoverRuntime(params('probe-ok'), {});
+  await flush();
+  assert.equal(adapter.dbg('attach').length, attaches2 + 1, 'one attach for concurrent recovery');
+  releaseProbe();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.recovered, true);
+  assert.equal(r2.recovered, true);
+  assert.equal(r2.coalesced, true);
+  assert.ok(!adapter.dbgAttached.has(61));
+});
+
 
 console.log(`mock-hub: ${passed} test groups passed`);

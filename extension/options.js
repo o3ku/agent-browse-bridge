@@ -2,6 +2,9 @@ import { addressOfHubUrl, hubUrlFromAddress, pairingKeyOfHubUrl } from './src/pr
 import { API_PROBE_KEY, LOG_PANEL_KEY, LOG_STORAGE_KEY, LogBook } from './src/logbook.js';
 
 const addressInput = document.getElementById('address');
+// Runtime manifest version (April 2026-12-25): never hard-code it here,
+// or the options page would lie after an unpacked-extension reload.
+document.getElementById('ext-version').textContent = 'v' + chrome.runtime.getManifest().version;
 const statusBox = document.getElementById('status');
 const errorBox = document.getElementById('error');
 const pairMsg = document.getElementById('pairmsg');

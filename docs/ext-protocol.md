@@ -1,11 +1,11 @@
 # hub ↔ 专用扩展通信协议
 
-> 状态：规格稿（2026-12-23，经 issue #4 评审修订；2026-12-24 升 v2，见变更记录），对应 issue #4。架构与取舍见 [extension-driver.md](extension-driver.md)；本文只定 hub 与扩展之间的**通信合同**：帧格式、握手、方法面、事件面、保活/重连、错误与重试语义。hub 与扩展是两个独立更新的组件（扩展 load-unpacked 手动更新，版本必然错位），协议版本协商是合同的一部分，不是实现细节。
+> 状态：规格稿（2026-12-23，经 issue #4 评审修订；2026-12-25 升 v3，见变更记录），对应 issue #4。架构与取舍见 [extension-driver.md](extension-driver.md)；本文只定 hub 与扩展之间的**通信合同**：帧格式、握手、方法面、事件面、保活/重连、错误与重试语义。hub 与扩展是两个独立更新的组件（扩展 load-unpacked 手动更新，版本必然错位），协议版本协商是合同的一部分，不是实现细节。
 
 ## 0. 已定取舍（不随实现漂移）
 
 - **分发**：不走商店。扩展随 Release zip 分发，load-unpacked 安装；主支持 **Edge + Vivaldi**。manifest 固定 `key`，使扩展 ID 不随解压/安装目录变化——否则换目录重装即换 ID，`storage.local` 里的令牌/地址丢失。
-- **debugger 不长占**：按需 attach + 空闲 5–10 s 超时 detach（扩展侧计时，hub 在 `welcome.policy` 下发策略；空闲定义见 §6）；一次发送流程（snapshot→click→fill）共用一次 attach。`eval` / `navigate` / 事件观察不走 debugger。
+- **debugger 不长占**：按需 attach + 空闲 5–10 s 超时 detach（扩展侧计时，hub 在 `welcome.policy` 下发策略；空闲定义见 §6）；一次发送流程（snapshot→click→fill）共用一次 attach。`eval` / `navigate` / 事件观察不走 debugger；唯一例外是 muse 睡眠最后一级恢复 `recover_runtime`（§4/§6/§8），短暂 attach 后立即 detach，不常驻、不抢焦点。
 - **不做广播式自动发现**：不扫端口、不 mDNS。未配对扩展不自动连接任何地址（2026-12-24 April 定）：用户在 options 页填 hub IP/端口并点「配对/连接」后才发起；已配对后自动连接 + 断线重连（地址存 `chrome.storage.local`）。hub 侧靠连接注册表发现浏览器。
 - **配对（手动发起 + 控制台确认）**：未配对扩展在用户点「配对/连接」后连上并发 `pair_request`（浏览器类型/扩展版本/随机请求 ID，无令牌）；hub 控制台出现待确认卡片（可改节点名，默认 `edge-<机器名>`，显示来源 IP），确认后 hub 生成 `rand_hex(32)` 长期密钥经该连接下发，扩展落盘后回 `pair_ack`、再走 `hello` 自动重连（hub 以 `pair_ack` 为送达判据，无 ack 回滚令牌）。**令牌只对配对时的 scheme://host:port 有效**：options 页改 hub 地址 = 与旧 hub 断开、清除旧配对；向新地址 `pair_request` 需再点「配对/连接」，旧令牌永不发给新地址。**不做** 6 位一次性码，也不再有配对链接粘贴；确认闸门就是安全边界——待确认请求限流（总数/单 IP/每分钟）+ 10 分钟超时，拒绝后扩展长退避不刷卡片。每浏览器一把独立密钥，可单独吊销；吊销后扩展清除令牌、回到待配对。旧配对链接签发的令牌继续可用。
 - **多浏览器 / 单 hub 跨机**：每浏览器一条 WS 连接，浏览器可以在局域网其它机器上（扩展 options 页填能连通 hub 的 IP/端口（局域网/虚拟网卡地址或主机名均可；hub 不猜测/枚举地址，配对身份是扩展持久化 requestId，来源 IP 仅为实际 TCP peer、只作显示与限流，虚拟网卡/NAT 下可变或多机共享），hub 需 `web.host: 0.0.0.0` + 防火墙放行）；hub 按（浏览器, 站点）分配 claim。`@后缀` 是**完整 browserId、原样路由**（配对确认时定的节点名，如 `muse@edge-5`、`muse@c`）；只有裸浏览器产品名（`edge`/`vivaldi`/…，含 `defaultBrowser: edge`）与旧 `name-this-computer` 形式展开为本机 `<产品>-<机器名>`。这样三台机器只跑一个 hub、每台只装扩展（旧 federation/有向远程节点已移除）。
@@ -50,7 +50,7 @@
 ```jsonc
 { "id": "x-0", "ok": true, "result": {
     "hubVersion": "0.3.66",
-    "protoVersion": 2,                // 协商版本 = min(扩展, hub)，hub 只对协商版本 ≥ 引入版本的方法发起调用
+    "protoVersion": 3,                // 协商版本 = min(扩展, hub)，hub 只对协商版本 ≥ 引入版本的方法发起调用
     "pingIntervalMs": 20000,
     "sites": ["muse", "hark"],        // 本浏览器在 hub 配置中承担的站点族名（可为空，见下）
     "claims": [ { "site": "muse", "url": "https://muse.ai/thread/…" } ],
@@ -122,6 +122,7 @@
 | `eval` | `{site, expression}` | `{value}` | 120 s | 视脚本而定，hub 按调用点判定 |
 | `navigate` | `{site, url}` | `{url}`（提交后的 URL） | 30 s | 是 |
 | `reload` | `{site}` | `{url}` | 30 s | 是 |
+| `recover_runtime` | `{site:"muse", reason, triggerCount, probeExpression, probeAfterReloadExpression}` | 结构化恢复结果（见语义细节） | 45 s | 否（单飞+60 s 冷却防风暴，不自动重发） |
 | `snapshot` | `{site, maxItems?: 200, within?: <selector>}` | `{outline}`（AX outline + ref，格式见 §4.1） | 60 s | 是 |
 | `click` | `{site, ref? \| selector?}` | `{via?: "dom"}` | 60 s | **否** |
 | `press` | `{site, ref? \| selector?, key}` | `{}` | 30 s | **否** |
@@ -148,6 +149,7 @@
 - `fill`：focus → `Input.insertText(value)`（多行原样）→ `submit: true` 对焦点元素 dispatch Enter（keyDown 带 `text: "\r"` + keyUp）；`force: true` 跳过可见/可用检查但仍须可编辑，否则 `not_actionable`，且 `force` 同时替换原有内容（focus 后全选 + Backspace 再插入，与 relay/旧驱动一致）。
 - `upload`（本机浏览器，连接来源为 loopback）：按需 attach → `DOM.setFileInputFiles({files, nodeId})`（nodeId 由 selector 解析）；selector 解析不到时先在 MAIN world 点附件按钮（`Attach file`/`Add attachment`）等 800 ms 再查一次（hark 的 input 按需创建），仍无才 `invalid_params`。文件由**浏览器进程**直接读取 hub 所在机器上的本机绝对路径，内容不经扩展、不过 WS（快路径）；大小上限沿用现有 32/64 MiB（单文件/总）。
 - **跨机 upload**（连接来源非 loopback，单 hub + 局域网扩展；**proto v2 方法**，v1 扩展的局域网浏览器 hub 直接报「请升级那台机器上的扩展」，不发请求）：hub 的临时路径在被控机上不存在，扩展也不能写临时文件供 `setFileInputFiles`。hub 先以文件 metadata 判上限（文件数/单文件/总大小，超限不读内容），再异步读文件走 `upload_begin`（声明 `[{name,size,type}]`，`type` 为 hub 按扩展名猜的 MIME，commit 构造 `File` 时带上；≤16 文件、单文件 ≤32 MiB、总 ≤64 MiB）→ `upload_chunk` 顺序分片（384 KiB 原始字节/片，base64 后 ≈512 KiB，守 1 MiB 帧上限；offset 必须等于已收字节，已覆盖分片重发为 no-op，其它乱序 `invalid_params`）→ `upload_commit`。扩展把分片累积在页面 MAIN 世界（`window.__abUpload`，5 分钟过期），commit 时构造 `File` 对象经 `DataTransfer` 赋给 selector 的 input 并派发 `input`/`change` 事件（input 不存在时同样先点附件按钮等 800 ms）；`upload_abort` 清页面累积。清理不靠下一次调用：扩展每分钟 alarm 清扫过期累积、连接断开时本地 abort 全部在途累积、`upload_begin` 失败时本地 abort 刚建的累积。任一步失败 hub 尽力 abort；整笔 upload 仍非幂等（§7）。页面导航会丢累积，commit 回 `invalid_params` 需整笔重来。注：loopback 判定看 TCP 来源——经本机端口转发/SSH 隧道连入的远端扩展会被当本机走路径直传、拿到不存在的本机路径，此拓扑请改填局域网地址直连。
+- `recover_runtime`（**proto v3 方法**，hub 只对协商 v3 连接发送，旧扩展直接得升级提示、不发请求）：muse 睡眠/runtime 拆除的最后一级恢复。触发必须收窄且由 hub 证明：`reason=runtime_never_created_after_reload`（never-created marker 后常规 reload 自愈重试仍 gateway runtime not found）或 `reason=eval_timeout_streak`（连续 ≥3 次 executeScript 本身 timeout，renderer frozen/页面睡眠但 tab.discarded 未报）；普通业务/登录/参数错误永不触发，扩展侧再校验 site=muse 与 reason 枚举。流程：短暂 attach（复用既有 on-demand 基础设施）→ CDP 尝试 `Page.setWebLifecycleState({state:"active"})` 与 `Emulation.setFocusEmulationEnabled({enabled:true})`（不支持时逐条记录 `unsupported` 并继续，不假装成功；不默认 `Page.bringToFront` 抢焦点）→ hub 下发的 muse api ping 探针 → 仍失败则在 attach 状态 reload、重apply 两条 CDP、再探针 → 清理 focus emulation 后尽快 detach（attach 事件 reason=`recovery_done`；恢复前已 attach 的会话留给空闲 detach）。单飞+60 s 冷却；结果结构化返回 `{recovered, stage, attach, commands[], probes[], reload, detach, tab:{discarded,frozen,active,lastAccessed}, error?}`，hub 与扩展都打 `op=debugger_recovery` 结构化日志（触发原因/计数、CDP 结果、reload、probe、detach、tab 睡眠状态）。写操作安全：只有 runtime-not-found 证明原 op 未到达 gateway 时 hub 才在恢复后重试；eval timeout 后写结果未知，恢复成功也不自动重发。DevTools 占用时结果 `error.code=debugger_busy` 并提示关闭 DevTools，不循环 attach。
 - `status`：hub 以连接/attach/tabs 事件维护状态，`status` 只在「诊断」刷新时调用，不随控制台 2 s 轮询。
 - `close_tab` 供控制台「关闭遗留页」用（现 `POST /api/tabs/close`）；只关 muse/hark host 的页，其它 host → `invalid_params`。
 
@@ -175,7 +177,7 @@
 | `page` | `{site, kind}`，`kind ∈ {"transcript"（消息行/指纹变化）, "activity"（活动芯片/状态变化）, "navigated"（文档级导航提交或 SPA 路径变化，SW 对与 `tab navigated` 重叠部分去重）}` | 观察器指纹变化；hub 转发 `bus.page_event(<站点键>, kind)` → SSE / fed-events。只报「变了」，不带页面内容 |
 | `tabs` | `{tabs: [{tabId, url, title, active, lastAccessed, marked}]}` | 候选清单（仅 muse.ai / hark.com 域名）；`marked` = 是否在 `abTabs`。hello 后必发；变化触发只认 `changeInfo.url` / `status === "complete"` / `onCreated` / `onRemoved` / `onActivated`，合并后 500 ms 尾沿发送，内容相同不发 |
 | `tab` | `{site, tabId, change: "closed" \| "navigated", url}` | claim 的 tab 发生**任何**文档级导航（含 hub 发起的 `navigate`/`reload`、用户点链接）→ `navigated`（`url` 必填）；关闭 → `closed`（`url` 为该 tab 最后记录的 URL）；claim 被换页/导航站外/`close`/`close_tab`/`open fresh` 结束 claim 时同样发 `closed`。hub 收到 `navigated` 时同时发 `bus.page_event(<站点键>, "navigated")`。`site` 为族名 |
-| `attach` | `{site, attached: bool, reason?}` | debugger attach/detach 状态变化；`reason ∈ idle_detach \| devtools \| canceled_by_user \| tab_gone \| release`。`site` 为族名 |
+| `attach` | `{site, attached: bool, reason?}` | debugger attach/detach 状态变化；`reason ∈ idle_detach \| devtools \| canceled_by_user \| tab_gone \| release \| recovery_done`。`site` 为族名 |
 
 观察器装在 MAIN 世界（复用 OBSERVER_JS 指纹门控 + 节流，另观察 `aria-label`/`disabled` 属性变化），经 `postMessage`/`CustomEvent` 交给 ISOLATED 世界脚本再 `runtime.sendMessage` 到 SW（MAIN 世界没有 `chrome.runtime`，CDP 的 `addBinding` 传输不能复用）；SW 不在线时丢弃不缓存。SW 对 `page` 事件按 tab 限流合并：200 ms 窗口内首个直发、其余合并为一个尾沿事件（kind 优先级 navigated > transcript > activity），页面脚本伪造 postMessage 洪泛不能钉住 SW/hub；hub 收到 `page` 本就是重读状态的提示，合并无损。
 
@@ -183,7 +185,7 @@ hub → 扩展的事件有 `ping`（§7）与配对决定 `pair_result` / `pair_
 
 ## 6. debugger 挂载策略
 
-- **按需 attach**：只有 `snapshot`、`click`（ref 与 selector 都是）、`press`、`fill`、`upload` 需要；`eval`/`navigate`/`reload`/事件观察永不 attach。
+- **按需 attach**：只有 `snapshot`、`click`（ref 与 selector 都是）、`press`、`fill`、`upload` 需要；`eval`/`navigate`/`reload`/事件观察永不 attach。唯一例外 `recover_runtime`：muse 睡眠最后一级恢复短暂 attach（§4），恢复结束立即 detach，不常驻、不替代日常 eval、不抢焦点，单飞+60 s 冷却。
 - **空闲超时 detach**：空闲 = 该 tab **没有任何请求**（含 eval）持续 `policy.debuggerIdleDetachMs`（初定 8 s，区间 5–10 s）；任何请求重置计时。**扩展侧计时**，hub 只下发策略。一次发送流程内的多次操作（含其间 eval 轮询）共用同一次 attach，不反复闪现提示条。
 - **ref 有效期**：ref 只在**同一次 attach 且未发生导航**期间有效；失效/未知 ref 回 `error.code = "stale_ref"`（扩展不重试；hub 侧沿用「新 outline 重取一次」逻辑）。
 - attach 失败（如用户正用 DevTools 调试该 tab）回 `error.code = "debugger_busy"`，`message` 提示「关闭 DevTools 后重试」，hub 明确报错不重试；`eval` 路径不受影响。**已知限制**：DevTools 开在 claim 页期间 `fill`/`press`/`snapshot` 全失败，send/decide 不可用，安装文档注明（JS 兜底 fill/press 作阶段 3 可选项，muse 是否接受合成 Enter 未经实测）。
@@ -205,10 +207,11 @@ hub → 扩展的事件有 `ping`（§7）与配对决定 `pair_result` / `pair_
 | 机器休眠唤醒 | 最坏约 10 s（退避封顶；同令牌替换旧连接，见 §2.6） |
 | 单次调用时延（本机 SPA，空闲页） | `eval` p50/p95 ≤ 50/150 ms；`snapshot` ≤ 300/1000 ms；`navigate`→commit ≤ 500 ms |
 
-## 8. 睡眠两层
+## 8. 睡眠三层
 
 1. **扩展 service worker 回收**：对策为 §7 的 ping/pong 保活 + alarms 兜底。极端情况（省电模式、系统休眠、浏览器更新）仍可能断，恢复时间见 §7 表格；断开期间 hub 把该浏览器标 offline，`ensure_tab` 等重连，不丢消息。
 2. **被驱动标签页睡眠**（Edge Sleeping Tabs / Vivaldi 标签休眠）：claim 成功即 `autoDiscardable: false`（§3）从源头防丢弃；仍被冻结时观察器停、`page` 事件中断，hub 侧表现为事件静默——**不等于页面无变化**，链式轮询校准保留兜底。对策：hub 60 s 页面心跳（只读 eval，沿用现有 heartbeat）；安装文档建议把 muse.ai/hark.com 加入睡眠例外并 pin 住标签页。页面被 discard 后首次操作触发重载，hub 等 composer 就绪再继续（沿用现有 ensure_ready 语义），表现为第一次操作慢几秒。
+3. **muse 页面内睡眠**（tab 看似正常、JS 可执行，但 gateway runtime 已被拆除，或 renderer frozen 使 executeScript 本身挂住且 tab.discarded 未报）：浏览器 API 看不见这一层，靠页内探针（runtime 全局/visibility/pageAge）与连续 eval timeout 计数判定。恢复阶梯：普通 eval + keepalive retain/prepare → never-created marker 后 hub reload 一次重试 → 仍失败（或连续 ≥3 次 eval timeout）才 `recover_runtime` debugger 兜底（§4）。熔断：muse 轮询 op（activity/probe）timeout 后开断路器（5 s 起翻倍、60 s 封顶）回 stale/unknown，不再每约 2 s 堆积 eval；session 快照探针失败同样指数退避（2→60 s）保留 stale 显示，避免可用状态抖动闪烁。
 
 ## 9. 错误码
 
@@ -253,7 +256,7 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 
 - `protoVersion` 为整数，破坏性变更才 +1；新增可选字段/事件不升版（接收方忽略未知字段）；**新增方法 = 升版**。
 - hub 支持区间 `[max(1, N-1), N]`：兼容旧一版扩展并在控制台提示更新；`welcome.protoVersion` 回显协商版本，hub 只对协商版本 ≥ 引入版本的方法发起调用。扩展遇到更高版 hub 的未知 method 回 `unknown_method`，hub 据此提示升级扩展。
-- 每次升版在本文件末尾追加变更记录，并同步 issue #4。v2（2026-12-24）：新增方法 `upload_begin/chunk/commit/abort` 与事件 `pair_ack`，按「新增方法 = 升版」升版。hub 接受 v1+v2（协商取 min）；hub 只对协商 v2 的非 loopback 连接发 `upload_*`，v1 局域网扩展直接得到可操作的升级提示；新扩展（v2）对旧 hub（v1）会被 `proto_mismatch` 明确拒绝并提示升级 hub。
+- 每次升版在本文件末尾追加变更记录，并同步 issue #4。v3（2026-12-25）：新增方法 `recover_runtime`（muse 睡眠 debugger 兜底），按「新增方法 = 升版」升版。hub 接受 v1+v2+v3（协商取 min）；hub 只对协商 v3 连接发 `recover_runtime`，旧扩展直接得到可操作的升级提示、不发请求；新扩展（v3）对旧 hub 会被 `proto_mismatch` 明确拒绝并提示升级 hub，hub 与扩展须同批更新。
 
 ## 变更记录
 
@@ -261,3 +264,4 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 - v1 修订（2026-12-23，issue #4 评审必修 14 + 建议 15 + nit，协议版本仍为 1）：补 `open`/`close`/`close_tab` 原语；`site` 恒为族名、`page.kind` 枚举；`upload` 传本机路径；`click` selector 也是可信点击；ping 必须回 pong；claim 唯一触发源为 `tabs` 事件、`welcome.claims` 只带最后 URL；同 browserId 同令牌替换；超时为扩展侧上限、eval 120 s；帧上限非对称 1/16 MiB；snapshot 格式 §4.1 + golden 夹具；ref 有效期与 `stale_ref`；错误码映射列与四新码；`abTabs` 标记定义；`navigate` 以 onCommitted 返回。建议项：Origin 校验、令牌绑 browserId、配对码取舍、时延预算、tabs 节流、press/fill 语义与显式 ref|selector、DevTools 已知限制、welcome 回显协商版本、manifest 固定 key、autoDiscardable + restoreWindow、无站点提示、tabs `marked`、非幂等结果未知、status 不轮询、观察器 MAIN→ISOLATED 桥。
 - v1 修订（2026-12-24，自动发现配对，协议版本仍为 1）：删除配对链接粘贴；未配对扩展自动连默认/上次地址发 `pair_request`（浏览器类型/扩展版本/随机请求 ID），hub 控制台待确认卡片（可改节点名默认 `edge-<机器名>`、显示来源 IP）确认后经该连接下发令牌，扩展存储后 hello 重连；待确认限流（8/4/12）+ 10 分钟超时、拒绝长退避；吊销后扩展清令牌回待配对；options 页只剩 IP/端口 + 状态 + 断开/重新配对；旧链接令牌兼容。新增 close 码 4006/4007/4008 与错误码 `pair_rate_limited`。
 - v2（2026-12-24，PR #9 评审）：跨机分块上传四方法 + `pair_ack` 升版（hub 兼容 v1，`upload_*` 只发协商 v2 的局域网连接，旧扩展得升级提示）；令牌绑定配对 scheme://host:port（`pairedHost`），改 hub 地址清配对重新请求；`pair_ack` 为令牌送达判据、无 ack 回滚；配对挂起连接 3×ping 判活；节点名小写化、裸产品名/`-this-computer` 确认时 400；upload 上限先 metadata 判、异步读、MIME 传递、页面累积 alarm 清扫/断开 abort；§10 明示明文 ws 与待确认名额占用等已接受风险。
+- v3（2026-12-25）：新增 `recover_runtime`——muse 睡眠/runtime 拆除最后一级 debugger 恢复（短暂 attach、CDP lifecycle/focus 尝试且不支持逐条记录、探针、attach 内 reload、尽快 detach；触发收窄为 reload 自愈后仍 runtime not found 或连续 ≥3 次 eval timeout；单飞+60 s 冷却；写操作仅在证明未到达 gateway 时重试）。hub 兼容 v1/v2，`recover_runtime` 只发协商 v3。

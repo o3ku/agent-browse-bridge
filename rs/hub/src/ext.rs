@@ -1,5 +1,5 @@
-//! Dedicated-extension driver, hub side — `docs/ext-protocol.md` v2 (issue #4; v1 extensions still
-//! accepted, cross-machine chunked upload and pair_ack are v2, §11).
+//! Dedicated-extension driver, hub side — `docs/ext-protocol.md` v3 (issue #4; v1/v2 extensions
+//! still accepted, recover_runtime debugger sleep fallback is v3, §11).
 //!
 //! The MV3 extension in `extension/` opens one loopback WebSocket per browser to `/api/ext` (same port and
 //! console as everything else; no new listener — the upgrade request is checked for the extension's Origin and
@@ -43,7 +43,7 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
-pub const PROTO_VERSION: u64 = 2;
+pub const PROTO_VERSION: u64 = 3;
 pub const PING_INTERVAL_MS: u64 = 20_000;
 /// One deadline for the whole handshake (upgrade + first frame), protocol §2.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -88,6 +88,7 @@ pub fn ext_cap_ms(method: &str) -> u64 {
         "upload_begin" | "upload_chunk" => 30_000,
         "snapshot" | "click" | "fill" => 60_000,
         "press" | "navigate" | "reload" => 30_000,
+        "recover_runtime" => 45_000,
         "open" => 15_000,
         "prune" => 10_000,
         _ => 5_000,
@@ -1186,6 +1187,12 @@ impl ExtRegistry {
     /// absolute budget; the claim-type methods wait for the first `tabs` inside it.
     pub async fn call(&self, browser: &str, family: &str, method: &str, mut params: Value, deadline: Instant) -> std::result::Result<Value, ExtError> {
         let conn = self.conn(browser).ok_or_else(|| ExtError::not_connected(browser))?;
+        // recover_runtime arrived in proto v3 (§11): never send it to an
+        // older extension and hope; say exactly what to upgrade.
+        if method == "recover_runtime" && conn.proto_version < 3 {
+            return Err(ExtError::new("unknown_method",
+                format!("浏览器 {browser} 的扩展协议为 v{}，debugger 睡眠恢复需要 v3：请升级扩展（重新加载 extension/ 文件夹）", conn.proto_version)));
+        }
         if let Some(o) = params.as_object_mut() { o.insert("site".into(), Value::String(family.to_string())); }
         if matches!(method, "claim" | "open" | "prune" | "close" | "release") { conn.call_after_tabs(method, params, deadline).await }
         else { conn.call(method, params, deadline).await }

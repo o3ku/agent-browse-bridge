@@ -6,6 +6,7 @@
 <style>
   body { font: 14px/1.6 system-ui, sans-serif; margin: 24px; max-width: 560px; color: #1c1e21; }
   h1 { font-size: 18px; }
+  .version { color: #65676b; font-size: 13px; font-weight: 600; margin-left: 6px; }
   label { display: block; margin: 16px 0 4px; font-weight: 600; }
   input { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #c9ccd1; border-radius: 8px; font: inherit; }
   .hint { color: #65676b; font-size: 12px; margin-top: 4px; }
@@ -30,7 +31,7 @@
 </style>
 </head>
 <body>
-<h1>Agent Bridge</h1>
+<h1>Agent Bridge <span id="ext-version" class="version" aria-label="扩展版本"></span></h1>
 <label>hub 地址</label>
 <input id="address" type="text" placeholder="127.0.0.1:3220" autocomplete="off" spellcheck="false" aria-label="hub 地址（主机:端口）">
 <div class="hint">每个扩展只连一个 hub。改地址会断开旧 hub 并清除旧配对，需在新 hub 控制台确认。</div>

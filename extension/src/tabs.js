@@ -19,7 +19,7 @@
 //   debuggerSend(tabId, method, params) -> CDP result (debugger.js)
 
 import { ExtError, SITES, requireSite, siteForUrl } from './protocol.js';
-import { DebuggerSessions } from './debugger.js';
+import { DebuggerSessions, RUNTIME_RECOVERY_REASONS } from './debugger.js';
 
 const TABS_THROTTLE_MS = 500;
 const NAV_SOFT_TIMEOUT_MS = 5_000;
@@ -67,6 +67,7 @@ export class TabManager {
       log: this.log,
       logEvent: this.logEvent,
       timers: this.timers,
+      now: this.now,
     });
   }
 
@@ -960,6 +961,70 @@ export class TabManager {
     return { url: landed || current?.url || tab.url };
   }
 
+  // Debugger sleep fallback (protocol §4 recover_runtime): muse only,
+  // exact hub-proven reasons only. The probe expressions are the hub's
+  // canonical muse api ping; this layer only bounds and parses them.
+  async recoverRuntime(params, context) {
+    const { site, reason, triggerCount, probeExpression, probeAfterReloadExpression } = params || {};
+    if (site !== 'muse' || !RUNTIME_RECOVERY_REASONS.has(reason)
+      || typeof probeExpression !== 'string' || !probeExpression
+      || typeof probeAfterReloadExpression !== 'string' || !probeAfterReloadExpression) {
+      throw new ExtError('invalid_params', 'recover_runtime requires muse, a proven sleep reason and probe expressions');
+    }
+    const tab = await this.requireClaimedTab(site);
+    const tabState = async () => {
+      const t = await this.adapter.getTab(tab.id).catch(() => null);
+      return t ? {
+        discarded: !!t.discarded, frozen: !!t.frozen, active: !!t.active,
+        lastAccessed: t.lastAccessed || 0,
+      } : null;
+    };
+    const probe = async (phase) => {
+      const expression = phase === 'probe_after_reload'
+        ? probeAfterReloadExpression : probeExpression;
+      let timer = null;
+      try {
+        const outcome = await Promise.race([
+          this.adapter.executeScript(tab.id, expression),
+          new Promise((_, reject) => {
+            timer = this.timers.setTimeout(
+              () => reject(new Error('runtime probe timeout after 12000ms')), 12_000);
+          }),
+        ]);
+        let value = outcome?.value;
+        if (typeof value === 'string') {
+          try { value = JSON.parse(value); } catch { /* non-JSON is not ok */ }
+        }
+        return value?.ok === true
+          ? { ok: true }
+          : { ok: false, error: value?.error || 'muse runtime probe not ok' };
+      } catch (e) {
+        return { ok: false, error: e?.message || String(e) };
+      } finally {
+        if (timer != null) this.timers.clearTimeout(timer);
+      }
+    };
+    const reload = async () => {
+      this.debugger.invalidateRefs(tab.id);
+      const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
+      await this.adapter.reloadTab(tab.id);
+      await committed;
+      this.observerInBackground(this.ensureObserver(tab.id, tab.url, { force: true }));
+      const current = await this.adapter.getTab(tab.id).catch(() => null);
+      if (!current || siteForUrl(current.url) !== site) {
+        throw new ExtError('tab_gone', `claimed tab for ${site} is gone after recovery reload`);
+      }
+    };
+    return this.debugger.recoverRuntime(site, tab.id, {
+      reason,
+      triggerCount: Number.isSafeInteger(triggerCount) ? triggerCount : 0,
+      probe,
+      reload,
+      tabState,
+      abandoned: () => !!context?.abandoned,
+    });
+  }
+
   async status() {
     await this.loadState();
     return {
@@ -1031,6 +1096,7 @@ export class TabManager {
       eval: (p, c) => this.eval(p, c),
       navigate: (p, c) => this.navigate(p, c),
       reload: (p) => this.reload(p),
+      recover_runtime: (p, c) => this.recoverRuntime(p, c),
       snapshot: (p) => this.snapshot(p),
       click: (p) => this.click(p),
       press: (p) => this.press(p),
@@ -1052,7 +1118,7 @@ export class TabManager {
     // tab, but after a hub deadline it moves on while the old handler may
     // still be running here — without this queue, hung evals pile up on
     // the page). A request abandoned while queued never runs.
-    const QUEUED = new Set(['eval', 'navigate', 'reload', 'snapshot', 'click', 'press', 'fill',
+    const QUEUED = new Set(['eval', 'navigate', 'reload', 'recover_runtime', 'snapshot', 'click', 'press', 'fill',
       'upload', 'upload_begin', 'upload_chunk', 'upload_commit', 'upload_abort']);
     this.siteQueues = this.siteQueues || new Map();
     const wrapped = {};

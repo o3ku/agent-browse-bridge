@@ -1,7 +1,7 @@
 # 系统测试矩阵
 
 CI 三层：`scripts/check-js.mjs`（语法+版本防漂移）、`extension/test/mock-hub.mjs`
-（扩展协议/状态机，52 组）、`test/console_contract.mjs`（控制台接线契约）、
+（扩展协议/状态机，66 组）、`test/console_contract.mjs`（控制台接线契约）、
 Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-12-24 要求
 覆盖的接口协议与状态变化流程；「缺口」是当前只能实机验证的部分，不假装已覆盖。
 
@@ -38,6 +38,9 @@ Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-
 | 消息归属/并发切换（issue #13 项2：A→B→C→A 最终绑定 A、旧卡拒绝、失败草稿回原会话） | ✅ | Rust concurrent_a_b_c_a + ask 边界/旧卡 + muse validate_decide；console_contract 草稿 | 真机快速连点 |
 | 每站点快照/事件一次消费（issue #13 项3/4：invalidate 只清单站、慢节点不拖状态读、Hub 消费 page 事件无 SSE 亦刷新、并发 poll 合并探针） | ✅ | Rust per_site_current_snapshot_and_hub_event_consumption（探针计数+慢节点 300ms） | 多机实测 P95（项17 基准） |
 | 快照规模 1/5/10 节点（PR #14 移植：热读零探测、单站 invalidate 只重探该站、10 节点含 500ms 慢节点过期读 <150ms 且各恰一次后台刷新）；节点重连清退避 | ✅ | Rust snapshot_scale_* + node_back_online_* | 真实节点数 P95/P99（项17） |
+| muse 睡眠 debugger 兜底（recover_runtime：常规成功不 attach、runtime 拆除+reload 仍失败/连续 eval timeout 才 attach、CDP 不支持降级记录、attach 失败/DevTools 占用明确错误、恢复成功 detach、失败不循环、并发单飞/冷却、写操作 timeout 不重发、轮询熔断+快照指数退避回 stale） | ✅ 行为 | mock-hub debugger recovery 组；Rust muse 触发分类/写安全 + session 退避 + browse 映射 | Vivaldi 实机：CDP lifecycle/focus 是否支持、长 hidden runtime 拆除/冻结 renderer 真恢复、提示条短暂出现 |
+| 站点图标稳定（轮询重渲染复用节点、reported favicon 消失/交替不换 src、失败 src 记忆、可用抖动不闪 grayscale、固定 16×16） | ✅ 行为 | console_contract provider-icon 提取运行 | 真机侧栏多轮轮询观感 |
+| 扩展 options 版本显示（运行时 manifest、禁硬编码） | ✅ | check-js guard；console_contract | 真机重载扩展后标题版本 |
 | 页面跟随（PR #14 移植：hark ask/send/upload/download 不抢页面、muse ask/send 跟随、decide/older 不切页；muse 活动按会话作用域，未知 known=false 不判完成、Main bound 不串话；NavSync pending 按 seq 清） | ✅ 行为 | Rust ask_send_follow_rule_* + adapter NavSync seq 测试；mock-hub muse activity session-scoped（s2/Main 未知、delta 证明 busy、过期 delta 未知） | 非当前会话专项真机（项18）：muse 非当前完成判定、hark 后台 ask 实机 |
 
 原则：能自动化的进 CI；页面 DOM 与真机时序类缺口靠 April 实机反馈，
@@ -57,6 +60,8 @@ op=navigate req=h-42 site=muse ms=318 result=ok via=spa
 op=navigate req=h-43 site=muse ms=1904 result=ok via=full
 op=eval req=h-44 site=muse ms=30012 result=timeout cap=32000
 op=eval req=h-45 site=hark ms=61 result=error code=not_claimed err="…"
+op=muse_eval_circuit site=muse@116.vivaldi muse_op=activity streak=3 breaker_ms=20000 result=open
+op=debugger_recovery site=muse@116.vivaldi muse_op=list reason=eval_timeout_streak trigger_count=3 result=recovered stage=probe_after_reload attach=attached lifecycle=ok focus=unsupported reload=true probe=ok detach=detached discarded=false frozen=true active=false lastAccessed=123 ms=8420
 ```
 
 不记录：消息正文、eval 表达式、token（脱敏：Bearer/token=/长 hex 掩码）。

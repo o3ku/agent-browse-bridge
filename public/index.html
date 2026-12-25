@@ -1211,11 +1211,103 @@
   // Extension-reported tab favicon first (actual site icon; direct
   // favicon.ico fetch fails — hark.com 401s unauthenticated), hub
   // built-in SVG as fallback. Offline grayscale via .provider.off.
-  const provider = (site, off) => { const fam = familyOf(site);
-    const reported = (status?.tabs || []).find((t) => t.site === site && t.favIconUrl)?.favIconUrl;
-    const src = reported || ('/favicon/' + fam + '.svg');
-    return '<span class="provider ' + fam + (off ? ' off' : '') + '" aria-hidden="true">' +
-      '<img src="' + esc(src) + '" alt="" onerror="this.onerror=null;this.src=\'/favicon/' + fam + '.svg\'"></span>'; };
+  // [provider-icon]
+  // The sidebar is rebuilt on status/activity changes, but the icon node
+  // itself is cached and reinserted: recreating <img> on every poll made
+  // it flicker, especially when the reported favIconUrl briefly vanished
+  // (fallback swap) or availability jitter toggled grayscale. Src is
+  // sticky (a different reported icon must persist 4 s before adoption;
+  // a failed src is remembered), and the off/grey state has the same
+  // 4 s hysteresis after its first observation.
+  const PROVIDER_STABLE_MS = 4000;
+  const providerIconState = new Map(); // site -> {reported,candidate,candidateSince,failed:Set,off,pendingOff,pendingSince,timer}
+  const providerNodes = new Map(); // context + site -> detached/reused span
+  function providerState(site) {
+    let s = providerIconState.get(site);
+    if (!s) {
+      s = { reported: '', candidate: '', candidateSince: 0, failed: new Set(),
+        off: null, pendingOff: null, pendingSince: 0, timer: 0 };
+      providerIconState.set(site, s);
+    }
+    return s;
+  }
+  function scheduleProviderRender(site, delay) {
+    const s = providerState(site);
+    if (s.timer) return;
+    s.timer = setTimeout(() => { s.timer = 0; renderTasks(); }, Math.max(0, delay));
+  }
+  function providerSrc(site, now = Date.now()) {
+    const fam = familyOf(site);
+    const fallback = '/favicon/' + fam + '.svg';
+    const s = providerState(site);
+    const reported = (status?.tabs || []).find((t) => t.site === site && t.favIconUrl)?.favIconUrl || '';
+    if (reported && !s.failed.has(reported)) {
+      if (!s.reported) {
+        s.reported = reported; s.candidate = ''; s.candidateSince = 0;
+      } else if (reported === s.reported) {
+        s.candidate = ''; s.candidateSince = 0;
+      } else if (s.candidate !== reported) {
+        s.candidate = reported; s.candidateSince = now;
+        scheduleProviderRender(site, PROVIDER_STABLE_MS);
+      } else if (now - s.candidateSince >= PROVIDER_STABLE_MS) {
+        s.reported = reported; s.candidate = ''; s.candidateSince = 0;
+      }
+    }
+    return s.reported && !s.failed.has(s.reported) ? s.reported : fallback;
+  }
+  function providerOff(site, rawOff, now = Date.now()) {
+    const s = providerState(site);
+    const raw = !!rawOff;
+    if (s.off === null) { s.off = raw; return raw; }
+    if (raw === s.off) { s.pendingOff = null; s.pendingSince = 0; return s.off; }
+    if (s.pendingOff !== raw) {
+      s.pendingOff = raw; s.pendingSince = now;
+      scheduleProviderRender(site, PROVIDER_STABLE_MS);
+      return s.off;
+    }
+    if (now - s.pendingSince >= PROVIDER_STABLE_MS) {
+      s.off = raw; s.pendingOff = null; s.pendingSince = 0;
+    }
+    return s.off;
+  }
+  function providerNode(site, off, context = 'sidebar', now = Date.now()) {
+    const fam = familyOf(site);
+    const fallback = '/favicon/' + fam + '.svg';
+    const key = context + '\n' + site;
+    let node = providerNodes.get(key);
+    if (!node) {
+      node = document.createElement('span');
+      node.setAttribute('aria-hidden', 'true');
+      const img = document.createElement('img');
+      img.alt = ''; img.width = 16; img.height = 16; img.decoding = 'async';
+      img.onerror = () => {
+        const failed = img.dataset.src || '';
+        if (failed === fallback) return; // built-in missing: never loop
+        if (failed && failed !== fallback) providerState(site).failed.add(failed);
+        if (providerState(site).reported === failed) providerState(site).reported = '';
+        img.dataset.src = fallback;
+        if (img.src !== fallback) img.src = fallback;
+      };
+      node.appendChild(img);
+      providerNodes.set(key, node);
+    }
+    node.className = 'provider ' + fam + (providerOff(site, off, now) ? ' off' : '');
+    const img = node.children[0];
+    const src = providerSrc(site, now);
+    if (img.dataset.src !== src) { img.dataset.src = src; img.src = src; }
+    return node;
+  }
+  const provider = (site, off, context = 'sidebar') =>
+    '<span data-provider-slot="' + esc(site) + '" data-provider-context="' + esc(context) +
+    '" data-provider-off="' + (off ? '1' : '0') + '"></span>';
+  function syncProviderIcons(root) {
+    if (!root?.querySelectorAll) return;
+    for (const slot of root.querySelectorAll('[data-provider-slot]')) {
+      slot.replaceWith(providerNode(slot.dataset.providerSlot,
+        slot.dataset.providerOff === '1', slot.dataset.providerContext || 'sidebar'));
+    }
+  }
+  // [/provider-icon]
   // Sidebar order (April 2026-12-25, final): availability first,
   // then muse before hark — available muse, available hark,
   // unavailable muse, unavailable hark. Node name only breaks ties
@@ -1481,7 +1573,7 @@
       button.title = task.name + ' · ' + siteName(site) + ' (' + site + ') · ' + ag.label;
       const dotCls = ag.kind;
       button.innerHTML = '<span class="adot ' + dotCls + '"></span>' +
-        provider(site) +
+        provider(site, false, 'overview') +
         '<b>' + esc(task.name) + '</b><small>' + esc(siteName(site)) + ' · ' + esc(label) + '</small>';
       button.onclick = () => selectTask({ site, name:task.name, id:task.id || '', url:task.url });
       buttons.push(button);
@@ -1492,6 +1584,7 @@
       quick.setAttribute('aria-busy', 'true');
       quick.innerHTML = ['42%','58%','35%','50%'].map((w) => '<div class="skel" aria-hidden="true"><i class="sk-dot"></i><i class="sk-badge"></i><i class="sk-name" style="width:' + w + '"></i><i class="sk-meta"></i></div>').join('');
     } else quick.replaceChildren(Object.assign(document.createElement('div'), { className:'hint', textContent:overviewHint }));
+    syncProviderIcons(quick);
   }
   const errExpanded = new Set(); // sites whose full error is expanded via the i icon
   function renderTasks() {
@@ -1567,6 +1660,7 @@
     }
     if (!siteKeys().length) list.innerHTML = '<div class="list-empty">' + esc(NO_SITES_HINT) + '</div>';
     else if (query && !visibleCount) list.innerHTML = '<div class="list-empty">没有匹配的会话</div>';
+    syncProviderIcons(list);
     renderOverview();
   }
   $('#taskSearch').addEventListener('input', renderTasks);
@@ -2497,11 +2591,12 @@
       list.replaceChildren(...(items.length ? items.map((t, i) => {
         const b = document.createElement('button'); b.type = 'button'; b.className = 'pitem' + (i === sel ? ' sel' : ''); b.dataset.family = familyOf(t.site);
         b.title = t.name + ' · ' + siteName(t.site) + ' (' + t.site + ')';
-        b.innerHTML = provider(t.site) + '<span class="pn">' + esc(t.name) + '</span><span class="ps">' + esc(siteName(t.site)) + '</span>';
+        b.innerHTML = provider(t.site, false, 'palette') + '<span class="pn">' + esc(t.name) + '</span><span class="ps">' + esc(siteName(t.site)) + '</span>';
         b.onmouseenter = () => { if (sel !== i) { sel = i; paint(); } };
         b.onclick = () => { closePalette(); void selectTask({ site: t.site, name: t.name, id: t.id || '', url: t.url }); };
         return b;
       }) : [Object.assign(document.createElement('div'), { className: 'pempty', textContent: '没有匹配的会话' })]));
+      syncProviderIcons(list);
       list.querySelector('.pitem.sel')?.scrollIntoView({ block: 'nearest' });
     };
     input.addEventListener('input', () => { sel = 0; paint(); });

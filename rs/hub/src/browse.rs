@@ -726,6 +726,22 @@ impl Browse {
         self.call("navigate", json!({"tab":tab,"reload":true}), 60_000).await
     }
 
+    /// Last-resort muse sleep recovery in the dedicated extension
+    /// (protocol §4 recover_runtime). Relay/Browse has no equivalent:
+    /// fail clearly instead of sending it a tool it does not know.
+    pub async fn recover_runtime(&self, tab: &str, reason: &str, trigger_count: u64,
+        probe_expression: &str, probe_after_reload_expression: &str) -> Result<Value> {
+        if self.ext().is_none() {
+            return Err(anyhow!(BrowseError::msg("recover_runtime",
+                "unknown_method: debugger 睡眠恢复只在专用扩展驱动可用，请切换到 extension 驱动并升级扩展")));
+        }
+        self.call_prio("recover_runtime", json!({
+            "tab": tab, "reason": reason, "triggerCount": trigger_count,
+            "probeExpression": probe_expression,
+            "probeAfterReloadExpression": probe_after_reload_expression,
+        }), 40_000).await
+    }
+
     /// Relay / extension / browsers state for the console's status card.
     pub async fn status(&self) -> Value {
         if let Some(ext) = self.ext() { return ext.status_json(); }
@@ -881,7 +897,7 @@ fn family_for_url(url: &str) -> Option<&'static str> {
 pub fn error_code(e: &anyhow::Error) -> Option<String> {
     const CODES: &[&str] = &["not_connected", "not_claimed", "tab_gone", "timeout", "disconnected",
         "unauthorized", "duplicate_browser", "proto_mismatch", "unknown_method", "invalid_params",
-        "too_large", "internal", "eval_error", "stale_ref"];
+        "too_large", "internal", "eval_error", "stale_ref", "debugger_busy", "not_actionable"];
     let m = e.downcast_ref::<BrowseError>().map(|b| b.message.clone()).unwrap_or_else(|| e.to_string());
     // Message is `code: …`; a stringified BrowseError is `tool: code: …`.
     m.split(':').map(str::trim).find(|seg| CODES.contains(seg)).map(str::to_string)
@@ -906,6 +922,12 @@ fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static
         "eval" => ("eval", json!({ "expression": s("expression") }), true),
         "navigate" if args.get("reload").and_then(|r| r.as_bool()).unwrap_or(false) => ("reload", json!({}), true),
         "navigate" => ("navigate", json!({ "url": s("url") }), true),
+        "recover_runtime" => ("recover_runtime", json!({
+            "reason": s("reason"),
+            "triggerCount": args.get("triggerCount").cloned().unwrap_or(json!(0)),
+            "probeExpression": s("probeExpression"),
+            "probeAfterReloadExpression": s("probeAfterReloadExpression"),
+        }), false),
         "prune" => ("prune", json!({}), true),
         // Stage 3 (real input): explicit ref | selector, both trusted clicks (protocol §4).
         "snapshot" => ("snapshot", json!({ "maxItems": args.get("maxItems").cloned().unwrap_or(json!(200)), "within": args.get("within") }), true),
@@ -1098,6 +1120,9 @@ mod ext_request_tests {
         assert_eq!(p, json!({ "maxItems": 200, "within": null }));
         let (_, p, _) = ext_request("upload", &json!({"tab":"muse","files":["C:/tmp/a.pdf"],"selector":"input[type=file]"})).unwrap().unwrap();
         assert_eq!(p, json!({ "files": ["C:/tmp/a.pdf"], "selector": "input[type=file]" }));
+        let (m, p, idem) = ext_request("recover_runtime", &json!({"tab":"muse","reason":"eval_timeout_streak","triggerCount":3,"probeExpression":"p","probeAfterReloadExpression":"q"})).unwrap().unwrap();
+        assert_eq!((m, idem), ("recover_runtime", false));
+        assert_eq!(p, json!({"reason":"eval_timeout_streak","triggerCount":3,"probeExpression":"p","probeAfterReloadExpression":"q"}));
         assert!(ext_request("bogus", &json!({})).is_err());
         // Integral-float tab ids and an explicit browser ride close_tab; illegal types error.
         let (m, p, _) = ext_request("tabs", &json!({"action":"close","tab":42.0,"browser":"vivaldi-dell"})).unwrap().unwrap();

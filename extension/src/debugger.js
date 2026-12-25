@@ -14,6 +14,10 @@
 import { ExtError, siteForUrl } from './protocol.js';
 
 export const DEFAULT_IDLE_DETACH_MS = 8_000; // protocol §6: 5-10 s, hub policy overrides
+export const RUNTIME_RECOVERY_REASON = 'runtime_never_created_after_reload';
+export const EVAL_TIMEOUT_RECOVERY_REASON = 'eval_timeout_streak';
+export const RUNTIME_RECOVERY_REASONS = new Set([RUNTIME_RECOVERY_REASON, EVAL_TIMEOUT_RECOVERY_REASON]);
+export const RUNTIME_RECOVERY_COOLDOWN_MS = 60_000;
 
 const REF_RE = /^(e\d+|a\d+|f[0-9a-f]+)$/;
 
@@ -35,7 +39,9 @@ export class DebuggerSessions {
     // attach/detach pair into counted entries.
     this.logEvent = opts.logEvent || null;
     this.timers = opts.timers || { setTimeout: (...a) => globalThis.setTimeout(...a), clearTimeout: (id) => globalThis.clearTimeout(id) };
+    this.now = opts.now || Date.now;
     this.idleDetachMs = DEFAULT_IDLE_DETACH_MS;
+    this.runtimeRecoveries = new Map(); // site -> {promise, startedAt}
     this.sessions = new Map(); // site -> session (attached or attaching)
     this.detaching = new Map(); // tabId -> Set of in-flight self-initiated detaches
     this.attachingTabs = new Map(); // tabId -> Set of in-flight attach promises
@@ -466,6 +472,188 @@ export class DebuggerSessions {
           `debugger 外部 detach ${session.site} tab ${tabId}（${reason}）`);
         this.sendEvent('attach', { site: session.site, attached: false, reason });
       }
+    }
+  }
+
+  // Last-resort muse sleep recovery (protocol §4 recover_runtime).
+  // Daily eval stays unattached. Only the hub may call this, only after
+  // conventional reload self-heal failed (runtime teardown) or repeated
+  // executeScript timeouts prove a hung/frozen renderer. Attach is brief:
+  // lifecycle/focus emulation, probe, reload while attached if needed,
+  // probe again, then detach. No Page.bringToFront / focus steal.
+  async recoverRuntime(site, tabId, opts = {}) {
+    const reason = opts.reason;
+    if (site !== 'muse' || !RUNTIME_RECOVERY_REASONS.has(reason)) {
+      throw new ExtError('invalid_params', 'recover_runtime only allows muse runtime sleep recovery');
+    }
+    const now = this.now();
+    const existing = this.runtimeRecoveries.get(site);
+    if (existing?.promise) {
+      const shared = await existing.promise;
+      return { ...shared, coalesced: true };
+    }
+    if (existing && now - existing.startedAt < RUNTIME_RECOVERY_COOLDOWN_MS) {
+      const skipped = {
+        recovered: false, skipped: true, reason, triggerCount: opts.triggerCount || 0,
+        stage: 'cooldown', attach: 'not_attempted', commands: [], probes: [],
+        reload: false, detach: 'not_needed',
+        error: { code: 'recovery_cooldown', message: 'debugger recovery cooldown' },
+        tab: await opts.tabState?.().catch(() => null),
+      };
+      this.logRecovery(site, tabId, skipped, 0);
+      return skipped;
+    }
+    const entry = { promise: null, startedAt: now };
+    entry.promise = this.recoverRuntimeOnce(site, tabId, opts)
+      .finally(() => { if (this.runtimeRecoveries.get(site) === entry) entry.promise = null; });
+    this.runtimeRecoveries.set(site, entry);
+    return entry.promise;
+  }
+
+  logRecovery(site, tabId, r, ms) {
+    const cmd = (method) => {
+      const hits = (r.commands || []).filter((c) => c.method === method);
+      if (!hits.length) return 'not_attempted';
+      if (hits.some((c) => c.ok)) return 'ok';
+      if (hits.every((c) => c.unsupported)) return 'unsupported';
+      return 'error';
+    };
+    const tab = r.tab || {};
+    const line = `op=debugger_recovery site=${site} tab=${tabId} reason=${r.reason}`
+      + ` trigger_count=${r.triggerCount || 0} result=${r.recovered ? 'recovered' : (r.skipped ? 'skipped' : 'failed')}`
+      + ` stage=${r.stage || ''} attach=${r.attach || ''}`
+      + ` lifecycle=${cmd('Page.setWebLifecycleState')} focus=${cmd('Emulation.setFocusEmulationEnabled')}`
+      + ` reload=${!!r.reload} probe=${(r.probes || []).some((p) => p.ok) ? 'ok' : 'failed'}`
+      + ` detach=${r.detach || ''} discarded=${tab.discarded ?? 'unknown'} frozen=${tab.frozen ?? 'unknown'}`
+      + ` active=${tab.active ?? 'unknown'} lastAccessed=${tab.lastAccessed ?? 'unknown'} ms=${ms}`
+      + (r.error ? ` error_code=${r.error.code || ''}` : '');
+    this.logEvent?.(r.recovered ? 'info' : 'warn', 'debugger', line);
+    this.log(line);
+  }
+
+  async recoveryCommand(session, phase, method, params, commands) {
+    const timeoutMs = 5_000;
+    let timer = null;
+    try {
+      await Promise.race([
+        this.send(session, method, params),
+        new Promise((_, reject) => {
+          timer = this.timers.setTimeout(
+            () => reject(new Error(`${method} timeout after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+      commands.push({ phase, method, ok: true });
+      return true;
+    } catch (e) {
+      const message = e?.message || String(e);
+      const unsupported = /was not found|wasn't found|method not found|not implemented|unsupported|not supported|unknown method|does not exist/i.test(message);
+      commands.push({ phase, method, ok: false, unsupported, error: message });
+      return false;
+    } finally {
+      if (timer != null) this.timers.clearTimeout(timer);
+    }
+  }
+
+  async recoverRuntimeOnce(site, tabId, opts) {
+    const started = this.now();
+    const result = {
+      recovered: false, reason: opts.reason, triggerCount: opts.triggerCount || 0,
+      stage: 'attach', attach: 'not_attempted', commands: [], probes: [],
+      reload: false, detach: 'not_needed', tab: null,
+    };
+    const request = this.beginRequest(site);
+    let session = null;
+    let createdAttach = false;
+    let focusEnabled = false;
+    try {
+      result.tab = await opts.tabState?.().catch(() => null);
+      if (opts.abandoned?.()) {
+        result.skipped = true;
+        result.stage = 'abandoned_before_attach';
+        result.error = { code: 'abandoned', message: 'recovery request abandoned before attach' };
+        return result;
+      }
+      const before = this.sessions.get(site);
+      const alreadyAttached = !!(before?.attached && before.tabId === tabId && !before.closing && !before.dead);
+      try {
+        session = await this.ensureAttached(site, tabId);
+      } catch (e) {
+        const err = e instanceof ExtError ? e : classifyAttachFailure(e);
+        result.attach = 'failed';
+        result.error = { code: err.code || 'internal', message: err.message || String(err) };
+        return result;
+      }
+      createdAttach = !alreadyAttached;
+      result.attach = alreadyAttached ? 'reused' : 'attached';
+
+      const applyWake = async (phase) => {
+        await this.recoveryCommand(session, phase, 'Page.setWebLifecycleState',
+          { state: 'active' }, result.commands);
+        if (await this.recoveryCommand(session, phase, 'Emulation.setFocusEmulationEnabled',
+          { enabled: true }, result.commands)) focusEnabled = true;
+      };
+      const probe = async (phase) => {
+        result.stage = phase;
+        try {
+          const p = await opts.probe(phase);
+          const ok = p?.ok === true;
+          result.probes.push({ phase, ok, ...(p?.error ? { error: String(p.error) } : {}) });
+          return ok;
+        } catch (e) {
+          result.probes.push({ phase, ok: false, error: e?.message || String(e) });
+          return false;
+        }
+      };
+
+      await applyWake('before_probe');
+      if (await probe('probe')) {
+        result.recovered = true;
+        result.stage = 'probe';
+      } else if (!opts.abandoned?.()) {
+        result.stage = 'reload';
+        try {
+          await opts.reload();
+          result.reload = true;
+        } catch (e) {
+          result.error = { code: e?.code || 'reload_failed', message: e?.message || String(e) };
+        }
+        if (result.reload) {
+          // Reload may clear lifecycle/focus emulation; reapply before
+          // probing the rebuilt page. The debugger stays attached.
+          if (this.sessions.get(site) === session && session.attached) {
+            await applyWake('after_reload');
+          }
+          if (await probe('probe_after_reload')) {
+            result.recovered = true;
+            result.stage = 'probe_after_reload';
+            delete result.error;
+          } else if (!result.error) {
+            result.error = { code: 'runtime_not_recovered', message: 'muse runtime still unavailable after debugger recovery' };
+          }
+        }
+      } else {
+        result.stage = 'abandoned_after_attach';
+        result.error = { code: 'abandoned', message: 'recovery request abandoned after attach' };
+      }
+      result.tab = await opts.tabState?.().catch(() => result.tab);
+      return result;
+    } finally {
+      if (session && focusEnabled && this.sessions.get(site) === session && session.attached) {
+        await this.recoveryCommand(session, 'cleanup', 'Emulation.setFocusEmulationEnabled',
+          { enabled: false }, result.commands).catch(() => false);
+      }
+      if (session && createdAttach) {
+        if (this.sessions.get(site) === session && session.attached) {
+          await this.detachSession(session, 'recovery_done').catch(() => {});
+          result.detach = 'detached';
+        } else {
+          result.detach = 'already_detached';
+        }
+      } else if (session) {
+        result.detach = 'left_attached_idle';
+      }
+      this.endRequest(request);
+      this.logRecovery(site, tabId, result, Math.max(0, this.now() - started));
     }
   }
 

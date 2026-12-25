@@ -53,10 +53,23 @@ fn usable_task_url(site: &str, name: &str, url: Option<&str>) -> Option<String> 
 /// Snapshot freshness window for current/activity (the console
 /// polls status every 2 s).
 const SNAPSHOT_TTL: Duration = Duration::from_millis(1500);
-/// After a failed background refresh, wait this long before the
-/// next probe of that site/kind (retry throttle, issue #13 items
-/// 1/2): status polls keep answering the last good value meanwhile.
-const SNAPSHOT_RETRY_THROTTLE: Duration = Duration::from_millis(2000);
+/// After a failed background refresh, wait before the next probe of
+/// that site/kind (retry throttle, issue #13 items 1/2): status polls
+/// keep answering the last good value meanwhile. The wait doubles per
+/// consecutive failure (2 s -> 60 s cap): a fixed 2 s throttle stacked
+/// evals against a frozen muse renderer for minutes (April
+/// 2026-12-25), and the flapping availability flickered the sidebar.
+fn snapshot_retry_throttle(consecutive_failures: u64) -> Duration {
+    let secs = match consecutive_failures {
+        0 | 1 => 2,
+        2 => 5,
+        3 => 10,
+        4 => 20,
+        5 => 40,
+        _ => 60,
+    };
+    Duration::from_secs(secs)
+}
 
 /// One site's last SUCCESSFUL probe value (stale-while-revalidate,
 /// issue #13 items 1/2). `success_at` only ever moves on a
@@ -105,6 +118,8 @@ pub struct Sessions {
     activity_busy: Mutex<HashMap<SiteId, Arc<tokio::sync::Mutex<()>>>>,
     /// "kind:site" -> earliest next probe after a failure.
     retry_after: Mutex<HashMap<String, Instant>>,
+    /// "kind:site" -> consecutive probe failures (backoff exponent).
+    probe_failures: Mutex<HashMap<String, u64>>,
     /// Weak self for background refresh tasks (spawned from &self
     /// reads); set once in with_prevent_sleep.
     self_weak: Mutex<Option<std::sync::Weak<Sessions>>>,
@@ -115,7 +130,7 @@ impl Sessions {
     pub fn new(hub: Arc<Hub>) -> Arc<Self> { Self::with_prevent_sleep(hub, true) }
 
     pub fn with_prevent_sleep(hub: Arc<Hub>, prevent_sleep: bool) -> Arc<Self> {
-        let sessions = Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), open_inflight: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(HashMap::new()), snapshot_gen: Mutex::new(HashMap::new()), current_busy: Mutex::new(HashMap::new()), activity_busy: Mutex::new(HashMap::new()), retry_after: Mutex::new(HashMap::new()), self_weak: Mutex::new(None), prevent_sleep });
+        let sessions = Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), open_inflight: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(HashMap::new()), snapshot_gen: Mutex::new(HashMap::new()), current_busy: Mutex::new(HashMap::new()), activity_busy: Mutex::new(HashMap::new()), retry_after: Mutex::new(HashMap::new()), probe_failures: Mutex::new(HashMap::new()), self_weak: Mutex::new(None), prevent_sleep });
         *sessions.self_weak.lock() = Some(Arc::downgrade(&sessions));
         // Issue #13 item 4: the HUB consumes page events once, here,
         // instead of every SSE client invalidating caches as a side
@@ -277,7 +292,14 @@ impl Sessions {
         if kind == "current" {
             if let Some(s) = self.current_cache.lock().get_mut(site) { s.stale = true; }
         } else if let Some(s) = self.activity_cache.lock().get_mut(site) { s.stale = true; }
-        self.retry_after.lock().insert(Self::retry_key(kind, site), Instant::now() + SNAPSHOT_RETRY_THROTTLE);
+        let failures = {
+            let mut f = self.probe_failures.lock();
+            let n = f.entry(Self::retry_key(kind, site)).or_insert(0);
+            *n += 1;
+            *n
+        };
+        self.retry_after.lock().insert(Self::retry_key(kind, site),
+            Instant::now() + snapshot_retry_throttle(failures));
         if err.is_some_and(|e| crate::browse::error_code(e).as_deref() == Some("not_connected")) {
             self.offline_until.lock().insert(site.to_string(), Instant::now() + Duration::from_secs(60));
         }
@@ -326,6 +348,7 @@ impl Sessions {
                     Snapshot { value: v.clone(), success_at: Instant::now(), stale: !current_gen });
                 if current_gen {
                     self.retry_after.lock().remove(&Self::retry_key("current", site));
+                    self.probe_failures.lock().remove(&Self::retry_key("current", site));
                     self.offline_until.lock().remove(site);
                 }
                 v
@@ -356,6 +379,7 @@ impl Sessions {
                     Snapshot { value: act.clone(), success_at: Instant::now(), stale: !current_gen });
                 if current_gen {
                     self.retry_after.lock().remove(&Self::retry_key("activity", site));
+                    self.probe_failures.lock().remove(&Self::retry_key("activity", site));
                     self.offline_until.lock().remove(site);
                 }
                 act
@@ -440,6 +464,10 @@ impl Sessions {
         let mut retry = self.retry_after.lock();
         retry.remove(&Self::retry_key("current", site));
         retry.remove(&Self::retry_key("activity", site));
+        drop(retry);
+        let mut failures = self.probe_failures.lock();
+        failures.remove(&Self::retry_key("current", site));
+        failures.remove(&Self::retry_key("activity", site));
     }
 
     /// A browser node re-registered (ext on_register): lift its
@@ -1009,7 +1037,21 @@ pub fn strip_status_suffix(name: &str) -> String {
 
 #[cfg(test)]
 mod usable_url_tests {
-    use super::usable_task_url;
+    use super::{snapshot_retry_throttle, usable_task_url};
+    use std::time::Duration;
+    #[test]
+    fn snapshot_probe_backoff_doubles_to_cap() {
+        // Frozen-renderer stacking guard: 2 s fixed throttle piled
+        // evals every status poll; failures now back off to 60 s
+        // while the stale snapshot keeps answering.
+        assert_eq!(snapshot_retry_throttle(1), Duration::from_secs(2));
+        assert_eq!(snapshot_retry_throttle(2), Duration::from_secs(5));
+        assert_eq!(snapshot_retry_throttle(3), Duration::from_secs(10));
+        assert_eq!(snapshot_retry_throttle(4), Duration::from_secs(20));
+        assert_eq!(snapshot_retry_throttle(5), Duration::from_secs(40));
+        assert_eq!(snapshot_retry_throttle(6), Duration::from_secs(60));
+        assert_eq!(snapshot_retry_throttle(99), Duration::from_secs(60));
+    }
     #[test]
     fn empty_or_home_url_is_not_side_chat_identity() {
         // Regression: console tab with persisted url:'' resolved as Main and
