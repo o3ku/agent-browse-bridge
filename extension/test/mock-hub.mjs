@@ -4162,6 +4162,91 @@ await test('muse api script: idle-released runtime woken via INIT, retained, dia
     assert.ok(!out.error.includes('SECRET-VALUE'), 'INIT token value never logged');
     assert.ok(Date.now() - t0 < 2000, 'fails fast instead of burning budget');
   }
+  // April 2026-12-25 21:31: pageAge 7 h hidden, wakeAttempts=247,
+  // early-state key present in globals but value cleared (no
+  // started= in diag) — old `!!g` gate missed it, so no marker, no
+  // hub reload, every list burned 6 s on no-op wakes. Both cleared
+  // shapes (null / undefined) must fail fast with the marker.
+  for (const cleared of [null, undefined]) {
+    const win = {
+      __hatchEarlyGatewayRuntimeState: cleared,
+      __HATCH_GATEWAY_INIT__: { version: 1, gatewayUrl: 'x', authToken: 'SECRET-VALUE' },
+      __abMuseWake: { attempts: 247, at: 0, lastError: '' },
+      dispatchEvent: () => true,
+    };
+    const sandbox = {
+      window: win, location: { href: 'https://muse.ai/' },
+      document: { readyState: 'complete', visibilityState: 'hidden', dispatchEvent: () => true },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      crypto: { randomUUID: () => 'hint-uuid-1' },
+      performance: { now: () => 25408753 },
+      Event: class { constructor(type) { this.type = type; } },
+      setTimeout, clearTimeout,
+    };
+    const t0 = Date.now();
+    const out = JSON.parse(await vm.runInNewContext(
+      code.replace('{{=req}}', JSON.stringify({ op: 'list' })), sandbox));
+    assert.ok(out.error.includes('runtimeState=never-created'), out.error);
+    assert.ok(out.error.includes(`earlyState=${cleared === null ? 'null' : 'undefined'}`), out.error);
+    assert.ok(!out.error.includes('SECRET-VALUE'), 'INIT token value never logged');
+    assert.ok(Date.now() - t0 < 2000, 'cleared early-state fails fast for hub reload');
+  }
+  // Wakeable idle-release must NOT take the reload path: INIT is a
+  // config object but state.start() installs the runtime.
+  {
+    const flags = {};
+    const win = {
+      __hatchEarlyGatewayRuntimeState: { activeRuntime: null, started: true },
+      __HATCH_GATEWAY_INIT__: { version: 1, gatewayUrl: 'x' },
+      dispatchEvent: () => true,
+    };
+    win.__hatchEarlyGatewayRuntimeState.start = () => {
+      win.__hatchEarlyGatewayRuntimeState.activeRuntime = mkRuntime(flags);
+    };
+    const sandbox = {
+      window: win, location: { href: 'https://muse.ai/' },
+      document: { readyState: 'complete', visibilityState: 'hidden', dispatchEvent: () => true },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      crypto: { randomUUID: () => 'hint-uuid-1' },
+      performance: { now: () => 25408753 },
+      Event: class { constructor(type) { this.type = type; } },
+      setTimeout, clearTimeout,
+    };
+    const out = JSON.parse(await vm.runInNewContext(
+      code.replace('{{=req}}', JSON.stringify({ op: 'list' })), sandbox));
+    assert.equal(out.sessions.length, 1, 'state.start wake used, no reload marker');
+  }
+  // Early-state cleared but cached runtime prepare() revives it:
+  // wake must reach the cache even with g=null.
+  {
+    let prepared = false;
+    const win = {
+      __hatchEarlyGatewayRuntimeState: null,
+      __HATCH_GATEWAY_INIT__: { version: 1, gatewayUrl: 'x' },
+      dispatchEvent: () => true,
+    };
+    win.__abMuseRuntime = {
+      getSnapshot: () => (prepared
+        ? { isConnected: true, onEvent: () => {},
+            sendRequest: async () => ({ sessions: [{ session_id: 'main-1', is_primary: true }] }) }
+        : {}),
+      prepare: async () => { prepared = true; },
+      retainForDocument: () => {},
+    };
+    const sandbox = {
+      window: win, location: { href: 'https://muse.ai/' },
+      document: { readyState: 'complete', visibilityState: 'hidden', dispatchEvent: () => true },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      crypto: { randomUUID: () => 'hint-uuid-1' },
+      performance: { now: () => 25408753 },
+      Event: class { constructor(type) { this.type = type; } },
+      setTimeout, clearTimeout,
+    };
+    const out = JSON.parse(await vm.runInNewContext(
+      code.replace('{{=req}}', JSON.stringify({ op: 'list' })), sandbox));
+    assert.equal(prepared, true, 'cached runtime prepared despite g=null');
+    assert.equal(out.sessions.length, 1, 'list succeeds via cached runtime wake');
+  }
 });
 
 await test('observer keepalive: retain muse runtime, INIT-wake when released, stop clears', async () => {
@@ -4186,6 +4271,18 @@ await test('observer keepalive: retain muse runtime, INIT-wake when released, st
   win.__HATCH_GATEWAY_INIT__ = () => { flags.init = (flags.init || 0) + 1; };
   keepalive();
   assert.equal(flags.init, 1, 'INIT called when runtime released');
+  // Early-state global cleared entirely (April 21:31, 7 h hidden):
+  // keepalive falls back to the cached runtime instead of no-oping.
+  win.__hatchEarlyGatewayRuntimeState = null;
+  win.__HATCH_GATEWAY_INIT__ = { version: 1 };
+  win.__abMuseRuntime = {
+    retainForDocument: () => { flags.cachedRetained = (flags.cachedRetained || 0) + 1; },
+    isIdle: () => true,
+    prepare: async () => { flags.cachedPrepared = (flags.cachedPrepared || 0) + 1; },
+  };
+  keepalive();
+  assert.equal(flags.cachedRetained, 1, 'cached runtime retained when early-state cleared');
+  assert.equal(flags.cachedPrepared, 1, 'cached runtime prepared when early-state cleared');
   stop();
   keepalive();
   assert.equal(flags.init, 1, 'stop clears keepalive heartbeat');

@@ -89,7 +89,11 @@
     tapGatewayEvents();
     try {
       const g = window.__hatchEarlyGatewayRuntimeState;
-      const rt = g && typeof g === 'object' ? g.activeRuntime : null;
+      // Cached runtime fallback: the page can clear the early-state
+      // global entirely after long-hidden teardown (April 21:31,
+      // pageAge 7 h); keepalive must still retain/prepare the last
+      // known runtime instead of no-oping on g=null.
+      const rt = (g && typeof g === 'object' && g.activeRuntime) || window.__abMuseRuntime || null;
       if (rt && typeof rt === 'object') {
         if (!rt.__abRetained) {
           rt.__abRetained = true;
@@ -140,7 +144,7 @@
   const tapGatewayEvents = () => {
     try {
       const g = window.__hatchEarlyGatewayRuntimeState;
-      const rt = g && typeof g === 'object' ? g.activeRuntime : null;
+      const rt = (g && typeof g === 'object' && g.activeRuntime) || window.__abMuseRuntime || null;
       if (!rt || typeof rt.getSnapshot !== 'function') return;
       const snap = rt.getSnapshot();
       if (!snap || typeof snap.onEvent !== 'function' || snap.__abObserverTapped) return;

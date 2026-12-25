@@ -593,6 +593,10 @@ mod tests {
         // April 2026-12-25 14:42: INIT config object, activeRuntime
         // undefined, wakeAttempts=27 — reload is the only self-heal.
         assert!(runtime_never_created("muse api list 失败：gateway runtime not found (runtimeState=never-created; activeRuntime=undefined)"));
+        // April 2026-12-25 21:31: pageAge 7 h hidden, early-state
+        // global cleared (earlyState=null), wakeAttempts=247 — api.js
+        // now marks this shape too; hub reload+retry is the heal.
+        assert!(runtime_never_created("muse api list 失败（6.2s）：gateway runtime not found (runtimeState=never-created; activeRuntime=undefined earlyState=null pageAgeMs=25408753 visibility=hidden wakeAttempts=247; hub reload required)"));
         assert!(!runtime_never_created("gateway runtime not found (activeRuntime=null)"));
         assert!(!runtime_never_created("chat.stream timed out"));
     }

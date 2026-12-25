@@ -158,6 +158,11 @@
       ' readyState=' + (typeof document !== 'undefined' ? document.readyState : '?') +
       ' globals=[' + keys.join(',') + ']' +
       ' activeRuntime=' + shapeOf(g ? g.activeRuntime : undefined) +
+      // earlyState shape explicitly: April 2026-12-25 21:31 the key
+      // was present in globals but no started= was printed, i.e. the
+      // state object itself had been cleared (null/undefined) — that
+      // had to be inferred. Print it so the next log is unambiguous.
+      ' earlyState=' + shapeOf(g) +
       ' INIT=' + shapeOf(window.__HATCH_GATEWAY_INIT__);
     if (g && typeof g === 'object') diag += ' started=' + String(g.started);
     // INIT is a config object (contains token fields): keys only,
@@ -199,13 +204,29 @@
       for (const m of ['start', 'prepare', 'retain', 'activate']) {
         if (typeof g[m] === 'function') await attempt('state.' + m + '()', () => g[m]());
       }
-      const rt = g.activeRuntime || window.__abMuseRuntime;
-      if (rt && typeof rt === 'object') {
-        if (typeof rt.prepare === 'function') await attempt('runtime.prepare()', () => rt.prepare());
-        if (typeof rt.retainForDocument === 'function') await attempt('runtime.retainForDocument()', () => rt.retainForDocument());
-        else if (typeof rt.retain === 'function') await attempt('runtime.retain()', () => rt.retain());
-      }
     }
+    // Cached runtime wake must not be nested under the early-state
+    // object: when the page clears that global (21:31 log), the
+    // cached runtime was never even prepare()d.
+    const rt = (g && typeof g === 'object' && g.activeRuntime) || window.__abMuseRuntime;
+    if (rt && typeof rt === 'object') {
+      if (typeof rt.prepare === 'function') await attempt('runtime.prepare()', () => rt.prepare());
+      if (typeof rt.retainForDocument === 'function') await attempt('runtime.retainForDocument()', () => rt.retainForDocument());
+      else if (typeof rt.retain === 'function') await attempt('runtime.retain()', () => rt.retain());
+    }
+  };
+  // Is there any in-page hook wakeRuntime() could actually call?
+  // INIT config object + no state/runtime hooks = wake is a literal
+  // no-op (247 attempts in April's 21:31 log changed nothing).
+  const hasWakeHooks = () => {
+    if (typeof window.__HATCH_GATEWAY_INIT__ === 'function') return true;
+    const g = window.__hatchEarlyGatewayRuntimeState;
+    if (g && typeof g === 'object'
+      && ['start', 'prepare', 'retain', 'activate'].some((m) => typeof g[m] === 'function')) return true;
+    const rt = (g && typeof g === 'object' && g.activeRuntime) || window.__abMuseRuntime;
+    return !!(rt && typeof rt === 'object'
+      && (typeof rt.prepare === 'function' || typeof rt.retainForDocument === 'function'
+        || typeof rt.retain === 'function'));
   };
   // Keep a found runtime alive for this document so the page's idle
   // release does not drop activeRuntime between hub calls.
@@ -247,21 +268,27 @@
   // runtime appears seconds later; poll within the op budget instead
   // of failing the first call. 6 s wait + 6 s call (+ one idempotent
   // retry) stays inside the hub's 15 s list/history budget.
-  // Runtime never created: INIT is a config object (not callable),
-  // activeRuntime stays undefined on a long-loaded page — hydration
-  // evidently never ran (background/discarded-wake load). Polling and
-  // wake hooks cannot fix that; only a reload reboots the app. Fail
-  // fast with a marker so the hub reloads once and retries, instead
-  // of burning the whole budget on no-op wake attempts.
+  // Runtime unrecoverable in this document: INIT is a config object
+  // (not callable) and no wake hook exists, on a long-loaded page.
+  // Two observed shapes: (a) 14:42 activeRuntime undefined, hydration
+  // never ran (background/discarded-wake load); (b) 21:31 pageAge 7 h
+  // hidden, wakeAttempts=247, and the early-state global itself
+  // cleared to null/undefined (key in globals, no started= in diag)
+  // — the page tore the runtime down and left nothing to wake.
+  // (b) missed the old `!!g && activeRuntime===undefined` gate, so
+  // no marker, no hub reload, every list burned 6 s polling no-ops.
+  // Polling/wake cannot fix either; only a reload reboots the app.
+  // Fail fast with the marker so the hub reloads once (60 s
+  // cooldown) and retries. Wakeable idle-release (INIT function or
+  // state/runtime prepare/start hooks) is excluded by hasWakeHooks.
   const neverCreated = () => {
-    const g = window.__hatchEarlyGatewayRuntimeState;
     const init = window.__HATCH_GATEWAY_INIT__;
     let age = 0;
     try { age = performance.now(); } catch { age = 0; }
-    return !!g && g.activeRuntime === undefined
-      && !!init && typeof init === 'object'
+    return !!init && typeof init === 'object'
       && typeof document !== 'undefined' && document.readyState === 'complete'
-      && age > 8000;
+      && age > 8000
+      && !hasWakeHooks();
   };
   let nudged = false;
   const nudgePage = () => {
