@@ -45,6 +45,9 @@ Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-
 | 扩展 options 版本显示（运行时 manifest、禁硬编码） | ✅ | check-js guard；console_contract | 真机重载扩展后标题版本 |
 | 页面跟随（PR #14 移植：hark ask/send/upload/download 不抢页面、muse ask/send 跟随、decide/older 不切页；muse 活动按会话作用域，未知 known=false 不判完成、Main bound 不串话；NavSync pending 按 seq 清） | ✅ 行为 | Rust ask_send_follow_rule_* + adapter NavSync seq 测试；mock-hub muse activity session-scoped（s2/Main 未知、delta 证明 busy、过期 delta 未知） | 非当前会话专项真机（项18）：muse 非当前完成判定、hark 后台 ask 实机 |
 
+| claim 竞态/去重（eval 等 claim ack、主动分配、重复 claim 去重、扩展短等自愈、dispatch eval_op/queue/tab 状态日志） | ✅ 行为 | Rust handshake claim 门控；mock-hub eval-before-claim | 真机 SW 重启时序 |
+| hark 睡眠（startup 真 ping/auth 区分、eval timeout 熔断 stale、≥3 debugger 恢复、读重试/写不重发、recovered 事件传播） | ✅ 行为 | mock-hub startup hark ok/auth/recovered；Rust hark 分类/熔断/写安全 | 真机 hark 长 hidden 恢复 |
+| transcript 新鲜度/顺序/选择卡（事件 tap generation/runtime 替换重订阅、尾 delta trailing、awaiting 1s 轮询+隐藏继续+失败封顶 5s、本地回显保留、fresh 原序胜缓存颠倒/同分钟无时间戳、单选项虚线卡 decide 后快速轮询） | ✅ 行为 | mock-hub observer/muse api；console_contract merge-tx 提取运行 | April 截图场景真机复测 |
 原则：能自动化的进 CI；页面 DOM 与真机时序类缺口靠 April 实机反馈，
 反馈后先补回归用例再修（2026-12-24 起的约定）。
 

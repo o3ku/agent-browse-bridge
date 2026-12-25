@@ -122,11 +122,15 @@
         seen.add(rt); out.push([rt, via]);
       }
     };
+    // Page's CURRENT runtime first: preferring the cached runtime
+    // kept sendRequest/event tap on a replaced generation after
+    // reconnect/idle-release (stale transcript). Cache is fallback
+    // only for when the early-state global was cleared.
+    const g = window.__hatchEarlyGatewayRuntimeState;
+    if (g) push(g.activeRuntime, '__hatchEarlyGatewayRuntimeState.activeRuntime');
     push(window.__abMuseRuntime, 'cached');
     push(window.__abMuseInitResult, '__HATCH_GATEWAY_INIT__() result');
     if (window.__abMuseInitResult) push(window.__abMuseInitResult.activeRuntime, '__HATCH_GATEWAY_INIT__().activeRuntime');
-    const g = window.__hatchEarlyGatewayRuntimeState;
-    if (g) push(g.activeRuntime, '__hatchEarlyGatewayRuntimeState.activeRuntime');
     const init = window.__HATCH_GATEWAY_INIT__;
     if (init && (typeof init === 'object' || typeof init === 'function')) {
       push(init.activeRuntime, '__HATCH_GATEWAY_INIT__.activeRuntime');
@@ -323,8 +327,19 @@
   // Event tap: subscribe once per page, keep a small ring + last delta
   // per session so signature/activity reflect pushes, not just polls.
   const tapEvents = (snap) => {
-    if (window.__abMuseTap || typeof snap.onEvent !== 'function') return;
-    window.__abMuseTap = { ring: [], lastDelta: {}, sessionsAt: 0, approvalsAt: 0, activityAt: 0 };
+    if (!snap || typeof snap.onEvent !== 'function') return;
+    // Snapshot-identity-aware: the gateway runtime/snapshot is
+    // replaced on reconnect/idle-release, and a once-per-page tap
+    // then listens to a dead generation forever (activity/signature
+    // stop moving; April 2026-12-25 stale transcript). Re-subscribe
+    // on the new snapshot, preserving the delta ring.
+    if (window.__abMuseTap && window.__abMuseTap.snap === snap) return;
+    const prev = window.__abMuseTap || {};
+    window.__abMuseTap = {
+      snap, ring: prev.ring || [], lastDelta: prev.lastDelta || {},
+      sessionsAt: prev.sessionsAt || 0, approvalsAt: prev.approvalsAt || 0,
+      activityAt: prev.activityAt || 0,
+    };
     const tap = window.__abMuseTap;
     const on = (name, fn) => { try { snap.onEvent(name, fn); } catch { /* event name may not exist */ } };
     on('delta.presentation', (p) => {
@@ -491,7 +506,10 @@
   // verbatim — clicking sends the option text via chat.stream
   // (decide), exactly what the page's own selector does.
   const optionLabels = (arr) => {
-    if (!Array.isArray(arr) || arr.length < 2 || arr.length > 8) return null;
+    // Single-option quick replies are real choice cards too
+    // (April 2026-12-25 dashed “来一轮性能优化” selector): requiring
+    // >=2 dropped the whole card even when the text synced.
+    if (!Array.isArray(arr) || arr.length < 1 || arr.length > 8) return null;
     const labels = [];
     for (const o of arr) {
       const label = typeof o === 'string' ? o
@@ -610,6 +628,8 @@
         const arr = findArray(r, ['chat_events', 'messages', 'items', 'events', 'history', 'data']);
         if (!arr) throw new Error(`muse api: chat.history shape unrecognised (top keys: ${topKeys(r)})`);
         const messages = [];
+        // Preserve chat_events server order verbatim; never sort by
+        // ts (adjacent same-minute/missing-ts messages invert).
         for (const m of arr) {
           if (!m || typeof m !== 'object') continue;
           const payload = m.payload && typeof m.payload === 'object' ? m.payload : {};

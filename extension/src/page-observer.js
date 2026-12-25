@@ -133,22 +133,52 @@
   // snapshot and post the same page-event kinds, leading-edge
   // throttled by wall clock (no timers). Only the kind crosses.
   let lastEventPost = 0;
-  const postKind = (kind) => {
-    const now = Date.now();
-    if (now - lastEventPost < 250) return;
-    lastEventPost = now;
+  let pendingKind = null;
+  let pendingTimer = 0;
+  const postKindNow = (kind) => {
+    lastEventPost = Date.now();
     if (!state.stopped && window[KEY] === state) {
       window.postMessage({ __abPageEvent: 1, kind }, location.origin);
     }
   };
+  const postKind = (kind) => {
+    const now = Date.now();
+    const wait = 250 - (now - lastEventPost);
+    if (wait <= 0) { postKindNow(kind); return; }
+    // Trailing edge is mandatory: the final delta of a reply often
+    // lands inside the 250 ms window, and dropping it left the hub
+    // transcript stale until an unrelated event/poll (April
+    // 2026-12-25). Transcript outranks activity in the merge.
+    if (!pendingKind || kind === 'transcript') pendingKind = kind;
+    if (!pendingTimer) {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = 0;
+        const k = pendingKind;
+        pendingKind = null;
+        if (k) postKindNow(k);
+      }, wait);
+    }
+  };
+  state.postKind = postKind;
   const tapGatewayEvents = () => {
     try {
       const g = window.__hatchEarlyGatewayRuntimeState;
       const rt = (g && typeof g === 'object' && g.activeRuntime) || window.__abMuseRuntime || null;
       if (!rt || typeof rt.getSnapshot !== 'function') return;
       const snap = rt.getSnapshot();
-      if (!snap || typeof snap.onEvent !== 'function' || snap.__abObserverTapped) return;
-      snap.__abObserverTapped = true;
+      if (!snap || typeof snap.onEvent !== 'function') return;
+      // Generation-aware tap marker (April 2026-12-25, reply in the
+      // muse page but hub transcript stale for minutes): startup /
+      // SW-recycle reinjection replaces this observer, whose old
+      // callbacks are inert (window[KEY] moved on) — but a boolean
+      // __abObserverTapped on the surviving snapshot made the NEW
+      // observer skip subscribing, killing gateway events for the
+      // life of the page. The marker therefore carries the observer
+      // generation; a different generation re-subscribes. A replaced
+      // runtime/snapshot has no marker and is tapped by keepalive.
+      const tapKey = generation || 'observer';
+      if (snap.__abObserverTapped === tapKey) return;
+      snap.__abObserverTapped = tapKey;
       for (const name of ['delta.presentation', 'message.assistant', 'message.user', 'sessions.updated']) {
         try { snap.onEvent(name, () => postKind('transcript')); } catch { /* name may not exist */ }
       }
@@ -217,6 +247,9 @@
     state.stopped = true;
     if (state.timer) clearTimeout(state.timer);
     state.timer = 0;
+    if (pendingTimer) clearTimeout(pendingTimer);
+    pendingTimer = 0;
+    pendingKind = null;
     if (state.keepalive) clearInterval(state.keepalive);
     state.keepalive = 0;
     if (state.obs) state.obs.disconnect();

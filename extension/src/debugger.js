@@ -19,6 +19,7 @@ export const EVAL_TIMEOUT_RECOVERY_REASON = 'eval_timeout_streak';
 export const STARTUP_RECOVERY_REASON = 'startup_health_check';
 export const RUNTIME_RECOVERY_REASONS = new Set([RUNTIME_RECOVERY_REASON, EVAL_TIMEOUT_RECOVERY_REASON, STARTUP_RECOVERY_REASON]);
 export const RUNTIME_RECOVERY_COOLDOWN_MS = 60_000;
+const ATTACH_TIMEOUT_MS = 4_000; // bounded attach (idea: anomalyco/browse, MIT)
 
 const REF_RE = /^(e\d+|a\d+|f[0-9a-f]+)$/;
 
@@ -292,6 +293,7 @@ export class DebuggerSessions {
       dead: false, // external detach landed while attaching
       deadReason: null,
       refs: new Map(), // ref -> backendDOMNodeId, this attach only (§6)
+      pendingSends: new Set(), // detach rejects these at once (browse idea)
       inFlight: 0,
       idleTimer: null,
     };
@@ -301,7 +303,25 @@ export class DebuggerSessions {
     this.bindPendingRequests(session);
     session.attaching = (async () => {
       try {
-        await this.adapter.debuggerAttach(tabId);
+        // Bounded attach: a hung attach IPC must not stall the site
+        // queue; a late-landing attach self-detaches (not owned).
+        let attachTimer = null;
+        const attachP = Promise.resolve().then(() => this.adapter.debuggerAttach(tabId));
+        try {
+          await Promise.race([attachP, new Promise((_, reject) => {
+            attachTimer = this.timers.setTimeout(
+              () => reject(new Error(`debugger attach timeout after ${ATTACH_TIMEOUT_MS}ms`)),
+              ATTACH_TIMEOUT_MS);
+          })]);
+        } catch (e) {
+          attachP.then(() => {
+            const owned = [...this.sessions.values()].some((x) => x !== session && x.tabId === tabId);
+            if (!owned) this.detachTab(tabId).catch(() => {});
+          }, () => {});
+          throw e;
+        } finally {
+          if (attachTimer != null) this.timers.clearTimeout(attachTimer);
+        }
         session.attached = true;
         // DOM/Accessibility domains must be enabled before node ids and
         // the AX tree are reliable; Page for layout metrics (viewport).
@@ -361,7 +381,24 @@ export class DebuggerSessions {
   }
 
   async send(session, method, params) {
-    return this.adapter.debuggerSend(session.tabId, method, params);
+    // Track pending CDP sends so detach (ours or DevTools takeover)
+    // rejects them immediately instead of hanging to method cap.
+    let entry;
+    const detached = new Promise((_, reject) => { entry = { reject }; });
+    session.pendingSends?.add(entry);
+    try {
+      return await Promise.race([
+        this.adapter.debuggerSend(session.tabId, method, params), detached]);
+    } finally {
+      session.pendingSends?.delete(entry);
+    }
+  }
+
+  rejectPendingSends(session, reason) {
+    for (const entry of session.pendingSends || []) {
+      entry.reject(new ExtError('tab_gone', `debugger detached (${reason})`));
+    }
+    session.pendingSends?.clear();
   }
 
   // Single detach path: clear state first (refs die with the attach, §6),
@@ -384,6 +421,7 @@ export class DebuggerSessions {
       session.refs.clear();
       const wasAttached = session.attached;
       session.attached = false;
+      this.rejectPendingSends(session, reason);
       if (!wasAttached) return;
       try {
         await this.detachTab(session.tabId);
@@ -464,6 +502,7 @@ export class DebuggerSessions {
       const wasAttached = session.attached;
       session.dead = true;
       session.deadReason = reason;
+      this.rejectPendingSends(session, reason);
       this.sessions.delete(session.site);
       this.clearIdle(session);
       session.refs.clear();
@@ -476,7 +515,7 @@ export class DebuggerSessions {
     }
   }
 
-  // Last-resort muse sleep recovery (protocol §4 recover_runtime).
+  // Last-resort muse/hark sleep recovery (protocol §4 recover_runtime).
   // Daily eval stays unattached. Only the hub may call this, only after
   // conventional reload self-heal failed (runtime teardown) or repeated
   // executeScript timeouts prove a hung/frozen renderer. Attach is brief:
@@ -484,8 +523,8 @@ export class DebuggerSessions {
   // probe again, then detach. No Page.bringToFront / focus steal.
   async recoverRuntime(site, tabId, opts = {}) {
     const reason = opts.reason;
-    if (site !== 'muse' || !RUNTIME_RECOVERY_REASONS.has(reason)) {
-      throw new ExtError('invalid_params', 'recover_runtime only allows muse runtime sleep recovery');
+    if (!['muse', 'hark'].includes(site) || !RUNTIME_RECOVERY_REASONS.has(reason)) {
+      throw new ExtError('invalid_params', 'recover_runtime only allows muse/hark sleep recovery');
     }
     const now = this.now();
     const existing = this.runtimeRecoveries.get(site);
@@ -629,7 +668,7 @@ export class DebuggerSessions {
             result.stage = 'probe_after_reload';
             delete result.error;
           } else if (!result.error) {
-            result.error = { code: 'runtime_not_recovered', message: 'muse runtime still unavailable after debugger recovery' };
+            result.error = { code: 'runtime_not_recovered', message: 'site still unavailable after debugger recovery' };
           }
         }
       } else {

@@ -880,7 +880,19 @@ export class HubConnection {
     const state = { abandoned: false };
     const context = {
       signal: controller?.signal,
+      diag: {},
       get abandoned() { return state.abandoned; },
+    };
+    const diagSuffix = () => {
+      const d = context.diag || {};
+      const parts = [];
+      if (d.evalOp) parts.push(`eval_op=${d.evalOp}`);
+      if (d.queueWaitMs != null) parts.push(`queue_wait_ms=${d.queueWaitMs}`);
+      if (d.startedAt != null) parts.push(`run_ms=${Math.max(0, this.now() - d.startedAt)}`);
+      else if (d.queueWaitMs == null) parts.push('phase=queued');
+      if (d.discarded != null) parts.push(`discarded=${d.discarded} frozen=${d.frozen} active=${d.active} lastAccessed=${d.lastAccessed}`);
+      if (d.claimWaited) parts.push('claim_waited=true');
+      return parts.length ? ' ' + parts.join(' ') : '';
     };
     await new Promise((resolve) => {
       let settled = false;
@@ -892,7 +904,7 @@ export class HubConnection {
         resolve();
       };
       const timer = this.timers.setTimeout(() => {
-        this.emitLog('error', 'dispatch', `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=timeout cap=${timeoutMs}`);
+        this.emitLog('error', 'dispatch', `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=timeout cap=${timeoutMs}${diagSuffix()}`);
         state.abandoned = true;
         try { controller?.abort(); } catch { /* ignore */ }
         finish({
@@ -906,9 +918,9 @@ export class HubConnection {
         .then(
           (result) => {
             if (!state.abandoned) {
-              if (KEY_METHODS.has(method)) {
+              if (KEY_METHODS.has(method) || (method === 'eval' && this.now() - t0 > 3000)) {
                 const via = result && typeof result === 'object' && result.via ? ` via=${result.via}` : '';
-                this.emitLog('info', 'dispatch', `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=ok${via}`);
+                this.emitLog('info', 'dispatch', `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=ok${via}${diagSuffix()}`);
               }
               finish({ id, ok: true, result: result ?? {} });
             } else {
@@ -922,7 +934,7 @@ export class HubConnection {
             // Routine protocol refusals (not_actionable / stale_ref / ...)
             // are warn; an unexpected internal throw is the error case.
             this.emitLog(e instanceof ExtError ? 'warn' : 'error', 'dispatch',
-              `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=error code=${code} err="${truncateMessage(e?.message || String(e))}"`);
+              `op=${method} req=${id} site=${site} ms=${this.now() - t0} result=error code=${code}${diagSuffix()} err="${truncateMessage(e?.message || String(e))}"`);
             finish({
               id,
               ok: false,

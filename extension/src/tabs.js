@@ -60,6 +60,7 @@ export class TabManager {
     this.observerGeneration = opts.observerGeneration
       || `${EXT_VERSION}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     this.startupHealthCheck = !!opts.startupHealthCheck;
+    this.claimWaitMs = opts.claimWaitMs ?? (this.startupHealthCheck ? 1_500 : 0);
     this.startupChecked = new Set(); // sites checked this SW lifetime
     this.startupChecks = {}; // site -> last {result,reason,ms,...}
     this.pendingStartupReason = null; // install/update/version-change
@@ -266,6 +267,39 @@ export class TabManager {
     }
   }
 
+  // Real hark health: one bounded same-origin status REST call.
+  // Observer injection succeeding in 9 ms proved only that injection
+  // scripts ran; April's hark evals then hung 4-17 s while startup
+  // had reported ok with ping=unknown. Auth failure is distinguished
+  // so a logged-out page never enters debugger/reload loops.
+  async harkPing(tabId, timeoutMs = 2_500) {
+    const expr = `(async () => { try {
+      const r = await fetch('/api/conversations/status', { credentials: 'same-origin' });
+      if (r.status === 401 || r.status === 403) return { ok: false, auth: true, status: r.status };
+      if (!r.ok) return { ok: false, status: r.status, error: 'hark status HTTP ' + r.status };
+      const j = await r.json().catch(() => null);
+      return j && typeof j === 'object'
+        ? { ok: true, status: r.status }
+        : { ok: false, status: r.status, error: 'hark status shape unrecognised' };
+    } catch (e) { return { ok: false, error: String(e && e.message || e) }; } })()`;
+    let timer = null;
+    try {
+      const outcome = await Promise.race([
+        this.adapter.executeScript(tabId, expr),
+        new Promise((_, reject) => {
+          timer = this.timers.setTimeout(
+            () => reject(new Error(`hark startup ping timeout after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+      const v = outcome?.value;
+      return v && typeof v === 'object' ? v : { ok: false, error: 'hark ping shape unrecognised' };
+    } catch (e) {
+      return { ok: false, error: e?.message || String(e) };
+    } finally {
+      if (timer != null) this.timers.clearTimeout(timer);
+    }
+  }
+
   async startupCheck(site, reason) {
     const started = this.now();
     const finish = (result, detail = {}) => {
@@ -281,7 +315,7 @@ export class TabManager {
         'startup',
         `op=startup_check site=${site} result=${result} reason=${reason}`
         + ` ms=${entry.ms} ext=${EXT_VERSION}`
-        + ` discarded=${detail.discarded ?? 'unknown'} frozen=${detail.frozen ?? 'unknown'}`
+        + ` discarded=${detail.discarded ?? 'unknown'} frozen=${detail.frozen ?? 'unknown'} active=${detail.active ?? 'unknown'} lastAccessed=${detail.lastAccessed ?? 'unknown'}`
         + ` inject=${detail.inject ?? 'unknown'} ping=${detail.ping ?? 'unknown'}`
         + ` probe_needs_reload=${entry.probeNeedsReload}`
         + (detail.error ? ` error=${String(detail.error).slice(0, 120)}` : ''));
@@ -292,29 +326,40 @@ export class TabManager {
     if (tabId == null) return finish('no_claim');
     const tab = await this.adapter.getTab(tabId).catch(() => null);
     if (!tab || siteForUrl(tab.url) !== site) return finish('tab_gone');
-    const state = { discarded: !!tab.discarded, frozen: !!tab.frozen };
+    const state = {
+      discarded: !!tab.discarded, frozen: !!tab.frozen,
+      active: !!tab.active, lastAccessed: tab.lastAccessed || 0,
+    };
     // Force re-inject: new generation replaces orphaned bridge/
     // observer/probe from the previous build; adapter verifies
     // generation in both worlds, so inject=false is a real,
     // distinguishable injection failure.
     const inject = await this.ensureObserver(tabId, tab.url, { force: true });
-    if (site !== 'muse') {
-      return finish(inject ? 'ok' : 'inject_failed', { ...state, inject });
-    }
+    const pingOnce = (ms) => site === 'muse'
+      ? this.museRuntimePing(tabId, ms) : this.harkPing(tabId, ms);
     const ping = state.discarded || state.frozen
       ? { ok: false, error: 'tab discarded/frozen' }
-      : await this.museRuntimePing(tabId);
+      : await pingOnce(2_500);
     if (inject && ping.ok) {
       return finish('ok', { ...state, inject, ping: 'ok' });
     }
+    if (ping.auth) {
+      // Logged out / forbidden: debugger wake cannot fix auth and
+      // must not loop attach+reload against a login page.
+      return finish('auth_failed', {
+        ...state, inject, ping: 'auth', error: `hark status HTTP ${ping.status}`,
+      });
+    }
     // Unhealthy: debugger wake + re-inject/ping verify; the shared
     // recovery reloads under attach only if that probe still fails.
+    let lastPing = ping;
     const probe = async () => {
       const t = await this.adapter.getTab(tabId).catch(() => null);
       if (!t || siteForUrl(t.url) !== site) return { ok: false, error: 'tab gone' };
       const reinjected = await this.ensureObserver(tabId, t.url, { force: true });
       if (!reinjected) return { ok: false, error: 'observer injection failed' };
-      return this.museRuntimePing(tabId, 6_000);
+      lastPing = await pingOnce(6_000);
+      return lastPing;
     };
     const reload = async () => {
       this.debugger.invalidateRefs(tabId);
@@ -332,9 +377,10 @@ export class TabManager {
         } : null;
       },
     });
-    return finish(r.recovered ? 'recovered' : 'failed', {
-      ...state, inject, ping: ping.ok ? 'ok' : 'failed',
-      error: r.error?.message || ping.error,
+    return finish(r.recovered ? 'recovered' : (!inject ? 'inject_failed' : 'failed'), {
+      ...state, inject,
+      ping: lastPing.ok ? 'ok' : (lastPing.auth ? 'auth' : 'failed'),
+      error: r.error?.message || lastPing.error || ping.error,
     });
   }
 
@@ -592,15 +638,33 @@ export class TabManager {
     }
   }
 
-  async requireClaimedTab(site) {
+  async requireClaimedTab(site, context = null) {
     requireSite(site);
     await this.loadState();
-    const tabId = this.claims.get(site);
+    let tabId = this.claims.get(site);
+    if (tabId == null && this.claimWaitMs > 0) {
+      // Claim race self-heal (April 2026-12-25 h-1): hub register-time
+      // probes can reach the extension a tick before its claim frame.
+      // Wait briefly for the claim instead of erroring not_claimed;
+      // the hub also gates on claim confirmation now.
+      const deadline = Date.now() + this.claimWaitMs;
+      while (tabId == null && Date.now() < deadline && !context?.abandoned) {
+        await new Promise((r) => setTimeout(r, 25));
+        tabId = this.claims.get(site);
+      }
+      if (context?.diag) context.diag.claimWaited = true;
+    }
     if (tabId == null) throw new ExtError('not_claimed', `no claim for site ${site}`);
     const tab = await this.adapter.getTab(tabId);
     if (!tab || siteForUrl(tab.url) !== site) {
       await this.dropClaim(site, tabId, { detachReason: tab ? 'release' : 'tab_gone' });
       throw new ExtError('tab_gone', `claimed tab for ${site} is gone`);
+    }
+    if (context?.diag) {
+      context.diag.discarded = !!tab.discarded;
+      context.diag.frozen = !!tab.frozen;
+      context.diag.active = !!tab.active;
+      context.diag.lastAccessed = tab.lastAccessed || 0;
     }
     return tab;
   }
@@ -974,7 +1038,11 @@ export class TabManager {
     if (typeof expression !== 'string' || !expression) {
       throw new ExtError('invalid_params', 'eval requires expression');
     }
-    const claimed = await this.requireClaimedTab(site);
+    if (context?.diag) {
+      const m = /"op"\s*:\s*"([a-z_]+)"/.exec(expression);
+      context.diag.evalOp = m ? m[1] : (expression.includes('readyState') ? 'readyState' : 'eval');
+    }
+    const claimed = await this.requireClaimedTab(site, context);
     const wasDiscarded = !!claimed.discarded;
     const tab = await this.wakeIfDiscarded(site, claimed);
     let outcome;
@@ -1040,7 +1108,7 @@ export class TabManager {
     if (typeof url !== 'string' || siteForUrl(url) !== site) {
       throw new ExtError('invalid_params', `navigate url is not a ${site} page`);
     }
-    const tab = await this.requireClaimedTab(site);
+    const tab = await this.requireClaimedTab(site, context);
     this.debugger.invalidateRefs(tab.id);
     // SPA-first: clicking the page's own anchor for the target path lets the
     // site router switch in place (what a sidebar click does) instead of a
@@ -1100,17 +1168,17 @@ export class TabManager {
     return { url: landed || current?.url || tab.url };
   }
 
-  // Debugger sleep fallback (protocol §4 recover_runtime): muse only,
-  // exact hub-proven reasons only. The probe expressions are the hub's
-  // canonical muse api ping; this layer only bounds and parses them.
+  // Debugger sleep fallback (protocol §4 recover_runtime): muse/hark,
+  // exact hub-proven sleep reasons only. The probe expressions are the
+  // hub's canonical site api ping; this layer only bounds and parses.
   async recoverRuntime(params, context) {
     const { site, reason, triggerCount, probeExpression, probeAfterReloadExpression } = params || {};
-    if (site !== 'muse' || !RUNTIME_RECOVERY_REASONS.has(reason)
+    if (!['muse', 'hark'].includes(site) || !RUNTIME_RECOVERY_REASONS.has(reason)
       || typeof probeExpression !== 'string' || !probeExpression
       || typeof probeAfterReloadExpression !== 'string' || !probeAfterReloadExpression) {
-      throw new ExtError('invalid_params', 'recover_runtime requires muse, a proven sleep reason and probe expressions');
+      throw new ExtError('invalid_params', 'recover_runtime requires muse/hark, a proven sleep reason and probe expressions');
     }
-    const tab = await this.requireClaimedTab(site);
+    const tab = await this.requireClaimedTab(site, context);
     const tabState = async () => {
       const t = await this.adapter.getTab(tab.id).catch(() => null);
       return t ? {
@@ -1136,7 +1204,7 @@ export class TabManager {
         }
         return value?.ok === true
           ? { ok: true }
-          : { ok: false, error: value?.error || 'muse runtime probe not ok' };
+          : { ok: false, error: value?.error || 'site runtime probe not ok' };
       } catch (e) {
         return { ok: false, error: e?.message || String(e) };
       } finally {
@@ -1266,7 +1334,13 @@ export class TabManager {
     for (const [method, handler] of Object.entries(raw)) {
       wrapped[method] = async (params, context) => {
         const site = params?.site;
+        const queuedAt = this.now();
         const run = async () => {
+          if (context) {
+            context.diag = context.diag || {};
+            context.diag.queueWaitMs = Math.max(0, this.now() - queuedAt);
+            context.diag.startedAt = this.now();
+          }
           if (context?.abandoned) throw new ExtError('timeout', `${method} abandoned while queued`);
           // Idle detach counts *any* request for the tab, eval included (§6).
           const request = this.debugger.beginRequest(site);

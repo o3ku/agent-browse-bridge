@@ -42,7 +42,21 @@ pub struct HarkAdapter {
     hist_gate: tokio::sync::Mutex<()>,
     /// Last actual history fetch (any conversation): global spacing.
     hist_last_fetch: Mutex<Option<std::time::Instant>>,
+    /// Sleep health (April 2026-12-25 hark evals hung 4-17 s after a
+    /// 9 ms false-healthy startup): timeout streak + poll circuit
+    /// breaker + debugger recovery, mirroring muse.
+    health: Arc<Mutex<HarkHealth>>,
 }
+#[derive(Default)]
+struct HarkHealth {
+    timeout_streak: u64,
+    breaker_until: Option<std::time::Instant>,
+    last_recovery: Option<std::time::Instant>,
+    recovery_running: bool,
+    last_status: Option<Value>,
+}
+const HARK_RECOVERY_THRESHOLD: u64 = 3;
+const HARK_RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 #[derive(Clone)]
 struct HistCache {
     at: std::time::Instant,
@@ -65,6 +79,7 @@ impl HarkAdapter {
             hist_backoff_until: Mutex::new(None),
             hist_gate: tokio::sync::Mutex::new(()),
             hist_last_fetch: Mutex::new(None),
+            health: Arc::new(Mutex::new(HarkHealth::default())),
         })
     }
     fn base(&self) -> Base<'_> { Base { ctx: &self.ctx, family: "hark" } }
@@ -76,6 +91,86 @@ impl HarkAdapter {
     /// errors (which step, how long) instead of a 120 s eval_long.
     async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> { self.api_ms_lane(req, budget_ms, false).await }
     async fn api_ms_lane(&self, req: Value, budget_ms: u64, heartbeat: bool) -> Result<Value> {
+        let op = req["op"].as_str().unwrap_or("?").to_string();
+        if is_hark_poll_op(&op) && self.breaker_open() {
+            return Ok(self.stale_poll_value(&op));
+        }
+        match self.api_once_lane(req.clone(), budget_ms, heartbeat).await {
+            Ok(v) => { self.note_success(&op, &v); Ok(v) }
+            Err(e) => {
+                let msg = e.to_string();
+                if !eval_timeout_error(&msg) {
+                    if page_responded(&msg) { self.note_responded(); }
+                    return Err(e);
+                }
+                let (streak, breaker_ms) = self.note_timeout();
+                (self.ctx.log)(format!(
+                    "op=hark_eval_circuit site={} hark_op={} streak={} breaker_ms={} result=open",
+                    self.ctx.site, op, streak, breaker_ms));
+                if streak >= HARK_RECOVERY_THRESHOLD {
+                    if is_hark_poll_op(&op) {
+                        self.spawn_recovery(streak, &op);
+                        return Ok(self.stale_poll_value(&op));
+                    }
+                    let recovery = run_hark_recovery(
+                        self.ctx.clone(), self.health.clone(), streak, &op).await;
+                    if recovery["recovered"].as_bool() == Some(true) && !is_hark_write_op(&op) {
+                        return match self.api_once_lane(req, budget_ms.max(15_000), heartbeat).await {
+                            Ok(v) => { self.note_success(&op, &v); Ok(v) }
+                            Err(re) => Err(re),
+                        };
+                    }
+                    if recovery["recovered"].as_bool() == Some(true) {
+                        bail!("{e}（debugger 已恢复页面，但写操作结果未知，未自动重发；先看转录确认）");
+                    }
+                    bail!("{e}（debugger 恢复未成功：{}）", recovery_error_text(&recovery));
+                }
+                if is_hark_poll_op(&op) { return Ok(self.stale_poll_value(&op)); }
+                Err(e)
+            }
+        }
+    }
+    fn breaker_open(&self) -> bool {
+        let h = self.health.lock();
+        h.recovery_running || h.breaker_until.is_some_and(|t| std::time::Instant::now() < t)
+    }
+    fn stale_poll_value(&self, op: &str) -> Value {
+        let h = self.health.lock();
+        if op == "ping" {
+            json!({"ok": false, "stale": true})
+        } else {
+            let mut v = h.last_status.clone()
+                .unwrap_or_else(|| json!({"statuses": {}, "unread": []}));
+            v["stale"] = json!(true);
+            v
+        }
+    }
+    fn note_success(&self, op: &str, v: &Value) {
+        let mut h = self.health.lock();
+        h.timeout_streak = 0;
+        h.breaker_until = None;
+        if op == "status" || op == "ping" { h.last_status = Some(v.clone()); }
+    }
+    fn note_responded(&self) {
+        let mut h = self.health.lock();
+        h.timeout_streak = 0;
+        h.breaker_until = None;
+    }
+    fn note_timeout(&self) -> (u64, u64) {
+        let mut h = self.health.lock();
+        h.timeout_streak += 1;
+        let breaker_ms = breaker_ms_for_streak(h.timeout_streak);
+        h.breaker_until = Some(std::time::Instant::now()
+            + std::time::Duration::from_millis(breaker_ms));
+        (h.timeout_streak, breaker_ms)
+    }
+    fn spawn_recovery(&self, streak: u64, op: &str) {
+        let ctx = self.ctx.clone();
+        let health = self.health.clone();
+        let op = op.to_string();
+        tokio::spawn(async move { run_hark_recovery(ctx, health, streak, &op).await; });
+    }
+    async fn api_once_lane(&self, req: Value, budget_ms: u64, heartbeat: bool) -> Result<Value> {
         let op = req["op"].as_str().unwrap_or("?").to_string();
         let js = self.base().page("api", &[("req", req.to_string())])?;
         let t0 = std::time::Instant::now();
@@ -93,6 +188,9 @@ impl HarkAdapter {
         Ok(v)
     }
     async fn api(&self, req: Value) -> Result<Value> { self.api_ms(req, 15_000).await }
+    /// Poll ops fail fast under the breaker instead of stacking
+    /// 15 s evals behind a sleeping page (April h-7/h-15/h-22).
+    async fn api_poll(&self, req: Value) -> Result<Value> { self.api_ms(req, 3_500).await }
     async fn api_long(&self, req: Value) -> Result<Value> { self.api_ms(req, 120_000).await }
     /// Sync the remote page to the bound conversation in the
     /// background (April: hub switching drives the remote session).
@@ -247,7 +345,8 @@ impl SiteAdapter for HarkAdapter {
     }
 
     async fn activity(&self) -> Result<Activity> {
-        let v = self.api(json!({"op": "status"})).await?;
+        let v = self.api_poll(json!({"op": "status"})).await?;
+        if v["stale"].as_bool() == Some(true) { bail!("hark activity stale (eval circuit breaker open)"); }
         let id = self.current.lock().as_ref().map(|t| t.id.clone());
         // Known only when the status map actually carries the bound
         // conversation: a missing entry is unknown, not idle (a
@@ -271,7 +370,11 @@ impl SiteAdapter for HarkAdapter {
     /// Lightweight: one status REST call in-page (also proves the
     /// hark session is still logged in), low eval lane.
     async fn heartbeat(&self) -> Result<Value> {
-        self.api_ms_lane(json!({"op": "ping"}), 5_000, true).await
+        match self.api_ms_lane(json!({"op": "ping"}), 3_500, true).await {
+            Ok(v) if v["stale"].as_bool() == Some(true) =>
+                bail!("hark heartbeat stale (eval circuit breaker open)"),
+            other => other,
+        }
     }
 
     /// The conversation the remote page itself shows (sidebar ring),
@@ -296,7 +399,8 @@ impl SiteAdapter for HarkAdapter {
     /// open stacked four of those (~4 s, April's log).
     async fn probe(&self) -> Result<Probe> {
         let bound = self.current.lock().clone();
-        let v = self.api(json!({"op": "status"})).await?;
+        let v = self.api_poll(json!({"op": "status"})).await?;
+        if v["stale"].as_bool() == Some(true) { bail!("hark probe stale (eval circuit breaker open)"); }
         let id = bound.as_ref().map(|t| t.id.clone());
         let status = id.as_ref().and_then(|i| v["statuses"][i].as_str());
         let busy = status.is_some_and(|s| !s.is_empty() && s != "idle");
@@ -535,6 +639,106 @@ impl SiteAdapter for HarkAdapter {
     }
 }
 
+fn is_hark_poll_op(op: &str) -> bool { matches!(op, "status" | "ping") }
+fn is_hark_write_op(op: &str) -> bool {
+    matches!(op, "send" | "create" | "rename" | "archive" | "delete" | "upload")
+}
+fn eval_timeout_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("queued:") || m.contains("page not contacted") { return false; }
+    m.contains("timeout: timed out") || m.contains("timed out after")
+        || m.contains("eval abandoned by hub deadline")
+}
+fn page_responded(msg: &str) -> bool {
+    msg.starts_with("hark api ") && !msg.contains("预算")
+}
+fn breaker_ms_for_streak(streak: u64) -> u64 {
+    match streak { 0 | 1 => 2_000, 2 => 5_000, 3 => 20_000, 4 => 40_000, _ => 60_000 }
+}
+fn recovery_error_text(v: &Value) -> String {
+    format!("{}: {}", v["error"]["code"].as_str().unwrap_or("unknown"),
+        v["error"]["message"].as_str().unwrap_or("no detail"))
+}
+fn command_outcome(v: &Value, method: &str) -> &'static str {
+    let cmds: Vec<&Value> = v["commands"].as_array()
+        .map(|a| a.iter().filter(|c| c["method"].as_str() == Some(method)).collect())
+        .unwrap_or_default();
+    if cmds.is_empty() { return "not_attempted"; }
+    if cmds.iter().any(|c| c["ok"].as_bool() == Some(true)) { return "ok"; }
+    if cmds.iter().all(|c| c["unsupported"].as_bool() == Some(true)) { return "unsupported"; }
+    "error"
+}
+/// One hark debugger recovery attempt: single-flight + 60 s cooldown,
+/// brief lifecycle/focus attach, status-ping probe, reload under
+/// attach only if needed, detach. Publishes recovered/recovery_failed
+/// so Sessions/console refresh availability (never faked).
+async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>,
+    trigger_count: u64, op: &str) -> Value {
+    {
+        let mut h = health.lock();
+        let now = std::time::Instant::now();
+        if h.recovery_running {
+            return json!({"recovered": false, "skipped": true, "stage": "already_running",
+                "error": {"code": "recovery_running", "message": "debugger recovery already running"}});
+        }
+        if h.last_recovery.is_some_and(|t| now.duration_since(t) < HARK_RECOVERY_COOLDOWN) {
+            return json!({"recovered": false, "skipped": true, "stage": "cooldown",
+                "error": {"code": "recovery_cooldown", "message": "debugger recovery cooldown"}});
+        }
+        h.recovery_running = true;
+        h.last_recovery = Some(now);
+        h.breaker_until = Some(now + std::time::Duration::from_secs(45));
+    }
+    let t0 = std::time::Instant::now();
+    let probe = ctx.pages.render_with("hark/api",
+        &[("req", json!({"op": "ping"}).to_string())]).unwrap_or_default();
+    let result = ctx.browse.recover_runtime(
+        &ctx.tab_id, "eval_timeout_streak", trigger_count, &probe, &probe).await;
+    let v = match result {
+        Ok(v) => v,
+        Err(e) => json!({"recovered": false, "stage": "request", "attach": "failed",
+            "commands": [], "probes": [], "reload": false, "detach": "not_needed",
+            "error": {"code": crate::browse::error_code(&e).unwrap_or_else(|| "internal".into()),
+                      "message": e.to_string()}}),
+    };
+    let recovered = v["recovered"].as_bool() == Some(true);
+    {
+        let mut h = health.lock();
+        h.recovery_running = false;
+        if recovered {
+            h.timeout_streak = 0;
+            h.breaker_until = None;
+        } else if let Some(last) = h.last_recovery {
+            h.breaker_until = Some(last + HARK_RECOVERY_COOLDOWN);
+        }
+    }
+    if let Some(bus) = &ctx.bus {
+        bus.page_event(&ctx.site,
+            if recovered { "recovered" } else { "recovery_failed" }, None);
+    }
+    let tab = &v["tab"];
+    let field = |k: &str| match &tab[k] {
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => "unknown".to_string(),
+    };
+    (ctx.log)(format!(
+        "op=debugger_recovery site={} hark_op={} reason=eval_timeout_streak trigger_count={} result={} stage={} attach={} lifecycle={} focus={} reload={} probe={} detach={} discarded={} frozen={} active={} lastAccessed={} ms={}{}",
+        ctx.site, op, trigger_count,
+        if recovered { "recovered" } else if v["skipped"].as_bool() == Some(true) { "skipped" } else { "failed" },
+        v["stage"].as_str().unwrap_or(""), v["attach"].as_str().unwrap_or(""),
+        command_outcome(&v, "Page.setWebLifecycleState"),
+        command_outcome(&v, "Emulation.setFocusEmulationEnabled"),
+        v["reload"].as_bool().unwrap_or(false),
+        if v["probes"].as_array().is_some_and(|a| a.iter().any(|p| p["ok"].as_bool() == Some(true))) { "ok" } else { "failed" },
+        v["detach"].as_str().unwrap_or(""),
+        field("discarded"), field("frozen"), field("active"), field("lastAccessed"),
+        t0.elapsed().as_millis(),
+        v["error"]["code"].as_str().map(|c| format!(" error_code={c}")).unwrap_or_default(),
+    ));
+    v
+}
+
 fn mime_for(name: &str) -> &'static str {
     match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
         "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif",
@@ -625,6 +829,22 @@ mod tests {
         assert_eq!(fetches, 2, "one 429 + one retry, everything else cache");
         // Backoff + wait + retry fits the console 25 s open budget.
         assert!(HIST_BACKOFF_MS < 25_000);
+    }
+    #[test]
+    fn sleep_timeout_classification_breaker_and_write_safety() {
+        // April h-7/h-15/h-22: hung evals count; queued/page-not-
+        // contacted and page-responded errors do not.
+        assert!(eval_timeout_error("hark api list 失败（15.0s，预算 15s）：timeout: timed out after 15000 ms"));
+        assert!(eval_timeout_error("eval abandoned by hub deadline"));
+        assert!(!eval_timeout_error("queued: claim not confirmed; page not contacted"));
+        assert!(!eval_timeout_error("hark api list 失败（0.4s）：HTTP 401"));
+        assert!(page_responded("hark api list 失败（0.4s）：HTTP 401"));
+        assert_eq!([1, 2, 3, 4, 9].map(breaker_ms_for_streak),
+            [2_000, 5_000, 20_000, 40_000, 60_000]);
+        assert!(is_hark_poll_op("ping") && is_hark_poll_op("status"));
+        assert!(is_hark_write_op("send") && is_hark_write_op("delete"));
+        assert!(!is_hark_write_op("history") && !is_hark_write_op("list"),
+            "reads may retry after recovery; writes never auto-resend");
     }
     #[test]
     fn status_signature_moves_on_busy_and_unread() {

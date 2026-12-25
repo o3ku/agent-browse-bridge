@@ -39,7 +39,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -236,6 +236,15 @@ pub struct Conn {
     pub tabs: Arc<Mutex<Vec<Value>>>,
     pub claims: Arc<Mutex<HashMap<String, String>>>,
     pub claim_tab: Arc<Mutex<HashMap<String, i64>>>,
+    /// Extension-acknowledged claims (family -> tabId). claim_tab is
+    /// optimistic allocation intent; page methods gate on THIS, so a
+    /// register-time probe can never eval before the claim lands
+    /// (April 2026-12-25 h-1 not_claimed).
+    claim_confirmed: Arc<Mutex<HashMap<String, i64>>>,
+    /// In-flight claim allocation (family -> (tabId,url)): repeated
+    /// tabs events / reallocate must not emit duplicate claim frames.
+    claim_inflight: Arc<Mutex<HashMap<String, (i64, String)>>>,
+    claim_notify: Arc<Notify>,
     pub attached: Arc<Mutex<Vec<String>>>,
     tabs_seen: Arc<Mutex<bool>>,
     last_rx: Arc<Mutex<Instant>>,
@@ -290,6 +299,17 @@ impl Conn {
                 Err(ExtError::new("timeout", format!("timed out after {budget_ms} ms waiting for page ({method})")))
             }
         }
+    }
+    fn mark_claim_confirmed(&self, family: &str, tab_id: i64) {
+        self.claim_confirmed.lock().insert(family.to_string(), tab_id);
+        self.claim_tab.lock().insert(family.to_string(), tab_id);
+        self.claim_inflight.lock().remove(family);
+        self.claim_notify.notify_waiters();
+    }
+    fn clear_claim_state(&self, family: &str) {
+        self.claim_confirmed.lock().remove(family);
+        self.claim_inflight.lock().remove(family);
+        self.claim_notify.notify_waiters();
     }
     /// Requests that depend on the candidate list wait for the first `tabs` event (§2), within the deadline.
     pub async fn call_after_tabs(&self, method: &str, params: Value, deadline: Instant) -> std::result::Result<Value, ExtError> {
@@ -397,13 +417,14 @@ pub struct ExtRegistry {
     /// init() ran once: later inits (config PUT) must not overwrite live
     /// tokens/provenance with the file's possibly-stale copy.
     initialized: Mutex<bool>,
+    self_weak: Mutex<Option<std::sync::Weak<Self>>>,
     /// How long pair_session waits for the extension's `pair_ack` after `pair_result` (§2.1). Tests shrink it.
     pub pair_ack_timeout: Mutex<Duration>,
 }
 
 impl ExtRegistry {
     pub fn new(log: Arc<dyn Fn(String) + Send + Sync>, bus: Option<Arc<Bus>>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             log, bus, on_call: None,
             tokens: Mutex::new(Vec::new()), auto_tabs: Mutex::new(Vec::new()), auto_driver: Mutex::new(false),
             config_driver: Mutex::new(None), cfg_path: Mutex::new(None), port: Mutex::new(3220), driver: Mutex::new("browse".into()),
@@ -413,6 +434,7 @@ impl ExtRegistry {
             pending_pairs: Mutex::new(Vec::new()), pair_attempts: Mutex::new(HashMap::new()), pair_ttl: Mutex::new(PAIR_TTL), pair_ack_timeout: Mutex::new(Duration::from_secs(8)),
             local_browsers: Mutex::new(Vec::new()), claim_retry: Mutex::new(HashMap::new()), log_limiter: LogLimiter::default(),
             on_register: Mutex::new(None), on_claim: Mutex::new(None), on_sites_changed: Mutex::new(None), initialized: Mutex::new(false),
+            self_weak: Mutex::new(Some(weak.clone())),
         })
     }
 
@@ -1201,9 +1223,34 @@ impl ExtRegistry {
             return Err(ExtError::new("unknown_method",
                 format!("浏览器 {browser} 的扩展协议为 v{}，debugger 睡眠恢复需要 v3：请升级扩展（重新加载 extension/ 文件夹）", conn.proto_version)));
         }
+        // Hark sleep recovery expanded recover_runtime in ext 0.4.37;
+        // older extensions reject hark explicitly, so say upgrade
+        // instead of sending a request they will refuse.
+        if method == "recover_runtime" && family == "hark"
+            && crate::update::cmp_version(&conn.ext_version, "0.4.37") == std::cmp::Ordering::Less {
+            return Err(ExtError::new("unknown_method",
+                format!("浏览器 {browser} 的扩展 {} 不支持 hark 睡眠恢复（需要 0.4.37+）：请升级扩展（重新加载 extension/ 文件夹）", conn.ext_version)));
+        }
         if let Some(o) = params.as_object_mut() { o.insert("site".into(), Value::String(family.to_string())); }
-        if matches!(method, "claim" | "open" | "prune" | "close" | "release") { conn.call_after_tabs(method, params, deadline).await }
-        else { conn.call(method, params, deadline).await }
+        if matches!(method, "claim" | "open" | "prune" | "close" | "release") {
+            let r = conn.call_after_tabs(method, params.clone(), deadline).await;
+            if r.is_ok() {
+                match method {
+                    "claim" => if let Some(id) = tab_id_of(params.get("tabId")) { conn.mark_claim_confirmed(family, id); },
+                    "open" => if let Some(id) = r.as_ref().ok().and_then(|v| tab_id_of(v.get("tabId"))) { conn.mark_claim_confirmed(family, id); },
+                    "close" | "release" => conn.clear_claim_state(family),
+                    _ => {}
+                }
+            }
+            return r;
+        }
+        // Page methods gate on an extension-acknowledged claim.
+        if matches!(method, "eval" | "navigate" | "reload" | "recover_runtime" | "snapshot"
+            | "click" | "press" | "fill" | "upload" | "upload_begin" | "upload_chunk"
+            | "upload_commit" | "upload_abort") {
+            self.wait_claim(&conn, family, deadline).await?;
+        }
+        conn.call(method, params, deadline).await
     }
     /// `close_tab {tabId}` is addressed by tab, not by site: route to whichever browser lists it.
     pub async fn call_on_tab(&self, tab_id: i64, method: &str, params: Value, deadline: Instant) -> std::result::Result<Value, ExtError> {
@@ -1279,6 +1326,38 @@ impl ExtRegistry {
     /// nothing changed), or `open` the site's home when there is no candidate. Bookkeeping is optimistic and
     /// rolled back if the extension refuses; failures retry with backoff (1s..30s) instead of waiting for a
     /// tabs event that may never come, and the log line is rate-limited.
+    /// Wait (within the caller's deadline) for the extension to
+    /// acknowledge a claim for `family`, triggering allocation once
+    /// tabs are known. On expiry the request is NOT sent: queued
+    /// timeout, page not contacted — never a not_claimed eval.
+    async fn wait_claim(&self, conn: &Arc<Conn>, family: &str, deadline: Instant)
+        -> std::result::Result<(), ExtError> {
+        loop {
+            if conn.claim_confirmed.lock().contains_key(family) { return Ok(()); }
+            // Trigger allocation ourselves when tabs are known but no
+            // claim is in flight (register probe raced the tabs event,
+            // or claim tab closed): waiting alone would burn the whole
+            // deadline with nobody allocating.
+            let needs_alloc = *conn.tabs_seen.lock()
+                && !conn.claim_inflight.lock().contains_key(family);
+            if needs_alloc {
+                if let Some(reg) = self.self_weak.lock().clone().and_then(|w| w.upgrade()) {
+                    reg.allocate_claims(conn);
+                }
+            }
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                let mut e = ExtError::new("timeout",
+                    format!("queued: claim for {family} not confirmed before deadline; page not contacted"));
+                e.queued = true;
+                return Err(e);
+            }
+            let notified = conn.claim_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = tokio::time::timeout(remain.min(Duration::from_millis(250)), notified).await;
+        }
+    }
     fn allocate_claims(self: &Arc<Self>, conn: &Arc<Conn>) {
         // Only the extension driver allocates: with `driver: browse` a stray
         // paired extension connecting must not claim/open tabs behind the relay.
@@ -1298,8 +1377,11 @@ impl ExtRegistry {
                 Some(t) => {
                     let Some(tab_id) = tab_id_of(t.get("tabId")).filter(|id| *id > 0) else { continue };
                     let url = t.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let unchanged = conn.claim_tab.lock().get(&b.family) == Some(&tab_id) && current.as_deref() == Some(url.as_str());
+                    let unchanged = conn.claim_confirmed.lock().get(&b.family) == Some(&tab_id)
+                        && current.as_deref() == Some(url.as_str());
                     if unchanged { continue; }
+                    if conn.claim_inflight.lock().get(&b.family) == Some(&(tab_id, url.clone())) { continue; }
+                    conn.claim_inflight.lock().insert(b.family.clone(), (tab_id, url.clone()));
                     conn.claims.lock().insert(b.family.clone(), url.clone());
                     conn.claim_tab.lock().insert(b.family.clone(), tab_id);
                     self.last_urls.lock().entry(conn.browser_id.to_string()).or_default().insert(b.family.clone(), url);
@@ -1340,13 +1422,21 @@ impl ExtRegistry {
     fn claim_done(self: &Arc<Self>, conn: &Arc<Conn>, family: &str, method: &'static str, tab_id: Option<i64>, r: std::result::Result<Value, ExtError>) {
         let key = format!("{}:{family}", conn.browser_id);
         match r {
-            Ok(_) => {
+            Ok(v) => {
                 self.claim_retry.lock().remove(&key);
+                if let Some(id) = tab_id.or_else(|| tab_id_of(v.get("tabId"))) {
+                    conn.mark_claim_confirmed(family, id);
+                } else {
+                    conn.claim_inflight.lock().remove(family);
+                    conn.claim_notify.notify_waiters();
+                }
                 if let Some(cb) = self.on_claim.lock().clone() {
                     cb(conn.browser_id.to_string(), family.to_string());
                 }
             }
             Err(e) => {
+                conn.claim_inflight.lock().remove(family);
+                conn.claim_notify.notify_waiters();
                 rollback_claim(conn, family, tab_id, &self.status_cache);
                 if e.code == "not_connected" { return; }
                 let attempts = {
@@ -1376,7 +1466,11 @@ impl ExtRegistry {
     pub async fn reallocate(self: &Arc<Self>, browser: &str, deadline: Instant) {
         let Some(c) = self.conn(browser) else { return };
         if !c.wait_tabs_seen(deadline.min(Instant::now() + Duration::from_secs(2))).await { return; }
-        c.claim_tab.lock().clear();
+        // Force one re-claim per family without duplicating an
+        // in-flight claim: confirmed is cleared (allocate re-issues),
+        // claim_tab/inflight stay for dedupe.
+        c.claim_confirmed.lock().clear();
+        c.claim_notify.notify_waiters();
         // A manual reallocate overrides failure backoff for this browser.
         self.claim_retry.lock().retain(|k, _| !k.starts_with(&format!("{browser}:")));
         self.allocate_claims(&c);
@@ -1396,6 +1490,8 @@ impl ExtRegistry {
                 *conn.tabs.lock() = params.get("tabs").and_then(|t| t.as_array()).cloned().unwrap_or_default();
                 let live: Vec<i64> = conn.tabs.lock().iter().filter_map(|t| tab_id_of(t.get("tabId"))).collect();
                 conn.claim_tab.lock().retain(|_, id| live.contains(id));
+                conn.claim_confirmed.lock().retain(|_, id| live.contains(id));
+                conn.claim_inflight.lock().retain(|_, (id, _)| live.contains(id));
                 self.allocate_claims(conn);
                 *conn.tabs_seen.lock() = true;
             }
@@ -1410,6 +1506,7 @@ impl ExtRegistry {
                     } else {
                         conn.claims.lock().remove(family);
                         conn.claim_tab.lock().remove(family);
+                        conn.clear_claim_state(family);
                     }
                 } else if change == "activated" {
                     // User manually focused another tab of this site: take it
@@ -1417,7 +1514,10 @@ impl ExtRegistry {
                     // over last-url/marked priority in allocate_claims).
                     let tab_id = tab_id_of(params.get("tabId")).filter(|id| *id > 0);
                     if let Some(tab_id) = tab_id {
-                        if host_in_url(&url, family_host(family).unwrap_or("")) && conn.claim_tab.lock().get(family) != Some(&tab_id) {
+                        if host_in_url(&url, family_host(family).unwrap_or(""))
+                            && conn.claim_confirmed.lock().get(family) != Some(&tab_id)
+                            && conn.claim_inflight.lock().get(family).map(|(id, _)| *id) != Some(tab_id) {
+                            conn.claim_inflight.lock().insert(family.to_string(), (tab_id, url.clone()));
                             conn.claims.lock().insert(family.to_string(), url.clone());
                             conn.claim_tab.lock().insert(family.to_string(), tab_id);
                             self.last_urls.lock().entry(conn.browser_id.to_string()).or_default().insert(family.to_string(), url.clone());
@@ -1436,6 +1536,7 @@ impl ExtRegistry {
                     if tab_id.is_some() && conn.claim_tab.lock().get(family) == tab_id.as_ref() {
                         conn.claims.lock().remove(family);
                         conn.claim_tab.lock().remove(family);
+                        conn.clear_claim_state(family);
                     }
                 } else {
                     return;
@@ -1692,6 +1793,7 @@ fn rollback_claim(conn: &Conn, family: &str, tab_id: Option<i64>, cache: &Arc<Mu
     if !mine { return; }
     conn.claims.lock().remove(family);
     conn.claim_tab.lock().remove(family);
+    conn.clear_claim_state(family);
     *cache.lock() = None;
 }
 
@@ -1890,7 +1992,7 @@ async fn admit_hello(registry: &Arc<ExtRegistry>, browser: &str, token: &str, ex
     let conn = Arc::new(Conn {
         browser_id: browser.to_string().into(), token_id: tok.id.clone().into(), generation: registry.generation.fetch_add(1, Ordering::SeqCst), ext_version: ext_version.to_string().into(), proto_version: proto, connected_at: Instant::now(), peer_ip,
         tx, pending: Arc::default(), next_id: Arc::new(AtomicU64::new(1)),
-        tabs: Arc::default(), claims: Arc::default(), claim_tab: Arc::default(), attached: Arc::default(), tabs_seen: Arc::default(), last_rx: Arc::new(Mutex::new(Instant::now())), opening: Arc::default(),
+        tabs: Arc::default(), claims: Arc::default(), claim_tab: Arc::default(), claim_confirmed: Arc::default(), claim_inflight: Arc::default(), claim_notify: Arc::default(), attached: Arc::default(), tabs_seen: Arc::default(), last_rx: Arc::new(Mutex::new(Instant::now())), opening: Arc::default(),
     });
     registry.register(&conn);
     Ok((conn, newly_bound, persist_needed))
@@ -2342,8 +2444,13 @@ mod ws_tests {
         *reg.status_cache.lock() = None;
         assert!(reg.status_json()["browsers"][0]["claims"].get("evil").is_none());
         while let Ok((_, ev)) = rx.try_recv() { assert_ne!(ev["kind"], "bogus"); }
-        // Error frames map to ExtError codes; a late answer to a timed-out call is dropped, not a panic.
+        // Claim tab closed above: the next page method must NOT eval
+        // unclaimed (April h-1) — it triggers re-allocation, waits
+        // for the claim ack, only then sends navigate.
         let h = call(&reg, "navigate", json!({ "url": "https://muse.ai/thread/zzz" }), 5_000);
+        let (cid, cp) = ext.expect_request("claim").await;
+        assert_eq!(cp, json!({ "site": "muse", "tabId": 7 }), "re-claim before navigate, no unclaimed eval");
+        ext.answer(&cid, json!({ "site": "muse", "tabId": 7 })).await;
         let (id, _) = ext.expect_request("navigate").await;
         ext.send(json!({ "id": id, "ok": false, "error": { "code": "timeout", "message": "timed out after 30000 ms waiting for page" } })).await;
         let e = h.await.unwrap().unwrap_err();
@@ -2367,7 +2474,8 @@ mod ws_tests {
         let e = reg.call("edge-x", "muse", "eval", json!({ "expression": "x".repeat(MAX_TO_EXT_BYTES) }), soon(5_000)).await.err().unwrap();
         assert_eq!(e.code, "too_large"); assert!(!e.sent);
         // A refused claim is rolled back so the next tabs event re-decides (no stuck "we hold the claim").
-        ext.tabs(json!([{ "tabId": 7, "url": "https://muse.ai/thread/abc", "title": "muse", "active": false, "lastAccessed": 1.0, "marked": true }])).await;
+        ext.send(json!({ "event": "tab", "params": { "site": "muse", "tabId": 7, "change": "closed", "url": "https://muse.ai/thread/abc" } })).await;
+        ext.tabs(json!([{ "tabId": 8, "url": "https://muse.ai/thread/abc", "title": "muse", "active": false, "lastAccessed": 1.0, "marked": true }])).await;
         let (id, _) = ext.expect_request("claim").await;
         ext.send(json!({ "id": id, "ok": false, "error": { "code": "tab_gone", "message": "gone" } })).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3097,3 +3205,4 @@ mod ws_tests {
         assert!(!reg2.connected());
     }
 }
+

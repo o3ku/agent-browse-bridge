@@ -663,4 +663,62 @@ ok(sess.includes('frequent_switching_never_crosses_content')
     'long session/node names truncate in rightbar');
 }
 
+
+// Transcript freshness + order (April 2026-12-25 screenshot pair):
+// fresh history order authoritative, local echo survives stale
+// history, single-option dashed selector decidable, awaiting poll
+// fallback is seconds even hidden/event-driven.
+{
+  const m = html.match(/\/\/ \[merge-tx\]\n([\s\S]*?)\n  \/\/ \[\/merge-tx\]/);
+  ok(!!m, 'merge-tx block present');
+  const isOurSend = (msg, text) => msg.role === 'user' && msg.text === text;
+  const merge = (cached, fresh) => {
+    const tx = { messages: cached, loading: false };
+    new Function('tx', 'isOurSend', `${m[1]}\nmergeTx(arguments[2]);`)(tx, isOurSend, fresh);
+    return tx.messages;
+  };
+  const msg = (id, text, role = 'assistant', extra = {}) => ({ id, text, role, date: '2026-12-25', time: '22:36', attachments: [], ...extra });
+  // Adjacent assistant inversion: cache guessed 下一步 first, fresh
+  // server order 已压缩 -> 下一步 must win verbatim.
+  let out = merge([msg('next', '下一步')], [msg('compact', '已压缩，boss。'), msg('next', '下一步')]);
+  ok(out.map((x) => x.id).join(',') === 'compact,next', 'fresh order wins over cached adjacent inversion');
+  // Same minute + missing timestamp: no time sorting anywhere.
+  out = merge([], [msg('compact', '已压缩'), { ...msg('next', '下一步'), time: '', date: '' }]);
+  ok(out.map((x) => x.id).join(',') === 'compact,next', 'same-minute/no-ts order preserved');
+  // No overlap stale window must not append after newer cache.
+  out = merge([msg('next', '下一步')], [msg('compact', '已压缩')]);
+  ok(out.map((x) => x.id).join(',') === 'compact', 'no-overlap fresh replaces, never appends stale window');
+  // Older prefix before overlap kept; repeated identical text with
+  // distinct ids both kept (no fuzzy same-minute dedup).
+  out = merge([msg('old', '旧'), msg('a1', '已压缩'), msg('a2', '已压缩')],
+    [msg('a1', '已压缩'), msg('a2', '已压缩'), msg('new', '新回复')]);
+  ok(out.map((x) => x.id).join(',') === 'old,a1,a2,new', 'older prefix + repeated text ids preserved');
+  // Screenshot acceptance: local send echo survives history that has
+  // not caught up, then reply + single-option card land in order.
+  const local = msg('local-1', '是否建议来一轮代码性能、资源、响应速度优化', 'user', { local: true });
+  out = merge([msg('prev', '已压缩，boss。等你装 v0.23.41…'), local],
+    [msg('prev', '已压缩，boss。等你装 v0.23.41…')]);
+  ok(out.some((x) => x.local), 'local send echo survives stale history');
+  const reply = msg('r1', '建议，boss，但先测量后优化…', 'assistant',
+    { approval: { kind: 'choice', messageId: 'r1', options: ['来一轮性能优化'], selected: null } });
+  out = merge(out, [msg('prev', '已压缩，boss。等你装 v0.23.41…'),
+    msg('u1', '是否建议来一轮代码性能、资源、响应速度优化', 'user'), reply]);
+  ok(out.map((x) => x.id).join(',') === 'prev,u1,r1'
+    && out[2].approval.options[0] === '来一轮性能优化',
+    'user + reply + single-option card land in server order, echo replaced');
+  ok(html.includes('.approval.choice { border-style:dashed;'), 'choice selector dashed like muse page');
+  ok(html.includes("await api('POST', '/api/session/decide'") && html.includes('op=decide site=')
+    && html.includes('awaiting.set(chatKeyOf(target)'),
+    'decide posts option, logs latency, awaits reply with fast poll');
+  ok(html.includes('awaitingReply ? 1000') && html.includes("document.visibilityState !== 'visible' && !awaitingReply")
+    && html.includes('Math.min(awaitingReply ? 5000 : 15000'),
+    'awaiting poll 1s, hidden console keeps polling, fail cap 5s');
+  ok(html.includes("'/api/session/read', { ...me, full: !myTx.messages.length }, 25000")
+    && html.includes('op=transcript_reply') && html.includes('op=transcript_read'),
+    'read bounded 25s with latency logs');
+  const museApi = read('page/muse/api.js');
+  ok(museApi.includes('arr.length < 1') && museApi.includes('Preserve chat_events server order'),
+    'single-option card parsed; history order verbatim');
+}
+
 console.log(`console-contract: ${n} checks passed`);

@@ -230,7 +230,7 @@
   .approval .q { font:400 var(--bub-fs)/var(--bub-lh) var(--bub-font); white-space:pre-wrap; }
   .approval .opts { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
   .approval .opts button.deny { color:var(--err); }
-  .approval.choice { border-style:solid; border-color:var(--line); } /* muse choice and hark approval share one card */
+  .approval.choice { border-style:dashed; border-color:var(--line); } /* muse quick-reply selector: dashed like the page */
   .approval .opts button { border-radius:999px; padding:7px 14px; background:var(--panel2); }
   .approval .opts button:hover:not(:disabled) { border-color:var(--mut); }
   .approval .opts button.picked { background:var(--me); color:var(--mefg); }
@@ -2222,7 +2222,7 @@
       const b = document.createElement('button');
       b.className = 'ghost sm' + (/\b(deny|decline|reject|no)\b|拒绝|不同意|否决/i.test(o) ? ' deny' : '') + (o === a.selected ? ' picked' : '');
       b.textContent = o; b.disabled = done || expired;
-      b.onclick = async (ev) => { ev.preventDefault(); b.disabled = true; try { await api('POST', '/api/session/decide', { ...selected, messageId: a.messageId, option: o }); decided.add(a.messageId); toast('已选择「' + o + '」'); readTx(); } catch (e) { b.disabled = false; toast('操作失败：' + e.message, 'error'); } };
+      b.onclick = async (ev) => { ev.preventDefault(); b.disabled = true; const target = selected; const base = tx.messages[tx.messages.length - 1]; const baseCount = tx.messages.length; const t0 = Date.now(); try { await api('POST', '/api/session/decide', { ...target, messageId: a.messageId, option: o }, 25000); decided.add(a.messageId); toast('已选择「' + o + '」'); addLog({ ts: Date.now(), level: 'info', message: `op=decide site=${target.site} ms=${Date.now() - t0} result=ok` }); if (selected && sameTask(selected, target)) { awaiting.set(chatKeyOf(target), { text: o, at: Date.now(), steps: [], baseId: base?.id || null, baseCount, idleSince: null }); tx.messages.push({ id: 'local-' + Date.now(), role: 'user', text: o, time: '', date: '', local: true, attachments: [] }); renderTx(); readTx(); schedulePoll(); } } catch (e) { b.disabled = false; toast('操作失败：' + e.message, 'error'); } };
       btns.appendChild(b);
     }
     box.appendChild(btns);
@@ -2266,33 +2266,29 @@
     } catch (e) { toast('获取失败：' + e.message, 'error'); }
     finally { if (btn) btn.disabled = false; }
   }
+  // [merge-tx]
   function mergeTx(messages) {
-    // Shape guard: a reply or a localStorage cache that is not an array must never reach the filters below.
     if (!Array.isArray(messages)) messages = [];
     if (!Array.isArray(tx.messages)) tx.messages = [];
-    // The page window is the source of truth. Keep cached messages that fall before the window (older history
-    // we loaded earlier) and after it (not yet rendered by the page); replace overlapping ones with fresh copies.
-    // Overlap by id, or by a fuzzy key when the hub's rendering of a message changed (e.g. a summary card whose
-    // parsed text was improved): same role/time/attachments and the same FULL text count as the same message.
-    // Never truncate the text here: two different messages sharing a 50-char prefix (same minute) are distinct.
-    const fkey = (m) => m.role + '|' + m.date + '|' + m.time + '|' + (m.attachments || []).map((a) => a.name).join(',') + '|' + (m.text || '');
-    const freshIds = new Map(messages.map((m, i) => [m.id, i]));
-    const freshKeys = new Map(messages.map((m, i) => [fkey(m), i]));
-    let first = -1, last = -1;
-    tx.messages.forEach((m, ci) => { const fi = freshIds.has(m.id) ? freshIds.get(m.id) : freshKeys.get(fkey(m)); if (fi !== undefined) { if (first < 0) first = ci; last = ci; } });
-    if (first < 0) {
-      // No overlap: decide by content — if the page's last message is newer than our last cached one, append.
-      tx.messages = messages.length && tx.messages.length && !tx.loading ? [...tx.messages, ...messages] : (tx.loading ? [...messages, ...tx.messages] : messages);
-    } else {
-      // The page is the source of truth: what the page shows replaces the overlap AND anything we cached after it
-      // (a cached tail would be a stale rendering of messages the page has since re-rendered or dropped).
-      tx.messages = [...tx.messages.slice(0, first), ...messages];
-    }
-    // Optimistic copies of our own sends (local: true) vanish once the page shows the real message.
-    tx.messages = tx.messages.filter((m) => !m.local || !messages.some((f) => isOurSend(f, m.text || (m.attachments || []).map((x) => x.name).join(' '))));
-    // de-dup keeping first occurrence
-    const seen = new Set(); tx.messages = tx.messages.filter((m) => (seen.has(m.id) || seen.has(fkey(m)) ? false : (seen.add(m.id), seen.add(fkey(m)), true))).slice(-400);
+    // Fresh history order is authoritative (server chat_events order).
+    // Never sort by timestamp: adjacent same-minute / missing-ts
+    // assistant messages were inverted by cache guessing (April
+    // 2026-12-25 “已压缩”/“下一步”). Keep only the cached prefix
+    // strictly before the first overlapping message (older history
+    // loaded earlier); the fresh window replaces everything from the
+    // overlap on. No overlap: replace, never append/prepend a guess.
+    const freshIds = new Set(messages.map((m) => m.id).filter(Boolean));
+    const first = tx.messages.findIndex((m) => !m.local && m.id && freshIds.has(m.id));
+    const prefix = first > 0 ? tx.messages.slice(0, first).filter((m) => !m.local) : [];
+    // Optimistic local sends survive until history represents them.
+    const locals = tx.messages.filter((m) => m.local
+      && !messages.some((f) => isOurSend(f, m.text || (m.attachments || []).map((x) => x.name).join(' '))));
+    const seen = new Set();
+    tx.messages = [...prefix, ...messages, ...locals]
+      .filter((m) => (!m.id || !seen.has(m.id)) && (m.id && seen.add(m.id), true))
+      .slice(-400);
   }
+  // [/merge-tx]
   function showOverview() {
     markSeen();
     switchComposerDraft(selected, null);
@@ -2432,7 +2428,10 @@
     // seconds when the page has to navigate) — a late result must not land in another task's transcript.
     const me = selected, myTx = tx;
     try {
-      const r = await api('POST', '/api/session/read', { ...me, full: !myTx.messages.length });
+      const readT0 = Date.now();
+      const r = await api('POST', '/api/session/read', { ...me, full: !myTx.messages.length }, 25000);
+      const readMs = Date.now() - readT0;
+      if (readMs > 5000) addLog({ ts: Date.now(), level: 'warn', message: `op=transcript_read site=${me.site} ms=${readMs} result=slow unchanged=${!!r.unchanged} showing=${!!r.showing}` });
       if (selected !== me || tx !== myTx) return;
       // Page moved to another conversation (remote user switched): keep the
       // hub tab, mark showing=false; the sidebar ring shows where the page is.
@@ -2445,7 +2444,7 @@
       clearAwaited(me, myTx);
       myTx.readFails = 0;
       renderTx(); renderAgentBar(); renderTasks();
-    } catch (e) { myTx.readFails = (myTx.readFails || 0) + 1; /* transient; schedulePoll backs off */ }
+    } catch (e) { myTx.readFails = (myTx.readFails || 0) + 1; addLog({ ts: Date.now(), level: 'warn', message: `op=transcript_read site=${me.site} result=error fails=${myTx.readFails} error=${String(e.message || e).slice(0, 120)}` }); }
     finally {
       myTx.reading = false;
       if (myTx.dirty && selected === me && tx === myTx && !myTx.readFails) { myTx.dirty = false; readTx(); }
@@ -2461,15 +2460,26 @@
   const pageEventAt = new Map(); // site -> last page-event time (event-driven reads in effect)
   function schedulePoll() {
     clearTimeout(pollTimer); pollTimer = 0;
-    if (!selected || document.visibilityState !== 'visible') return;
+    const awaitingReply = !!selected && awaiting.has(chatKeyOf(selected));
+    // Awaiting a reply keeps polling even when the console tab is
+    // hidden (user switched to the muse page to watch it land):
+    // visibility used to cancel the chain, so with the event tap
+    // dead the transcript stayed stale for minutes.
+    if (!selected || (document.visibilityState !== 'visible' && !awaitingReply)) return;
     const me = selected, myTx = tx;
-    const busy = !!tx.activity?.busy || tx.activity?.awaiting || awaiting.has(chatKeyOf(selected));
+    const busy = !!tx.activity?.busy || tx.activity?.awaiting || awaitingReply;
     const eventDriven = Date.now() - (pageEventAt.get(selected.site) || 0) < 10000;
-    const base = tx.opening ? 1000 : familyOf(selected.site) === 'hark' ? (busy ? 5000 : 15000) : busy ? (eventDriven ? 3000 : 400) : 3000; // hark history 429: poll transcript only when busy at >=5 s; idle is a 15 s status calibration (hub history budget merges the rest)
-    const delay = tx.readFails ? Math.min(30000, base * 2 ** tx.readFails) : base; // failure backoff (C11)
+    // While awaiting, the poll is the guaranteed fallback (events
+    // drive the fast path): muse 1 s regardless of eventDriven —
+    // a single page event used to widen the chain to 3 s and, with
+    // readFails backoff to 30 s, replies surfaced minutes late.
+    // Hark stays 5 s (history 429 budget; hub cache merges).
+    const base = tx.opening ? 1000 : familyOf(selected.site) === 'hark' ? (busy ? 5000 : 15000) : awaitingReply ? 1000 : busy ? (eventDriven ? 3000 : 400) : 3000;
+    const delay = tx.readFails ? Math.min(awaitingReply ? 5000 : 15000, base * 2 ** tx.readFails) : base; // failure backoff, capped in seconds while awaiting
     pollTimer = setTimeout(() => {
       pollTimer = 0;
-      if (selected !== me || tx !== myTx || document.visibilityState !== 'visible') return;
+      if (selected !== me || tx !== myTx) return;
+      if (document.visibilityState !== 'visible' && !awaiting.has(chatKeyOf(me))) return;
       readTx();
     }, delay);
   }
@@ -2499,7 +2509,10 @@
     if (idle && last?.role === 'assistant') { if (!aw.idleSince) aw.idleSince = now; }
     else aw.idleSince = null;
     if (!answered && aw.idleSince && now - aw.at > 60_000 && now - aw.idleSince >= 3000) answered = true;
-    if (answered || now - aw.at > AWAIT_MAX_MS) awaiting.delete(chatKeyOf(me));
+    if (answered || now - aw.at > AWAIT_MAX_MS) {
+      awaiting.delete(chatKeyOf(me));
+      addLog({ ts: now, level: answered ? 'info' : 'warn', message: `op=transcript_reply site=${me.site} latency_ms=${now - aw.at} result=${answered ? 'shown' : 'await_timeout'}` });
+    }
   }
   async function loadOlder() {
     if (!selected || tx.opening || tx.loading) return; tx.loading = true; renderTx();
@@ -2674,7 +2687,7 @@
       tx.showing = true;
       renderTx();
       // Reflect the send on the page/status right away instead of waiting for the next poll tick.
-      readTx(); loadStatus();
+      readTx(); schedulePoll(); loadStatus();
     } catch (e) {
       // Failure lands in the ORIGINAL session's draft (site + session
       // id), merged ahead of anything typed since — never into the
@@ -2741,6 +2754,7 @@
   // schedulePoll) is the fallback for Browse mode, lost events, and idle calibration.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') { loadStatus(); if (selected) readTx(); }
+    else if (selected && awaiting.has(chatKeyOf(selected))) schedulePoll();
     else { clearTimeout(pollTimer); pollTimer = 0; }
   });
   schedulePoll();

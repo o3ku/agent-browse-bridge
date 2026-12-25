@@ -90,7 +90,7 @@ pub struct Sessions {
     hub: Arc<Hub>,
     task_cache: Mutex<HashMap<SiteId, (Instant, Vec<Task>)>>,
     listing: Mutex<HashMap<SiteId, Arc<tokio::sync::Mutex<()>>>>,
-    sig: Mutex<HashMap<String, String>>,
+    sig: Mutex<HashMap<String, (String, Instant)>>,
     open_seq: Mutex<HashMap<SiteId, u64>>,
     /// Opens currently executing per site. The already-showing fast
     /// path must not bypass the site lock while another switch is in
@@ -171,6 +171,11 @@ impl Sessions {
                                         s.note_recovery_failed(site);
                                     } else {
                                         s.invalidate_activity(site);
+                                        if e.get("kind").and_then(|x| x.as_str()) == Some("transcript") {
+                                            // A transcript event must force a real
+                                            // history read, never an unchanged answer.
+                                            s.sig.lock().retain(|k, _| !k.starts_with(&format!("{site}|")));
+                                        }
                                     }
                                     // Tab navigated with its URL: a manual
                                     // move cancels a pending hub page sync
@@ -889,7 +894,13 @@ impl Sessions {
         let sig = p.signature;
         let cached_sig = self.sig.lock().get(&key).cloned();
         // Unknown activity cannot prove "unchanged + idle": re-read.
-        if !r.full.unwrap_or(false) && !sig.is_empty() && cached_sig.as_deref() == Some(sig.as_str()) && !activity.busy && activity.known {
+        // The unchanged shortcut also expires (10 s): if chat.history
+        // once returned a stale page while the store signature had
+        // already moved to the reply, an unexpiring cached signature
+        // answered "unchanged" forever and the reply never surfaced
+        // (April 2026-12-25). Recalibration is one history read.
+        let sig_fresh = cached_sig.as_ref().is_some_and(|(c, at)| c == &sig && at.elapsed() < Duration::from_secs(10));
+        if !r.full.unwrap_or(false) && !sig.is_empty() && sig_fresh && !activity.busy && activity.known {
             return Ok(ReadOut { messages: vec![], has_more_older: true, task, url, showing: true, activity: Some(activity), unchanged: Some(true), superseded: None });
         }
         let t = adapter.read_transcript().await?;
@@ -901,7 +912,7 @@ impl Sessions {
             let at = p2.task.as_ref().and_then(|x| x.url.clone()).unwrap_or_default();
             return Ok(ReadOut { messages: vec![], has_more_older: true, task, url: at, showing: false, activity: None, unchanged: None, superseded: None });
         }
-        if !sig.is_empty() { self.sig.lock().insert(key, sig); }
+        if !sig.is_empty() { self.sig.lock().insert(key, (sig, Instant::now())); }
         Ok(ReadOut { messages: t.messages, has_more_older: t.has_more_older, task, url, showing: true, activity: Some(activity), unchanged: None, superseded: None })
     }
 

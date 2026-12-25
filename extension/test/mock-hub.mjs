@@ -3959,12 +3959,18 @@ await test('muse api script: borrowed-connection list/history/send/decide/delete
     // Options as plain strings, already selected via widget state.
     { message_id: 'c2', agent_id: 'agent-1', display_text: '', event_name: 'delta.presentation',
       data: { title: '继续吗？', options: ['继续', '停止'], state: { selectedText: '继续' } } },
+    // April acceptance: adjacent assistant order, same minute then
+    // no timestamp, then single-option dashed quick-reply selector.
+    { message_id: 'a-compact', agent_id: 'agent-1', display_text: '已压缩，boss。', occurred_at_ms: 1766670000000, event_name: 'delta.presentation' },
+    { message_id: 'a-next', agent_id: 'agent-1', display_text: '下一步：是否建议来一轮优化', event_name: 'delta.presentation' },
+    { message_id: 'a-choice', agent_id: 'agent-1', display_text: '建议，boss，但先测量后优化。', event_name: 'delta.presentation',
+      data: { widget: { options: [{ label: '来一轮性能优化' }] } } },
   ], has_more: true, transcript_revision: 7 }));
   assert.equal(hist.messages[0].role, 'user', 'agent_id null + display_text = user event');
   assert.equal(hist.messages[0].text, 'hi');
   assert.equal(hist.messages[1].role, 'assistant');
   assert.equal(hist.messages[1].attachments[0].name, 'a.png');
-  assert.equal(hist.messages.length, 5, 'empty/placeholder/not-ready/hidden/state widget events skipped');
+  assert.equal(hist.messages.length, 8, 'empty/placeholder/not-ready/hidden/state widget events skipped');
   assert.equal(hist.messages[2].text, '选项摘要文本');
   assert.equal(hist.messages[2].kind, '', 'widget text renders as ordinary message, no fake card');
   assert.ok(hist.messages.every((m) => m.kind !== 'widget'));
@@ -3975,6 +3981,10 @@ await test('muse api script: borrowed-connection list/history/send/decide/delete
   assert.deepEqual(hist.messages[4].approval.options, ['继续', '停止']);
   assert.equal(hist.messages[4].text, '继续吗？', 'question title kept when display_text empty');
   assert.equal(hist.messages[4].approval.selected, '继续', 'selected state mapped');
+  assert.deepEqual(hist.messages.slice(5).map((m) => m.id), ['a-compact', 'a-next', 'a-choice'],
+    'chat_events server order preserved (same-minute/no-ts never re-sorted)');
+  assert.deepEqual(hist.messages[7].approval.options, ['来一轮性能优化'],
+    'single-option quick-reply card extracted, not dropped');
   assert.equal(hist.hasMore, true);
   const act = await run({ op: 'activity' }, () => ({}));
   assert.equal(act.busy, true);
@@ -4010,6 +4020,17 @@ await test('muse api script: borrowed-connection list/history/send/decide/delete
   const actS2Stale = await run({ op: 'activity', sessionId: 's2' }, () => ({}));
   assert.equal(actS2Stale.busy, false);
   assert.equal(actS2Stale.known, false, 'stale delta = unknown, not idle');
+  // Runtime/snapshot replacement (reconnect/idle release): tap must
+  // re-subscribe on the new snapshot, not stay on the dead one.
+  const events2 = {};
+  win.__hatchEarlyGatewayRuntimeState.activeRuntime = {
+    getSnapshot: () => ({ isConnected: true, connectionState: 'connected',
+      sendRequest: async (name, params, opts) => { calls.push([name, params, opts]); return handler(name, params); },
+      onEvent: (name, fn) => { events2[name] = fn; } }),
+  };
+  await run({ op: 'activity', sessionId: 's1' }, () => ({}));
+  assert.equal(typeof events2['delta.presentation'], 'function',
+    'tap re-subscribes after snapshot replacement');
   // probe carries the same scoping.
   const probeS2 = await run({ op: 'probe', sessionId: 's2' }, () => ({}));
   assert.equal(probeS2.activity.known, false);
@@ -4341,8 +4362,26 @@ await test('observer: gateway onEvent tap posts transcript/activity kinds', asyn
   assert.ok(handlers['message.assistant'], 'message tapped');
   handlers['message.assistant']({ session_id: 'other-session' });
   assert.deepEqual(kinds(), ['transcript'], 'new message in non-shown session still fires');
-  keepalive(); // re-tap is a no-op per snapshot
+  keepalive(); // re-tap is a no-op per snapshot+generation
   assert.ok(snap.__abObserverTapped);
+  // Final delta inside the 250ms throttle window must trailing-post,
+  // not vanish (reply tail lost -> stale transcript).
+  const before = kinds().length;
+  handlers['delta.presentation']({ session_id: 's1' });
+  handlers['delta.presentation']({ session_id: 's1' });
+  await timers.advance(300);
+  assert.ok(kinds().length > before, 'trailing transcript event delivered');
+  // Startup reinjection replaces observer generation on the SAME
+  // gateway snapshot: new generation must re-tap (boolean marker
+  // used to kill the event chain for the page lifetime).
+  const handlers2 = {};
+  snap.onEvent = (name, fn) => { handlers2[name] = fn; };
+  install('gen-2');
+  assert.equal(typeof handlers2['delta.presentation'], 'function',
+    'new observer generation re-taps surviving snapshot');
+  handlers2['message.assistant']({ session_id: 's1' });
+  await timers.advance(300);
+  assert.ok(kinds().includes('transcript'), 're-tapped generation posts events');
 });
 
 await test('muse api script: completes with setTimeout fully throttled (background tab)', async () => {
@@ -4445,7 +4484,7 @@ await test('debugger recovery: narrow trigger, CDP wake, reload, detach, cooldow
     probeExpression, probeAfterReloadExpression,
   });
   // Narrow trigger: wrong site/reason never attaches.
-  await assert.rejects(tabs.recoverRuntime({ ...params('probe-ok'), site: 'hark' }, {}),
+  await assert.rejects(tabs.recoverRuntime({ ...params('probe-ok'), site: 'other' }, {}),
     (e) => e.code === 'invalid_params');
   await assert.rejects(tabs.recoverRuntime({ ...params('probe-ok'), reason: 'business_error' }, {}),
     (e) => e.code === 'invalid_params');
@@ -4549,7 +4588,15 @@ await test('startup check: healthy no attach, unhealthy debugger-recovered, inje
     startupHealthCheck: true,
   });
   let runtimeUp = true;
-  adapter.evalImpl = async () => runtimeUp;
+  let harkMode = 'ok'; // ok | auth | sleep
+  adapter.evalImpl = async (tabId, expression) => {
+    if (String(expression).includes('/api/conversations/status')) {
+      if (harkMode === 'auth') return { ok: false, auth: true, status: 401 };
+      if (harkMode === 'sleep') return { ok: false, error: 'fetch hung' };
+      return { ok: true, status: 200 };
+    }
+    return runtimeUp;
+  };
   await tabs.claim({ site: 'muse', tabId: 71 });
   await flush(); await flush();
   assert.equal(tabs.startupChecks.muse.result, 'ok', 'claim triggers immediate health check');
@@ -4574,17 +4621,60 @@ await test('startup check: healthy no attach, unhealthy debugger-recovered, inje
   assert.equal(tabs.startupChecks.muse.reason, 'update');
   assert.equal(adapter.dbg('attach').length, 1, 'only unhealthy startup attaches');
   assert.ok(!adapter.dbgAttached.has(71), 'detached after startup recovery');
-  // Hark injection failure is distinguishable, no debugger.
-  adapter.injectObserver = async () => { throw new Error('cannot inject'); };
-  const hark = await tabs.startupCheck('hark', 'update');
-  assert.equal(hark.result, 'no_claim'); // not claimed yet
+  // Hark startup: real ping, never ping=unknown ok.
   tabs.claims.set('hark', 72);
+  const harkOk = await tabs.startupCheck('hark', 'claim');
+  assert.equal(harkOk.result, 'ok');
+  assert.equal(harkOk.ping, 'ok', 'hark health proven by status ping');
+  assert.ok(logs.some((m) => m.includes('op=startup_check site=hark')
+    && m.includes('ping=ok') && m.includes('active=false')), logs.join(';'));
+  assert.equal(adapter.dbg('attach').length, 1, 'healthy hark does not attach');
+  // Auth failure: distinct, no debugger/reload loop.
+  harkMode = 'auth';
+  const harkAuth = await tabs.startupCheck('hark', 'update');
+  assert.equal(harkAuth.result, 'auth_failed');
+  assert.equal(harkAuth.ping, 'auth');
+  assert.equal(adapter.dbg('attach').length, 1, 'auth failure does not attach');
+  // Sleeping hark (ping fails): debugger lifecycle/focus recovery,
+  // ping succeeds once attach wakes it; no focus steal, detach.
+  harkMode = 'sleep';
+  const origAttach2 = adapter.debuggerAttach.bind(adapter);
+  adapter.debuggerAttach = async (id) => { if (id === 72) harkMode = 'ok'; return origAttach2(id); };
+  const harkRec = await tabs.startupCheck('hark', 'update');
+  assert.equal(harkRec.result, 'recovered');
+  assert.equal(harkRec.ping, 'ok');
+  assert.ok(!adapter.dbgAttached.has(72), 'hark recovery detaches');
+  // Injection failure + ping failure enters recovery too; still
+  // distinguishable when recovery cannot fix injection.
+  adapter.injectObserver = async () => { throw new Error('cannot inject'); };
+  harkMode = 'sleep';
+  adapter.debuggerAttach = origAttach2;
   const hark2 = await tabs.startupCheck('hark', 'update');
   assert.equal(hark2.result, 'inject_failed');
-  assert.equal(adapter.dbg('attach').length, 1, 'hark inject failure does not attach');
   const status = await tabs.status();
   assert.equal(status.startupChecks.hark.result, 'inject_failed');
   assert.equal(status.observerGeneration, tabs.observerGeneration);
+});
+
+await test('eval before claim waits briefly and self-heals; diag carries op/queue/tab state', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{ id: 81, url: 'https://muse.ai/', discarded: false, frozen: true, active: false, lastAccessed: 456 }]);
+  const tabs = new TabManager(adapter, {
+    sendEvent: () => true, timers, now: () => timers.now, startupHealthCheck: true,
+  });
+  adapter.evalImpl = async () => JSON.stringify({ ok: true });
+  const ctx = { diag: {} };
+  const pending = tabs.handlers().eval({ site: 'muse', expression: 'x({"op":"history","text":"secret-body"})' }, ctx);
+  await flush();
+  await tabs.claim({ site: 'muse', tabId: 81 });
+  const out = await pending;
+  assert.ok(out.value, 'eval waited for claim instead of not_claimed');
+  assert.equal(ctx.diag.claimWaited, true);
+  assert.equal(ctx.diag.evalOp, 'history', 'safe op label only, no body');
+  assert.equal(ctx.diag.frozen, true);
+  assert.equal(ctx.diag.active, false);
+  assert.equal(ctx.diag.lastAccessed, 456);
+  assert.equal(typeof ctx.diag.queueWaitMs, 'number');
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);
