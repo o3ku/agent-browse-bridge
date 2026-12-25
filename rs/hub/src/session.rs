@@ -120,6 +120,7 @@ pub struct Sessions {
     retry_after: Mutex<HashMap<String, Instant>>,
     /// "kind:site" -> consecutive probe failures (backoff exponent).
     probe_failures: Mutex<HashMap<String, u64>>,
+    claimed_probe_at: Mutex<HashMap<String, Instant>>,
     /// Weak self for background refresh tasks (spawned from &self
     /// reads); set once in with_prevent_sleep.
     self_weak: Mutex<Option<std::sync::Weak<Sessions>>>,
@@ -130,7 +131,7 @@ impl Sessions {
     pub fn new(hub: Arc<Hub>) -> Arc<Self> { Self::with_prevent_sleep(hub, true) }
 
     pub fn with_prevent_sleep(hub: Arc<Hub>, prevent_sleep: bool) -> Arc<Self> {
-        let sessions = Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), open_inflight: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(HashMap::new()), snapshot_gen: Mutex::new(HashMap::new()), current_busy: Mutex::new(HashMap::new()), activity_busy: Mutex::new(HashMap::new()), retry_after: Mutex::new(HashMap::new()), probe_failures: Mutex::new(HashMap::new()), self_weak: Mutex::new(None), prevent_sleep });
+        let sessions = Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), open_inflight: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(HashMap::new()), snapshot_gen: Mutex::new(HashMap::new()), current_busy: Mutex::new(HashMap::new()), activity_busy: Mutex::new(HashMap::new()), retry_after: Mutex::new(HashMap::new()), probe_failures: Mutex::new(HashMap::new()), claimed_probe_at: Mutex::new(HashMap::new()), self_weak: Mutex::new(None), prevent_sleep });
         *sessions.self_weak.lock() = Some(Arc::downgrade(&sessions));
         // Issue #13 item 4: the HUB consumes page events once, here,
         // instead of every SSE client invalidating caches as a side
@@ -512,6 +513,19 @@ impl Sessions {
             self.fresh_probe_and_list(&site);
             self.hub.bus.page_event(&site, "reconnected", None);
         }
+    }
+
+    /// Claim/open just succeeded for this site: fresh-probe/list
+    /// NOW (register-time probes may have raced the claim and
+    /// backed off). 30 s gate: claim re-issue/tab switches must not
+    /// turn into a probe storm.
+    pub fn site_claimed(&self, site: &str) {
+        {
+            let mut at = self.claimed_probe_at.lock();
+            if at.get(site).is_some_and(|t| t.elapsed() < Duration::from_secs(30)) { return; }
+            at.insert(site.to_string(), Instant::now());
+        }
+        self.node_back_online([site.to_string()]);
     }
 
     fn fresh_probe_and_list(&self, site: &str) {

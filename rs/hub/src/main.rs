@@ -233,6 +233,13 @@ async fn run() -> Result<()> {
             let sites = e.sites().into_iter().filter(|sb| sb.browser == browser).map(|sb| sb.site);
             s.node_back_online(sites);
         }));
+        let (s, e) = (sessions.clone(), ext.clone());
+        *ext.on_claim.lock() = Some(Arc::new(move |browser: String, family: String| {
+            for sb in e.sites().into_iter()
+                .filter(|sb| sb.browser == browser && sb.site.starts_with(&format!("{family}@"))) {
+                s.site_claimed(&sb.site);
+            }
+        }));
     }
     // Heartbeat: every N minutes probe each site and reopen a hung tab (src/index.ts heartbeat).
     {

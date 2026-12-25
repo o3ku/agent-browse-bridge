@@ -383,6 +383,11 @@ pub struct ExtRegistry {
     log_limiter: LogLimiter,
     /// Fired (browser) after a connection registers: deferred prune补跑.
     pub on_register: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
+    /// Fired (browser, family) after claim/open succeeds: hub must
+    /// fresh-probe at once — register-time probes can race ahead of
+    /// the claim, fail not_claimed, and back off for minutes while
+    /// nobody re-probes (April 2026-12-25: ~8 min no muse eval).
+    pub on_claim: Mutex<Option<Arc<dyn Fn(String, String) + Send + Sync>>>,
     /// Fired after pairing/revoke/rename changed the site set: the hub
     /// rebuilds adapters from config.yaml live (no restart).
     pub on_sites_changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -404,7 +409,7 @@ impl ExtRegistry {
             status_cache: Arc::default(), generation: AtomicU64::new(1), ping_interval: Mutex::new(Duration::from_millis(PING_INTERVAL_MS)),
             pending_pairs: Mutex::new(Vec::new()), pair_attempts: Mutex::new(HashMap::new()), pair_ttl: Mutex::new(PAIR_TTL), pair_ack_timeout: Mutex::new(Duration::from_secs(8)),
             local_browsers: Mutex::new(Vec::new()), claim_retry: Mutex::new(HashMap::new()), log_limiter: LogLimiter::default(),
-            on_register: Mutex::new(None), on_sites_changed: Mutex::new(None), initialized: Mutex::new(false),
+            on_register: Mutex::new(None), on_claim: Mutex::new(None), on_sites_changed: Mutex::new(None), initialized: Mutex::new(false),
         })
     }
 
@@ -1332,7 +1337,12 @@ impl ExtRegistry {
     fn claim_done(self: &Arc<Self>, conn: &Arc<Conn>, family: &str, method: &'static str, tab_id: Option<i64>, r: std::result::Result<Value, ExtError>) {
         let key = format!("{}:{family}", conn.browser_id);
         match r {
-            Ok(_) => { self.claim_retry.lock().remove(&key); }
+            Ok(_) => {
+                self.claim_retry.lock().remove(&key);
+                if let Some(cb) = self.on_claim.lock().clone() {
+                    cb(conn.browser_id.to_string(), family.to_string());
+                }
+            }
             Err(e) => {
                 rollback_claim(conn, family, tab_id, &self.status_cache);
                 if e.code == "not_connected" { return; }

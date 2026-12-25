@@ -75,6 +75,7 @@ const tabs = new TabManager(createChromeAdapter(), {
   sendEvent: (event, params) => connection.sendEvent(event, params),
   log: (msg) => logEvent('warn', 'tabs', msg),
   logEvent,
+  startupHealthCheck: true,
 });
 
 // Keep one muse + one hark tab open while paired (April 2026-12-25):
@@ -148,6 +149,9 @@ const connection = new HubConnection({
     // hello succeeded: the first tabs event triggers hub claim allocation.
     tabs.sendTabs(true).catch((e) => log(`tabs 上报失败：${e.message}`));
     ensureSiteTabs().catch((e) => log(e.message));
+    // Reconnect health check (once per SW lifetime per site; healthy
+    // => no debugger attach). Claim usually beats this and wins.
+    tabs.startupCheckAll('reconnect').catch((e) => log(e.message));
   },
 });
 
@@ -287,9 +291,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // Toolbar icon opens the pairing/options page (no popup by design).
 chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener((details) => {
+  // install/update (incl. unpacked reload): force startup check so
+  // unrefreshed pages get new-generation bridge/observer replaced +
+  // verified and muse runtime confirmed, instead of orphans.
+  tabs.noteInstalled(details?.reason === 'install' ? 'install' : 'update');
   tabs.reconcileDebugger().catch((e) => log(e.message));
   connection.ensureConnected();
+  tabs.startupCheckAll('update').catch((e) => log(e.message));
 });
 chrome.runtime.onStartup.addListener(() => connection.ensureConnected());
 
@@ -297,5 +306,14 @@ chrome.runtime.onStartup.addListener(() => connection.ensureConnected());
 // recycling while our session table did not; detach leftovers on
 // muse/hark pages so the first stage 3 call attaches cleanly.
 logEvent('info', 'sw', `service worker 启动（扩展 ${EXT_VERSION}）`);
+// Version-change without onInstalled (e.g. unpacked reload races):
+// distinguish from ordinary SW restart, which only ping-checks.
+chrome.storage.local.get(['lastExtVersion']).then(async (stored) => {
+  if (stored.lastExtVersion && stored.lastExtVersion !== EXT_VERSION) {
+    tabs.noteInstalled('version_change');
+    await tabs.startupCheckAll('version_change');
+  }
+  await chrome.storage.local.set({ lastExtVersion: EXT_VERSION });
+}).catch(() => {});
 tabs.reconcileDebugger().catch((e) => log(e.message));
 connection.ensureConnected();

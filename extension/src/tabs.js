@@ -18,8 +18,8 @@
 //   debuggerAttach(tabId) / debuggerDetach(tabId)
 //   debuggerSend(tabId, method, params) -> CDP result (debugger.js)
 
-import { ExtError, SITES, requireSite, siteForUrl } from './protocol.js';
-import { DebuggerSessions, RUNTIME_RECOVERY_REASONS } from './debugger.js';
+import { EXT_VERSION, ExtError, SITES, requireSite, siteForUrl } from './protocol.js';
+import { DebuggerSessions, RUNTIME_RECOVERY_REASONS, STARTUP_RECOVERY_REASON } from './debugger.js';
 
 const TABS_THROTTLE_MS = 500;
 const NAV_SOFT_TIMEOUT_MS = 5_000;
@@ -54,8 +54,15 @@ export class TabManager {
     // Math.random is fine: the token is page-readable in the MAIN world
     // and only distinguishes SW generations — not a secret, never used
     // for authentication.
+    // Generation carries the extension version: bridge/observer
+    // state in-page therefore proves WHICH build injected it
+    // (update without page refresh replaces + verifies, below).
     this.observerGeneration = opts.observerGeneration
-      || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      || `${EXT_VERSION}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    this.startupHealthCheck = !!opts.startupHealthCheck;
+    this.startupChecked = new Set(); // sites checked this SW lifetime
+    this.startupChecks = {}; // site -> last {result,reason,ms,...}
+    this.pendingStartupReason = null; // install/update/version-change
     this.observerQueues = new Map(); // tabId -> tail promise (inject/stop serialisation)
     // API observation probe (diagnostic, options toggle, default off):
     // injected with the observer into claim tabs only while enabled.
@@ -199,6 +206,136 @@ export class TabManager {
 
   claimedTabId(site) {
     return this.claims.get(site) ?? null;
+  }
+
+  // ---- startup health check (April 2026-12-25) ----
+  // Plugin start must confirm the claim tab is actually usable, not
+  // wait minutes for hub eval timeouts. But NOT unconditional
+  // debugger attach on every SW recycle (infobar / DevTools
+  // conflict): ordinary restart/reconnect/claim runs a short health
+  // check only — tab state, bridge/observer generation+version
+  // handshake (force re-inject replaces orphans from before an
+  // update, adapter verifies both worlds), muse runtime ping.
+  // Healthy => no attach. Failed/timeout => debugger lifecycle/
+  // focus recovery + re-inject verify, reload only if still bad.
+  // install/update/version-change forces the check even if this SW
+  // lifetime already checked. Note: document_start probe hooks in
+  // an unrefreshed page stay the old build until reload — reported
+  // as probeNeedsReload, never silently claimed replaced.
+  noteInstalled(reason) {
+    this.pendingStartupReason = reason || 'update';
+    this.startupChecked.clear();
+  }
+
+  scheduleStartupCheck(site, reason = 'claim') {
+    if (!this.startupHealthCheck) return;
+    const forced = this.pendingStartupReason;
+    if (!forced && this.startupChecked.has(site)) return;
+    this.startupChecked.add(site);
+    if (forced) this.pendingStartupReason = null;
+    this.observerInBackground(this.startupCheck(site, forced || reason));
+  }
+
+  async startupCheckAll(reason) {
+    await this.loadState();
+    for (const site of this.claims.keys()) this.scheduleStartupCheck(site, reason);
+  }
+
+  async museRuntimePing(tabId, timeoutMs = 2_500) {
+    const expr = `(() => { try {
+      const g = window.__hatchEarlyGatewayRuntimeState;
+      const rt = (g && typeof g === 'object' && g.activeRuntime) || window.__abMuseRuntime || null;
+      const snap = rt && typeof rt.getSnapshot === 'function' ? rt.getSnapshot() : null;
+      return !!(snap && typeof snap.sendRequest === 'function');
+    } catch { return false; } })()`;
+    let timer = null;
+    try {
+      const outcome = await Promise.race([
+        this.adapter.executeScript(tabId, expr),
+        new Promise((_, reject) => {
+          timer = this.timers.setTimeout(
+            () => reject(new Error(`startup ping timeout after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+      return outcome?.value === true
+        ? { ok: true } : { ok: false, error: 'muse runtime not present' };
+    } catch (e) {
+      return { ok: false, error: e?.message || String(e) };
+    } finally {
+      if (timer != null) this.timers.clearTimeout(timer);
+    }
+  }
+
+  async startupCheck(site, reason) {
+    const started = this.now();
+    const finish = (result, detail = {}) => {
+      const entry = {
+        result, reason, ms: Math.max(0, this.now() - started),
+        extVersion: EXT_VERSION, generation: this.observerGeneration,
+        probeNeedsReload: !!(this.probeEnabled
+          && ['install', 'update', 'version_change'].includes(reason)),
+        ...detail,
+      };
+      this.startupChecks[site] = entry;
+      this.logEvent?.(result === 'ok' || result === 'recovered' ? 'info' : 'warn',
+        'startup',
+        `op=startup_check site=${site} result=${result} reason=${reason}`
+        + ` ms=${entry.ms} ext=${EXT_VERSION}`
+        + ` discarded=${detail.discarded ?? 'unknown'} frozen=${detail.frozen ?? 'unknown'}`
+        + ` inject=${detail.inject ?? 'unknown'} ping=${detail.ping ?? 'unknown'}`
+        + ` probe_needs_reload=${entry.probeNeedsReload}`
+        + (detail.error ? ` error=${String(detail.error).slice(0, 120)}` : ''));
+      return entry;
+    };
+    await this.loadState();
+    const tabId = this.claims.get(site);
+    if (tabId == null) return finish('no_claim');
+    const tab = await this.adapter.getTab(tabId).catch(() => null);
+    if (!tab || siteForUrl(tab.url) !== site) return finish('tab_gone');
+    const state = { discarded: !!tab.discarded, frozen: !!tab.frozen };
+    // Force re-inject: new generation replaces orphaned bridge/
+    // observer/probe from the previous build; adapter verifies
+    // generation in both worlds, so inject=false is a real,
+    // distinguishable injection failure.
+    const inject = await this.ensureObserver(tabId, tab.url, { force: true });
+    if (site !== 'muse') {
+      return finish(inject ? 'ok' : 'inject_failed', { ...state, inject });
+    }
+    const ping = state.discarded || state.frozen
+      ? { ok: false, error: 'tab discarded/frozen' }
+      : await this.museRuntimePing(tabId);
+    if (inject && ping.ok) {
+      return finish('ok', { ...state, inject, ping: 'ok' });
+    }
+    // Unhealthy: debugger wake + re-inject/ping verify; the shared
+    // recovery reloads under attach only if that probe still fails.
+    const probe = async () => {
+      const t = await this.adapter.getTab(tabId).catch(() => null);
+      if (!t || siteForUrl(t.url) !== site) return { ok: false, error: 'tab gone' };
+      const reinjected = await this.ensureObserver(tabId, t.url, { force: true });
+      if (!reinjected) return { ok: false, error: 'observer injection failed' };
+      return this.museRuntimePing(tabId, 6_000);
+    };
+    const reload = async () => {
+      this.debugger.invalidateRefs(tabId);
+      const committed = this.adapter.waitNavigation(tabId, NAV_SOFT_TIMEOUT_MS);
+      await this.adapter.reloadTab(tabId);
+      await committed;
+    };
+    const r = await this.debugger.recoverRuntime(site, tabId, {
+      reason: STARTUP_RECOVERY_REASON, triggerCount: 1, probe, reload,
+      tabState: async () => {
+        const t = await this.adapter.getTab(tabId).catch(() => null);
+        return t ? {
+          discarded: !!t.discarded, frozen: !!t.frozen,
+          active: !!t.active, lastAccessed: t.lastAccessed || 0,
+        } : null;
+      },
+    });
+    return finish(r.recovered ? 'recovered' : 'failed', {
+      ...state, inject, ping: ping.ok ? 'ok' : 'failed',
+      error: r.error?.message || ping.error,
+    });
   }
 
   // ---- page-event observer (protocol §5, stage 4) ----
@@ -633,7 +770,8 @@ export class TabManager {
       // event; do not re-mark or flap autoDiscardable. Still ensure the
       // observer: after an SW restart this re-claim is what restores it
       // (skipped when already injected at this URL).
-      this.observerInBackground(this.ensureObserver(tabId, tab.url));
+      if (this.startupHealthCheck) this.scheduleStartupCheck(site, 'claim');
+      else this.observerInBackground(this.ensureObserver(tabId, tab.url));
       return { site, tabId };
     }
     if (previous != null) await this.dropClaim(site, previous);
@@ -642,7 +780,8 @@ export class TabManager {
     await this.mark(tabId, site, tab.url);
     await this.setAutoDiscardable(tabId, false);
     await this.adapter.updateTab(tabId, { pinned: true }).catch(() => {});
-    this.observerInBackground(this.ensureObserver(tabId, tab.url));
+    if (this.startupHealthCheck) this.scheduleStartupCheck(site, 'claim');
+    else this.observerInBackground(this.ensureObserver(tabId, tab.url));
     this.scheduleTabs();
     return { site, tabId };
   }
@@ -1039,6 +1178,8 @@ export class TabManager {
       observerSites: [...this.claims]
         .filter(([, tabId]) => this.observerTabs.has(tabId))
         .map(([site]) => site),
+      observerGeneration: this.observerGeneration,
+      startupChecks: { ...this.startupChecks },
     };
   }
 

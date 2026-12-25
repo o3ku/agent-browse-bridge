@@ -4502,4 +4502,55 @@ await test('debugger recovery: narrow trigger, CDP wake, reload, detach, cooldow
 });
 
 
+await test('startup check: healthy no attach, unhealthy debugger-recovered, inject failure distinct, update forces', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([
+    { id: 71, url: 'https://muse.ai/', discarded: false, frozen: false, active: false },
+    { id: 72, url: 'https://hark.com/', discarded: false, frozen: false, active: false },
+  ]);
+  const logs = [];
+  const tabs = new TabManager(adapter, {
+    sendEvent: () => true, timers, now: () => timers.now,
+    logEvent: (level, tag, msg) => logs.push(msg),
+    startupHealthCheck: true,
+  });
+  let runtimeUp = true;
+  adapter.evalImpl = async () => runtimeUp;
+  await tabs.claim({ site: 'muse', tabId: 71 });
+  await flush(); await flush();
+  assert.equal(tabs.startupChecks.muse.result, 'ok', 'claim triggers immediate health check');
+  assert.equal(adapter.dbg('attach').length, 0, 'healthy startup never attaches');
+  assert.match(tabs.observerGeneration, /^\d+\.\d+\.\d+:/, 'generation carries ext version');
+  assert.ok(logs.some((m) => m.includes('op=startup_check') && m.includes('result=ok')
+    && m.includes('reason=claim')), logs.join(';'));
+  // Ordinary re-claim same SW lifetime: no re-check storm.
+  const checks = logs.filter((m) => m.includes('op=startup_check')).length;
+  await tabs.claim({ site: 'muse', tabId: 71 });
+  await flush();
+  assert.equal(logs.filter((m) => m.includes('op=startup_check')).length, checks);
+  // Update forces re-check; runtime down -> debugger wake, probe
+  // after wake succeeds once runtime returns during attach.
+  runtimeUp = false;
+  const origAttach = adapter.debuggerAttach.bind(adapter);
+  adapter.debuggerAttach = async (id) => { runtimeUp = true; return origAttach(id); };
+  tabs.noteInstalled('update');
+  await tabs.startupCheckAll('update');
+  await flush(); await flush();
+  assert.equal(tabs.startupChecks.muse.result, 'recovered');
+  assert.equal(tabs.startupChecks.muse.reason, 'update');
+  assert.equal(adapter.dbg('attach').length, 1, 'only unhealthy startup attaches');
+  assert.ok(!adapter.dbgAttached.has(71), 'detached after startup recovery');
+  // Hark injection failure is distinguishable, no debugger.
+  adapter.injectObserver = async () => { throw new Error('cannot inject'); };
+  const hark = await tabs.startupCheck('hark', 'update');
+  assert.equal(hark.result, 'no_claim'); // not claimed yet
+  tabs.claims.set('hark', 72);
+  const hark2 = await tabs.startupCheck('hark', 'update');
+  assert.equal(hark2.result, 'inject_failed');
+  assert.equal(adapter.dbg('attach').length, 1, 'hark inject failure does not attach');
+  const status = await tabs.status();
+  assert.equal(status.startupChecks.hark.result, 'inject_failed');
+  assert.equal(status.observerGeneration, tabs.observerGeneration);
+});
+
 console.log(`mock-hub: ${passed} test groups passed`);

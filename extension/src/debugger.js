@@ -16,7 +16,8 @@ import { ExtError, siteForUrl } from './protocol.js';
 export const DEFAULT_IDLE_DETACH_MS = 8_000; // protocol §6: 5-10 s, hub policy overrides
 export const RUNTIME_RECOVERY_REASON = 'runtime_never_created_after_reload';
 export const EVAL_TIMEOUT_RECOVERY_REASON = 'eval_timeout_streak';
-export const RUNTIME_RECOVERY_REASONS = new Set([RUNTIME_RECOVERY_REASON, EVAL_TIMEOUT_RECOVERY_REASON]);
+export const STARTUP_RECOVERY_REASON = 'startup_health_check';
+export const RUNTIME_RECOVERY_REASONS = new Set([RUNTIME_RECOVERY_REASON, EVAL_TIMEOUT_RECOVERY_REASON, STARTUP_RECOVERY_REASON]);
 export const RUNTIME_RECOVERY_COOLDOWN_MS = 60_000;
 
 const REF_RE = /^(e\d+|a\d+|f[0-9a-f]+)$/;
