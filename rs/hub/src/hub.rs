@@ -102,7 +102,22 @@ impl Hub {
     /// Hot-swap the site set (pairing/revoke/rename/config save): in-flight
     /// calls keep their Arc adapter; new calls see the new sites at once,
     /// no hub restart. Removed sites' locks/auth/ping state are dropped.
-    pub fn replace_adapters(&self, adapters: HashMap<SiteId, Arc<dyn SiteAdapter>>) {
+    pub fn replace_adapters(&self, mut adapters: HashMap<SiteId, Arc<dyn SiteAdapter>>) {
+        // Issue #13 I: config save rebuilds every adapter, losing
+        // bound-task/NavSync state (and orphaning pending syncs).
+        // A site whose tab+browser identity is unchanged keeps its
+        // existing adapter instance; only genuinely changed/new
+        // sites take the fresh one.
+        {
+            let old = self.adapters.lock();
+            for (site, fresh) in adapters.iter_mut() {
+                if let Some(prev) = old.get(site) {
+                    if prev.tab_id() == fresh.tab_id() && prev.browser_id() == fresh.browser_id() {
+                        *fresh = prev.clone();
+                    }
+                }
+            }
+        }
         let keep: std::collections::HashSet<&String> = adapters.keys().collect();
         self.locks.lock().retain(|s, _| keep.contains(s));
         self.auth_required.lock().retain(|s, _| keep.contains(s));

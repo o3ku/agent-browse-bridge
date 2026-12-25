@@ -1,4 +1,4 @@
-import { addressOfHubUrl, hostOfHubUrl, hubUrlFromAddress } from './src/protocol.js';
+import { addressOfHubUrl, hubUrlFromAddress, pairingKeyOfHubUrl } from './src/protocol.js';
 import { API_PROBE_KEY, LOG_PANEL_KEY, LOG_STORAGE_KEY, LogBook } from './src/logbook.js';
 
 const addressInput = document.getElementById('address');
@@ -80,14 +80,15 @@ async function saveAddress() {
     return;
   }
   // Changing the hub address disconnects from the old hub and clears the old
-  // pairing (protocol §10): the token is only valid for the host:port it was
-  // paired with and must never be hello-ed to a different host. Removing the
+  // pairing (protocol §10): the token is only valid for the
+  // scheme://host:port it was paired with (ws<->wss on the same host:port
+  // counts as a change) and must never be hello-ed elsewhere. Removing the
   // pairing before writing the new address keeps every intermediate storage
   // state token-free. Same address: pairing is kept. Saving alone never
   // connects an unpaired extension — only 配对/连接 sets pairRequested.
   const stored = await chrome.storage.local.get(['hubUrl', 'token', 'pairedHost']);
   const pairedHost = stored.pairedHost || null; // no pairedHost = pre-binding token: re-pair too
-  if (stored.token && pairedHost !== hostOfHubUrl(hubUrl)) {
+  if (stored.token && pairedHost !== pairingKeyOfHubUrl(hubUrl)) {
     await chrome.storage.local.remove(['token', 'browserId', 'pairedHost', 'pairRequested']);
     errorBox.textContent = '地址已变更：已断开旧 hub 并清除旧配对，正在向新地址请求配对（在新 hub 控制台确认）';
   }

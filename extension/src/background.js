@@ -4,7 +4,7 @@
 import { HubConnection } from './connection.js';
 import { TabManager } from './tabs.js';
 import { createChromeAdapter } from './chrome-adapter.js';
-import { DEFAULT_HUB_URL, EXT_VERSION, detectBrowserKind, hostOfHubUrl } from './protocol.js';
+import { DEFAULT_HUB_URL, EXT_VERSION, detectBrowserKind, pairingKeyOfHubUrl } from './protocol.js';
 import { API_PROBE_KEY, LOG_STORAGE_KEY, LogBook } from './logbook.js';
 
 // Diagnostic log panel (options page): always recording into a redacted
@@ -48,8 +48,19 @@ const log = (msg) => logEvent('warn', 'sw', msg);
 // options page's explicit 断开.
 async function getConfig() {
   const stored = await chrome.storage.local.get(['hubUrl', 'token', 'browserId', 'pairedHost', 'paused', 'pairRequested', 'pairRequestId']);
+  // Migrate pre-scheme pairedHost (bare host:port): the stored
+  // hubUrl is the address it was paired under (options clears the
+  // pairing on any address change), so bind it to that scheme
+  // instead of forcing every paired extension to re-pair on upgrade.
+  const hubUrl = stored.hubUrl || DEFAULT_HUB_URL;
+  const pairingKey = pairingKeyOfHubUrl(hubUrl);
+  if (stored.pairedHost && pairingKey && !stored.pairedHost.includes('://')
+      && pairingKey.endsWith(`://${stored.pairedHost}`)) {
+    stored.pairedHost = pairingKey;
+    await chrome.storage.local.set({ pairedHost: pairingKey });
+  }
   return {
-    hubUrl: stored.hubUrl || DEFAULT_HUB_URL,
+    hubUrl,
     token: stored.token || null,
     browserId: stored.browserId || null,
     pairedHost: stored.pairedHost || null,
@@ -89,13 +100,13 @@ handlers.status = async () => {
 const connection = new HubConnection({
   getConfig,
   savePairing: async ({ token, browserId, hubUrl, pairedHost }) => {
-    // pairedHost binds the token to this exact host:port (§10): a later
+    // pairedHost binds the token to this exact scheme://host:port (§10): a later
     // address change clears the pairing instead of hello-ing it elsewhere.
     await chrome.storage.local.remove(['pairRequestId']);
     await chrome.storage.local.set({
       token, browserId,
       ...(hubUrl ? { hubUrl } : {}),
-      pairedHost: pairedHost || hostOfHubUrl(hubUrl),
+      pairedHost: pairedHost || pairingKeyOfHubUrl(hubUrl),
     });
   },
   savePairRequestId: async (pairRequestId) => { await chrome.storage.local.set({ pairRequestId }); },

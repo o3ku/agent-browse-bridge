@@ -253,14 +253,27 @@ impl Sessions {
         // pre-event and the snapshot is still stale — refresh again
         // for the new generation (throttle/offline still apply).
         if self.gen_of(site) != gen && self.snapshot_stale(kind, site) {
-            self.spawn_refresh(kind, site);
+            // Coalesce an event storm (#13 H): wait out a burst
+            // before re-probing instead of back-to-back probes
+            // whose results keep being superseded.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if self.snapshot_stale(kind, site) { self.spawn_refresh(kind, site); }
         }
     }
 
     /// Record a probe failure: keep the last good value + success
     /// time, mark stale, throttle the next attempt; not_connected
     /// also starts the 60 s offline backoff.
-    fn note_probe_failure(&self, kind: &str, site: &str, err: Option<&anyhow::Error>) {
+    fn note_probe_failure(&self, kind: &str, site: &str, err: Option<&anyhow::Error>, gen: u64) {
+        // Issue #13 D: a probe that started before a page event
+        // must not re-arm offline backoff / retry throttle after
+        // the event cleared them — its failure is pre-event news.
+        if self.gen_of(site) != gen {
+            if kind == "current" {
+                if let Some(s) = self.current_cache.lock().get_mut(site) { s.stale = true; }
+            } else if let Some(s) = self.activity_cache.lock().get_mut(site) { s.stale = true; }
+            return;
+        }
         if kind == "current" {
             if let Some(s) = self.current_cache.lock().get_mut(site) { s.stale = true; }
         } else if let Some(s) = self.activity_cache.lock().get_mut(site) { s.stale = true; }
@@ -304,16 +317,21 @@ impl Sessions {
         match result {
             Ok(mut v) => {
                 self.enrich_current(site, &mut v);
-                if self.gen_of(site) == gen {
-                    self.current_cache.lock().insert(site.to_string(),
-                        Snapshot { value: v.clone(), success_at: Instant::now(), stale: false });
+                // Gen mismatch (event mid-probe, #13 H): keep the
+                // probed value marked stale instead of discarding
+                // it — under an event storm every result was thrown
+                // away and the snapshot never advanced.
+                let current_gen = self.gen_of(site) == gen;
+                self.current_cache.lock().insert(site.to_string(),
+                    Snapshot { value: v.clone(), success_at: Instant::now(), stale: !current_gen });
+                if current_gen {
                     self.retry_after.lock().remove(&Self::retry_key("current", site));
                     self.offline_until.lock().remove(site);
                 }
                 v
             }
             Err(e) => {
-                self.note_probe_failure("current", site, Some(&e));
+                self.note_probe_failure("current", site, Some(&e), gen);
                 cached.flatten()
             }
         }
@@ -333,16 +351,17 @@ impl Sessions {
         match result {
             Ok(mut act) => {
                 if let Some(b) = &act.blocked { act.blocked = Some(dedupe_blocked(b)); }
-                if self.gen_of(site) == gen {
-                    self.activity_cache.lock().insert(site.to_string(),
-                        Snapshot { value: act.clone(), success_at: Instant::now(), stale: false });
+                let current_gen = self.gen_of(site) == gen;
+                self.activity_cache.lock().insert(site.to_string(),
+                    Snapshot { value: act.clone(), success_at: Instant::now(), stale: !current_gen });
+                if current_gen {
                     self.retry_after.lock().remove(&Self::retry_key("activity", site));
                     self.offline_until.lock().remove(site);
                 }
                 act
             }
             Err(e) => {
-                self.note_probe_failure("activity", site, Some(&e));
+                self.note_probe_failure("activity", site, Some(&e), gen);
                 cached.unwrap_or_default()
             }
         }
@@ -352,42 +371,58 @@ impl Sessions {
     /// above): stale sites answer their last activity at once and
     /// refresh in the background; only cold sites probe inline.
     pub async fn activities(&self) -> HashMap<SiteId, Activity> {
+        self.activities_with_meta().await.0
+    }
+
+    /// Activities + per-site (stale, age_ms) read under ONE cache
+    /// lock (issue #13 E): value and meta can never disagree
+    /// because a background refresh landed between the two reads.
+    pub async fn activities_with_meta(&self)
+        -> (HashMap<SiteId, Activity>, HashMap<SiteId, (bool, Option<u64>)>) {
         let sites = self.hub.sites();
-        let mut out: HashMap<SiteId, Activity> = HashMap::new();
-        let mut stale: Vec<SiteId> = Vec::new();
-        let mut cold: Vec<SiteId> = Vec::new();
+        let mut refresh: Vec<SiteId> = Vec::new();
         {
             let mut cache = self.activity_cache.lock();
             cache.retain(|site, _| sites.contains(site));
             for site in &sites {
                 match cache.get(site) {
-                    Some(snap) if snap.fresh() => { out.insert(site.clone(), snap.value.clone()); }
-                    Some(snap) => { out.insert(site.clone(), snap.value.clone()); stale.push(site.clone()); }
-                    None => cold.push(site.clone()),
+                    Some(snap) if snap.fresh() => {}
+                    _ => refresh.push(site.clone()),
                 }
             }
         }
-        for site in &stale { self.spawn_refresh("activity", site); }
-        if !cold.is_empty() {
-            // Cold sites probe in parallel; each is single-flight, so
-            // concurrent cold polls share one probe per site.
-            let pairs: Vec<(SiteId, Activity)> = futures::future::join_all(cold.into_iter().map(|site| async move {
-                if self.offline(&site) || self.throttled("activity", &site) {
-                    return (site, Activity::default());
-                }
-                let key = self.probe_key("activity", &site);
-                let _guard = key.lock_owned().await;
-                if let Some(snap) = self.activity_cache.lock().get(&site) {
-                    return (site, snap.value.clone());
-                }
-                if self.throttled("activity", &site) { return (site, Activity::default()); }
-                let gen = self.gen_of(&site);
-                let act = self.probe_activity(&site, gen).await;
-                (site, act)
-            })).await;
-            out.extend(pairs);
+        for site in &refresh { self.spawn_refresh("activity", site); }
+        // Cold sites (#13 C): brief grace for a fast first probe,
+        // never block the status read on a slow node — it answers
+        // default+stale and the background probe fills the cache.
+        self.wait_cold("activity", &refresh).await;
+        let cache = self.activity_cache.lock();
+        let out = sites.iter().map(|site| (site.clone(),
+            cache.get(site).map(|s| s.value.clone()).unwrap_or_default())).collect();
+        let meta = sites.iter().map(|site| (site.clone(), match cache.get(site) {
+            Some(s) => (!s.fresh(), Some(s.success_at.elapsed().as_millis() as u64)),
+            None => (true, None),
+        })).collect();
+        (out, meta)
+    }
+
+    /// Wait briefly (<=100 ms) for cold sites' first probe to land;
+    /// slow cold sites keep probing in the background.
+    async fn wait_cold(&self, kind: &'static str, sites: &[SiteId]) {
+        let cold: Vec<&SiteId> = sites.iter().filter(|site| {
+            if kind == "current" { !self.current_cache.lock().contains_key(*site) }
+            else { !self.activity_cache.lock().contains_key(*site) }
+        }).collect();
+        if cold.is_empty() { return; }
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline {
+            let pending = cold.iter().any(|site| {
+                if kind == "current" { !self.current_cache.lock().contains_key(*site) }
+                else { !self.activity_cache.lock().contains_key(*site) }
+            });
+            if !pending { return; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        out
     }
 
     /// A page-change event arrived for this site: mark ONLY this
@@ -416,46 +451,38 @@ impl Sessions {
     /// (never waits for a slow node) and refreshes in the
     /// background; only a cold site probes inline.
     pub async fn current(&self) -> HashMap<SiteId, Option<Task>> {
+        self.current_with_meta().await.0
+    }
+
+    /// Current tasks + per-site (stale, age_ms) under one lock (#13 E).
+    pub async fn current_with_meta(&self)
+        -> (HashMap<SiteId, Option<Task>>, HashMap<SiteId, (bool, Option<u64>)>) {
         let sites = self.hub.sites();
-        let mut out: HashMap<SiteId, Option<Task>> = HashMap::new();
-        let mut stale: Vec<SiteId> = Vec::new();
-        let mut cold: Vec<SiteId> = Vec::new();
+        let mut refresh: Vec<SiteId> = Vec::new();
         {
             let mut cache = self.current_cache.lock();
             cache.retain(|site, _| sites.contains(site));
             for site in &sites {
                 match cache.get(site) {
-                    Some(snap) if snap.fresh() => { out.insert(site.clone(), snap.value.clone()); }
-                    Some(snap) => { out.insert(site.clone(), snap.value.clone()); stale.push(site.clone()); }
-                    None => cold.push(site.clone()),
+                    Some(snap) if snap.fresh() => {}
+                    _ => refresh.push(site.clone()),
                 }
             }
         }
-        for site in &stale { self.spawn_refresh("current", site); }
-        if !cold.is_empty() {
-            let pairs: Vec<(SiteId, Option<Task>)> = futures::future::join_all(cold.iter().cloned().map(|site| async move {
-                if self.offline(&site) || self.throttled("current", &site) {
-                    return (site, None);
-                }
-                let key = self.probe_key("current", &site);
-                let _guard = key.lock_owned().await;
-                if let Some(snap) = self.current_cache.lock().get(&site) {
-                    return (site, snap.value.clone());
-                }
-                if self.throttled("current", &site) { return (site, None); }
-                let gen = self.gen_of(&site);
-                let v = self.probe_current(&site, gen).await;
-                (site, v)
-            })).await;
-            out.extend(pairs);
-            // A cold probe discarded by a mid-probe page event left a
-            // stale snapshot (or none): kick its refresh now.
-            for site in &cold {
-                if self.snapshot_stale("current", site) { self.spawn_refresh("current", site); }
-            }
-        }
+        for site in &refresh { self.spawn_refresh("current", site); }
+        self.wait_cold("current", &refresh).await;
+        let (mut out, meta) = {
+            let cache = self.current_cache.lock();
+            let out: HashMap<SiteId, Option<Task>> = sites.iter().map(|site| (site.clone(),
+                cache.get(site).and_then(|s| s.value.clone()))).collect();
+            let meta = sites.iter().map(|site| (site.clone(), match cache.get(site) {
+                Some(s) => (!s.fresh(), Some(s.success_at.elapsed().as_millis() as u64)),
+                None => (true, None),
+            })).collect();
+            (out, meta)
+        };
         for (site, cur) in out.iter_mut() { self.enrich_current(site, cur); }
-        out
+        (out, meta)
     }
 
     /// Per-site snapshot staleness for /api/status: (stale, age_ms
@@ -587,7 +614,8 @@ impl Sessions {
     }
 
     async fn open_inner(&self, r: &TaskRef) -> Result<ReadOut> {
-        match self.open_once(r).await {
+        let (first, first_seq) = self.open_once_seq(r, None).await;
+        match first {
             Ok(out) => Ok(out),
             Err(e) => {
                 let msg = e.to_string();
@@ -606,8 +634,18 @@ impl Sessions {
                 };
                 match healed {
                     Some(r2) => {
+                        // Issue #12 B: heal retry carries the ORIGINAL
+                        // seq — allocating a new one made the stale
+                        // request "latest" again and revived a switch
+                        // the user had already superseded.
+                        if *self.open_seq.lock().get(&r.site).unwrap_or(&0) != first_seq {
+                            return Ok(ReadOut { messages: vec![], has_more_older: true,
+                                task: Task { id: r.id.clone().unwrap_or_default(), name: r.name.clone(), kind: TaskKind::Side, url: r.url.clone() },
+                                url: r.url.clone().unwrap_or_default(), showing: false,
+                                activity: None, unchanged: None, superseded: Some(true) });
+                        }
                         self.hub.bus.log("info", format!("open {}:{} 映射已刷新为 {}:{}", r.site, r.name, r2.site, r2.name));
-                        self.open_once(&r2).await
+                        self.open_once_seq(&r2, Some(first_seq)).await.0
                     }
                     None if by_url.is_none() && by_name.is_none() => {
                         Err(anyhow!("[{}] 会话「{}」已不存在（可能已被删除或改名），请刷新列表", r.site, r.name))
@@ -618,7 +656,7 @@ impl Sessions {
         }
     }
 
-    async fn open_once(&self, r: &TaskRef) -> Result<ReadOut> {
+    async fn open_once_seq(&self, r: &TaskRef, reuse_seq: Option<u64>) -> (Result<ReadOut>, u64) {
         { let mut m = self.open_inflight.lock(); *m.entry(r.site.clone()).or_insert(0) += 1; }
         // Drop guard: a panic/error path must not leak the count and
         // disable the fast path for this site forever.
@@ -630,11 +668,18 @@ impl Sessions {
             }
         }
         let _guard = InflightGuard { sessions: self, site: r.site.clone() };
-        self.open_once_inner(r).await
+        self.open_once_inner(r, reuse_seq).await
     }
 
-    async fn open_once_inner(&self, r: &TaskRef) -> Result<ReadOut> {
-        let my = { let mut s = self.open_seq.lock(); let e = s.entry(r.site.clone()).or_insert(0); *e += 1; *e };
+    async fn open_once_inner(&self, r: &TaskRef, reuse_seq: Option<u64>) -> (Result<ReadOut>, u64) {
+        let my = match reuse_seq {
+            Some(seq) => seq,
+            None => { let mut s = self.open_seq.lock(); let e = s.entry(r.site.clone()).or_insert(0); *e += 1; *e }
+        };
+        (self.open_once_body(r, my).await, my)
+    }
+
+    async fn open_once_body(&self, r: &TaskRef, my: u64) -> Result<ReadOut> {
         // Fast path: the tab already shows this task (re-selecting it, or switching back to the site's current
         // chat) — one probe read answers, skipping ensure_ready + navigation + the site lock entirely. When it
         // is not showing, that probe is the only extra cost (~one eval) before the normal open below.
@@ -767,7 +812,10 @@ impl Sessions {
         let task_name = task.name.clone();
         let t0 = Instant::now();
         let hub = self.hub.clone();
-        let tracker = self.hub.tracker.clone();
+        // Issue #13 B: caller timeoutMs overrides the tracker
+        // default for this ask (was silently ignored).
+        let mut tracker = self.hub.tracker.clone();
+        if let Some(ms) = timeout_ms.filter(|ms| *ms > 0) { tracker.timeout_ms = ms; }
         let text2 = text.to_string();
         let files2 = files.clone();
         let chat_key2 = chat_key.clone();
@@ -807,7 +855,6 @@ impl Sessions {
         else if pending.is_some() { self.hub.bus.log("info", format!("{chat_key} awaiting decision in {secs}s · {label} chars")); }
         else { self.hub.bus.log("info", format!("{chat_key} done in {secs}s · {label} chars")); }
         let text_out = reply;
-        let _ = timeout_ms;
         if let Some(ap) = pending {
             let kind = match ap.kind { ApprovalKind::Choice => "choice", ApprovalKind::Approval => "approval" };
             self.hub.bus.reply(json!({ "ts": crate::hub::Bus::now(), "channel": "web", "chatKey": chat_key, "text": text_out, "timedOut": false, "outcome": "awaiting", "awaiting": kind, "options": ap.options, "messageId": ap.message_id, "site": r.site, "task": task_name }));
@@ -1504,7 +1551,13 @@ mod stress_tests {
         // (or wait for) an unrelated slow site, and the hub itself
         // consumes the page event — no SSE client is involved here.
         let (s, fast, slow, bus) = make_two_sites();
+        // Cold slow site answers within the grace window, fills in background (#13 C).
+        let t0 = Instant::now();
         let cur = s.current().await;
+        assert!(t0.elapsed() < Duration::from_millis(250), "cold slow site must not block: {:?}", t0.elapsed());
+        let mut cur = cur;
+        for _ in 0..200 { if cur["muse@slow"].is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await; cur = s.current().await; }
         assert_eq!(cur["muse@fast"].as_ref().unwrap().id, "aaa");
         assert_eq!(cur["muse@slow"].as_ref().unwrap().id, "aaa");
         assert_eq!((fast.st.lock().current_calls, slow.st.lock().current_calls), (1, 1));
@@ -1567,7 +1620,9 @@ mod stress_tests {
         // good values at once (<150 ms), then background refreshes
         // update both.
         let (s, fast, slow, _bus) = make_two_sites();
-        let cur = s.current().await; // cold: synchronous probes
+        let mut cur = s.current().await; // cold: slow fills in background
+        for _ in 0..200 { if cur["muse@slow"].is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await; cur = s.current().await; }
         assert_eq!(cur["muse@slow"].as_ref().unwrap().id, "aaa");
         fast.st.lock().current = Some(task("bbb", "Beta"));
         slow.st.lock().current = Some(task("ccc", "Gamma"));
@@ -1656,7 +1711,9 @@ mod stress_tests {
         let (s, fast, slow, _bus) = make_two_sites();
         fast.st.lock().activity_text = "fast-1".into();
         { let mut st = slow.st.lock(); st.activity_text = "slow-1".into(); st.activity_delay_ms = 300; }
-        let acts = s.activities().await; // cold
+        let mut acts = s.activities().await; // cold: slow fills in background
+        for _ in 0..200 { if acts["muse@slow"].text == "slow-1" { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await; acts = s.activities().await; }
         assert_eq!(acts["muse@slow"].text, "slow-1");
         fast.st.lock().activity_text = "fast-2".into();
         slow.st.lock().activity_text = "slow-2".into();
@@ -1735,5 +1792,83 @@ mod stress_tests {
         let err = s.create("muse@node", "new chat please").await.unwrap_err().to_string();
         assert!(err.contains("已关闭") && err.contains("Main"), "{err}");
         assert!(fake.st.lock().sent.is_empty());
+    }
+    #[tokio::test]
+    async fn ask_caller_timeout_ms_is_honored() {
+        // #13 B: tracker default is long; caller 200 ms must win.
+        let (s, fake, _bus) = ask_make(60_000);
+        let old = vec![msg("u1", "user", "q"), msg("a1", "assistant", "OLD")];
+        let mut new = old.clone();
+        new.push(msg("u2", "user", "q"));
+        script(&fake, vec![(old, false), (new, true)]);
+        let t0 = Instant::now();
+        let out = s.ask(&r("aaa", "Alpha"), "q", vec![], Some(200)).await.unwrap();
+        assert_eq!(out["outcome"], "timeout", "{out}");
+        assert!(t0.elapsed() < Duration::from_secs(2), "caller timeout ignored: {:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn pre_event_probe_failure_does_not_rearm_offline_backoff() {
+        // #13 D: page event clears backoff; a probe that started
+        // before the event then fails not_connected — backoff and
+        // retry throttle must stay cleared.
+        let (s, _fake, _bus) = make();
+        s.current().await;
+        let gen_before = s.gen_of("muse@node");
+        s.offline_until.lock().insert("muse@node".into(), Instant::now() + Duration::from_secs(60));
+        s.invalidate_activity("muse@node"); // event: clears backoff/throttle, bumps gen
+        assert!(!s.offline("muse@node"));
+        let err = anyhow!("not_connected: extension offline");
+        s.note_probe_failure("current", "muse@node", Some(&err), gen_before);
+        assert!(!s.offline("muse@node"), "pre-event failure re-armed offline backoff");
+        assert!(!s.throttled("current", "muse@node"), "pre-event failure re-armed retry throttle");
+        // A current-generation failure still arms both.
+        s.note_probe_failure("current", "muse@node", Some(&err), s.gen_of("muse@node"));
+        assert!(s.offline("muse@node") && s.throttled("current", "muse@node"));
+    }
+
+    #[tokio::test]
+    async fn event_storm_probe_results_still_advance_snapshot() {
+        // #13 H: events every 50 ms, probe 300 ms — snapshot value
+        // must advance (stored stale) instead of every result being
+        // discarded, and probes must not run back-to-back unbounded.
+        let (s, fake, _bus) = make();
+        s.current().await;
+        fake.st.lock().current = Some(task("bbb", "Beta"));
+        fake.st.lock().current_delay_ms = 300;
+        let calls0 = fake.st.lock().current_calls;
+        s.invalidate_activity("muse@node");
+        let s2 = s.clone();
+        let storm = tokio::spawn(async move {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                s2.invalidate_activity("muse@node");
+            }
+        });
+        let mut seen = String::new();
+        for _ in 0..300 {
+            seen = s.current().await["muse@node"].as_ref().map(|t| t.id.clone()).unwrap_or_default();
+            if seen == "bbb" { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        storm.await.unwrap();
+        assert_eq!(seen, "bbb", "snapshot never advanced under event storm");
+        let probes = fake.st.lock().current_calls - calls0;
+        assert!(probes <= 6, "event storm caused {probes} probes");
+    }
+    #[tokio::test]
+    async fn hot_reload_keeps_adapter_instance_for_unchanged_site() {
+        // #13 I: config save rebuilds adapters; unchanged site
+        // (same tab/browser) must keep its instance so bound task
+        // and pending NavSync survive.
+        let (s, fake, _bus) = make();
+        let before = s.hub.adapter("muse@node").unwrap();
+        let fresh = Arc::new(Fake { site: "muse@node".into(), st: Mutex::new(FakeState::default()) });
+        let mut adapters: HashMap<SiteId, Arc<dyn SiteAdapter>> = HashMap::new();
+        adapters.insert("muse@node".into(), fresh as Arc<dyn SiteAdapter>);
+        s.hub.replace_adapters(adapters);
+        let after = s.hub.adapter("muse@node").unwrap();
+        assert!(Arc::ptr_eq(&before, &after), "unchanged site lost its adapter instance");
+        assert!(Arc::ptr_eq(&(fake.clone() as Arc<dyn SiteAdapter>), &after));
     }
 }

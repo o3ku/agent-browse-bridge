@@ -7,7 +7,7 @@
 - **分发**：不走商店。扩展随 Release zip 分发，load-unpacked 安装；主支持 **Edge + Vivaldi**。manifest 固定 `key`，使扩展 ID 不随解压/安装目录变化——否则换目录重装即换 ID，`storage.local` 里的令牌/地址丢失。
 - **debugger 不长占**：按需 attach + 空闲 5–10 s 超时 detach（扩展侧计时，hub 在 `welcome.policy` 下发策略；空闲定义见 §6）；一次发送流程（snapshot→click→fill）共用一次 attach。`eval` / `navigate` / 事件观察不走 debugger。
 - **不做广播式自动发现**：不扫端口、不 mDNS。未配对扩展不自动连接任何地址（2026-12-24 April 定）：用户在 options 页填 hub IP/端口并点「配对/连接」后才发起；已配对后自动连接 + 断线重连（地址存 `chrome.storage.local`）。hub 侧靠连接注册表发现浏览器。
-- **配对（手动发起 + 控制台确认）**：未配对扩展在用户点「配对/连接」后连上并发 `pair_request`（浏览器类型/扩展版本/随机请求 ID，无令牌）；hub 控制台出现待确认卡片（可改节点名，默认 `edge-<机器名>`，显示来源 IP），确认后 hub 生成 `rand_hex(32)` 长期密钥经该连接下发，扩展落盘后回 `pair_ack`、再走 `hello` 自动重连（hub 以 `pair_ack` 为送达判据，无 ack 回滚令牌）。**令牌只对配对时的 host:port 有效**：options 页改 hub 地址 = 与旧 hub 断开、清除旧配对；向新地址 `pair_request` 需再点「配对/连接」，旧令牌永不发给新地址。**不做** 6 位一次性码，也不再有配对链接粘贴；确认闸门就是安全边界——待确认请求限流（总数/单 IP/每分钟）+ 10 分钟超时，拒绝后扩展长退避不刷卡片。每浏览器一把独立密钥，可单独吊销；吊销后扩展清除令牌、回到待配对。旧配对链接签发的令牌继续可用。
+- **配对（手动发起 + 控制台确认）**：未配对扩展在用户点「配对/连接」后连上并发 `pair_request`（浏览器类型/扩展版本/随机请求 ID，无令牌）；hub 控制台出现待确认卡片（可改节点名，默认 `edge-<机器名>`，显示来源 IP），确认后 hub 生成 `rand_hex(32)` 长期密钥经该连接下发，扩展落盘后回 `pair_ack`、再走 `hello` 自动重连（hub 以 `pair_ack` 为送达判据，无 ack 回滚令牌）。**令牌只对配对时的 scheme://host:port 有效**：options 页改 hub 地址 = 与旧 hub 断开、清除旧配对；向新地址 `pair_request` 需再点「配对/连接」，旧令牌永不发给新地址。**不做** 6 位一次性码，也不再有配对链接粘贴；确认闸门就是安全边界——待确认请求限流（总数/单 IP/每分钟）+ 10 分钟超时，拒绝后扩展长退避不刷卡片。每浏览器一把独立密钥，可单独吊销；吊销后扩展清除令牌、回到待配对。旧配对链接签发的令牌继续可用。
 - **多浏览器 / 单 hub 跨机**：每浏览器一条 WS 连接，浏览器可以在局域网其它机器上（扩展 options 页填能连通 hub 的 IP/端口（局域网/虚拟网卡地址或主机名均可；hub 不猜测/枚举地址，配对身份是扩展持久化 requestId，来源 IP 仅为实际 TCP peer、只作显示与限流，虚拟网卡/NAT 下可变或多机共享），hub 需 `web.host: 0.0.0.0` + 防火墙放行）；hub 按（浏览器, 站点）分配 claim。`@后缀` 是**完整 browserId、原样路由**（配对确认时定的节点名，如 `muse@edge-5`、`muse@c`）；只有裸浏览器产品名（`edge`/`vivaldi`/…，含 `defaultBrowser: edge`）与旧 `name-this-computer` 形式展开为本机 `<产品>-<机器名>`。这样三台机器只跑一个 hub、每台只装扩展（旧 federation/有向远程节点已移除）。
 
 ## 1. 传输与帧格式
@@ -93,10 +93,10 @@
 { "event": "pair_result", "params": { "requestId": "…", "token": "…", "browserId": "edge-dell" } }
 ```
 
-   扩展存储 `token` / `browserId` / 本次 `hubUrl` / `pairedHost`（配对的 host:port，§10），落盘成功后回事件 `{ "event": "pair_ack", "params": { "requestId": "…" } }`，hub 收到才算送达并断开（close 4006），扩展立即重连走 `hello`。令牌只经这条连接下发一次，不进任何 HTTP 响应、控制台列表或日志；3 s 内无 `pair_ack`（连接已死、SW 被回收、落盘失败）hub 回滚该令牌，不留占名孤儿——扩展若其实已存下，回滚后 hello 会得 `unauthorized`，清令牌后等用户在选项页手动重新配对。节点名确认时小写化；裸产品名（`edge`/`helium`/…）与 `x-this-computer` 后缀会被路由改写，确认时 400 拒绝并提示用完整节点名。
+   扩展存储 `token` / `browserId` / 本次 `hubUrl` / `pairedHost`（配对的 scheme://host:port，§10），落盘成功后回事件 `{ "event": "pair_ack", "params": { "requestId": "…" } }`，hub 收到才算送达并断开（close 4006），扩展立即重连走 `hello`。令牌只经这条连接下发一次，不进任何 HTTP 响应、控制台列表或日志；3 s 内无 `pair_ack`（连接已死、SW 被回收、落盘失败）hub 回滚该令牌，不留占名孤儿——扩展若其实已存下，回滚后 hello 会得 `unauthorized`，清令牌后等用户在选项页手动重新配对。节点名确认时小写化；裸产品名（`edge`/`helium`/…）与 `x-this-computer` 后缀会被路由改写，确认时 400 拒绝并提示用完整节点名。
 4. **拒绝 / 超时**：控制台拒绝或 10 分钟无人确认 → hub 发 `{ "event": "pair_rejected", "params": { "requestId": "…", "reason": "rejected" | "timeout" } }` 并断开（close 4007）。拒绝后扩展退避 5 分钟才再请求（选项页「重新配对」可立即再问），超时后 60 s 再请求（卡片会回来，浏览器不会永久未配对）。
 5. **吊销回待配对**：已连接时吊销 → hub close 4003；hub 重启后拿旧令牌 hello → `unauthorized`。两种情况扩展都清除本地令牌并停在未配对，不自动发 `pair_request`；重新配对需在选项页点「配对/连接」。选项页「断开配对」同样清令牌并暂停。
-6. options 页只剩 hub IP/端口（默认 `127.0.0.1:3220`）、状态、断开/重新配对；浏览器标签不再由用户填，节点名由控制台确认时定。**改地址 = 与旧 hub 断开、清除旧配对**，向新地址重新 `pair_request`（`pairedHost` 与当前地址 host:port 不一致时扩展在连接层同样清配对，绝不把旧令牌 hello 给新主机；无 `pairedHost` 的旧配对也重新配对一次）。「重新配对」只清本地令牌，旧令牌仍在 hub 控制台占着旧节点名，须在那里吊销。
+6. options 页只剩 hub IP/端口（默认 `127.0.0.1:3220`）、状态、断开/重新配对；浏览器标签不再由用户填，节点名由控制台确认时定。**改地址 = 与旧 hub 断开、清除旧配对**，向新地址重新 `pair_request`（`pairedHost` 与当前地址 scheme://host:port 不一致时扩展在连接层同样清配对，绝不把旧令牌 hello 给新主机；无 `pairedHost` 的旧配对也重新配对一次）。「重新配对」只清本地令牌，旧令牌仍在 hub 控制台占着旧节点名，须在那里吊销。
 
 ## 3. 标签页 claim
 
@@ -240,7 +240,7 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 
 ## 10. 安全
 
-- **扩展独立令牌**：与控制台 token 分离；每浏览器一把，可单独吊销。令牌只在 `pair_result`（下发一次）与 `hello` 首帧出现，不进 URL、不进 HTTP 响应/控制台列表、不进日志；配对时即绑定节点名，旧链接令牌首次 hello 绑定（§2.5）。**令牌只对配对时的 host:port 有效**（扩展存 `pairedHost` 并在连接层校验）：改 hub 地址 = 断开旧 hub、清旧配对、向新地址重新配对，填错 IP / 换机器不会把令牌明文送给另一台主机。局域网为明文 `ws://`，跨网段走 Tailscale/SSH 隧道，不要把端口暴露到不可信网络。
+- **扩展独立令牌**：与控制台 token 分离；每浏览器一把，可单独吊销。令牌只在 `pair_result`（下发一次）与 `hello` 首帧出现，不进 URL、不进 HTTP 响应/控制台列表、不进日志；配对时即绑定节点名，旧链接令牌首次 hello 绑定（§2.5）。**令牌只对配对时的 scheme://host:port 有效**（扩展存 `pairedHost` 并在连接层校验）：改 hub 地址 = 断开旧 hub、清旧配对、向新地址重新配对，填错 IP / 换机器不会把令牌明文送给另一台主机。局域网为明文 `ws://`，跨网段走 Tailscale/SSH 隧道，不要把端口暴露到不可信网络。
 - **配对确认闸门**：`pair_request` 本身无凭据（Origin 校验只挡网页，本机进程可伪造该头），所以它只能产生一张待确认卡片——令牌的签发必须经控制台确认（控制台 token 鉴权，远程访问密钥够不着 approve/reject 路由）。卡片显示实际连接来源 IP 供人核对（虚拟网卡/NAT 时为转发地址，不代表主机局域网 IP）；待确认限流 + 10 分钟超时防刷屏；拒绝长退避。局域网来源同样只产生卡片，不自动通过。
 - **升级请求校验**：`/api/ext` 升级请求 `Origin` 必须是 `chrome-extension://<id>`，否则 403（§1）；`<id>` 由 manifest 固定 `key` 推导、严格比对，不接受任意扩展 origin。
 - **权限最小化**：`storage`、`tabs`、`scripting`、`debugger`、`tabGroups`、`webNavigation`、`alarms`（`debugger`/`tabGroups` 自首版即声明，避免阶段 3/5 更新新增权限时 load-unpacked 扩展被禁用等用户重新确认）；`host_permissions` 仅 `https://muse.ai/*`、`https://hark.com/*`——协议再通用也开不了别的站点。
@@ -260,4 +260,4 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 - v1（2026-12-23）：首版规格。帧格式、hello/welcome 握手、多浏览器注册表与 claim、方法面/事件面、debugger 按需 attach+空闲 detach、保活/重连参数与验收目标、睡眠两层、错误码、安全模型。
 - v1 修订（2026-12-23，issue #4 评审必修 14 + 建议 15 + nit，协议版本仍为 1）：补 `open`/`close`/`close_tab` 原语；`site` 恒为族名、`page.kind` 枚举；`upload` 传本机路径；`click` selector 也是可信点击；ping 必须回 pong；claim 唯一触发源为 `tabs` 事件、`welcome.claims` 只带最后 URL；同 browserId 同令牌替换；超时为扩展侧上限、eval 120 s；帧上限非对称 1/16 MiB；snapshot 格式 §4.1 + golden 夹具；ref 有效期与 `stale_ref`；错误码映射列与四新码；`abTabs` 标记定义；`navigate` 以 onCommitted 返回。建议项：Origin 校验、令牌绑 browserId、配对码取舍、时延预算、tabs 节流、press/fill 语义与显式 ref|selector、DevTools 已知限制、welcome 回显协商版本、manifest 固定 key、autoDiscardable + restoreWindow、无站点提示、tabs `marked`、非幂等结果未知、status 不轮询、观察器 MAIN→ISOLATED 桥。
 - v1 修订（2026-12-24，自动发现配对，协议版本仍为 1）：删除配对链接粘贴；未配对扩展自动连默认/上次地址发 `pair_request`（浏览器类型/扩展版本/随机请求 ID），hub 控制台待确认卡片（可改节点名默认 `edge-<机器名>`、显示来源 IP）确认后经该连接下发令牌，扩展存储后 hello 重连；待确认限流（8/4/12）+ 10 分钟超时、拒绝长退避；吊销后扩展清令牌回待配对；options 页只剩 IP/端口 + 状态 + 断开/重新配对；旧链接令牌兼容。新增 close 码 4006/4007/4008 与错误码 `pair_rate_limited`。
-- v2（2026-12-24，PR #9 评审）：跨机分块上传四方法 + `pair_ack` 升版（hub 兼容 v1，`upload_*` 只发协商 v2 的局域网连接，旧扩展得升级提示）；令牌绑定配对 host:port（`pairedHost`），改 hub 地址清配对重新请求；`pair_ack` 为令牌送达判据、无 ack 回滚；配对挂起连接 3×ping 判活；节点名小写化、裸产品名/`-this-computer` 确认时 400；upload 上限先 metadata 判、异步读、MIME 传递、页面累积 alarm 清扫/断开 abort；§10 明示明文 ws 与待确认名额占用等已接受风险。
+- v2（2026-12-24，PR #9 评审）：跨机分块上传四方法 + `pair_ack` 升版（hub 兼容 v1，`upload_*` 只发协商 v2 的局域网连接，旧扩展得升级提示）；令牌绑定配对 scheme://host:port（`pairedHost`），改 hub 地址清配对重新请求；`pair_ack` 为令牌送达判据、无 ack 回滚；配对挂起连接 3×ping 判活；节点名小写化、裸产品名/`-this-computer` 确认时 400；upload 上限先 metadata 判、异步读、MIME 传递、页面累积 alarm 清扫/断开 abort；§10 明示明文 ws 与待确认名额占用等已接受风险。

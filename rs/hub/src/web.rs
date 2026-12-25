@@ -869,11 +869,10 @@ async fn status(deps: Arc<WebDeps>) -> Value {
     // The three legs are independent (relay state / current tasks / activity); run them concurrently
     // instead of serially. Per-tab relay calls still serialize inside browse, so this mainly overlaps
     // relay status with page evals and sites with each other.
-    let (relay, current, activities) = tokio::join!(deps.browse.status(), deps.sessions.current(), deps.sessions.activities());
-    // SWR snapshot staleness (issue #13 items 1/2): current/activity
-    // may be last-good values refreshing in the background; expose
-    // stale + age since last successful probe per site.
-    let (current_meta, activity_meta) = deps.sessions.snapshot_meta();
+    // Value+meta under one cache lock per kind (issue #13 E):
+    // a refresh landing between separate reads marked old values fresh.
+    let (relay, (current, current_meta), (activities, activity_meta)) = tokio::join!(
+        deps.browse.status(), deps.sessions.current_with_meta(), deps.sessions.activities_with_meta());
     let stale_of = |m: &HashMap<String, (bool, Option<u64>)>| -> Value {
         m.iter().map(|(k, (stale, _))| (k.clone(), json!(stale))).collect::<serde_json::Map<String, Value>>().into()
     };

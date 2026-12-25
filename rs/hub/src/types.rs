@@ -151,7 +151,19 @@ pub fn state_after(
             }
         },
     };
-    let slice = &msgs[start.min(msgs.len())..];
+    // Issue #13 A: boundary tail slid out of the history window
+    // (start == len) but the sent id itself is still in the window:
+    // locate this round by id over the whole window instead of
+    // never claiming it. Without a sent id there is no proof the
+    // matching text is this round, so the boundary still gates.
+    let sent = sent_id.filter(|sid| !sid.is_empty());
+    let slice_start = if start >= msgs.len() {
+        match sent.and_then(|sid| msgs.iter().position(|m| m.role == "user" && m.id == sid)) {
+            Some(p) => p,
+            None => msgs.len(),
+        }
+    } else { start };
+    let slice = &msgs[slice_start..];
     // Issue #12 item 4: a known sent id is the ONLY identity for this
     // round — if it has not appeared yet, history is lagging and
     // nothing counts; never fall back to text, or a browser-side
@@ -160,7 +172,7 @@ pub fn state_after(
     // Without an id, only a normalized FULL-text equality counts:
     // substring (contains) matching adopted similar-but-other rounds.
     let needle = user_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let user_idx = match sent_id.filter(|sid| !sid.is_empty()) {
+    let user_idx = match sent {
         Some(sid) => slice.iter().position(|m| m.role == "user" && m.id == sid),
         None => slice.iter().position(|m| {
             m.role == "user" && !needle.is_empty()
@@ -171,7 +183,14 @@ pub fn state_after(
     let rest: Vec<&TranscriptMessage> = slice[user_idx + 1..].iter().take_while(|r| r.role != "user").collect();
     let after = rest.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ");
     let len = slice[user_idx].text.len() + rest.iter().map(|r| r.text.len()).sum::<usize>();
-    let approval = pending_card(rest.iter().copied());
+    // Issue #12 A: expiry evidence ("a user message follows the
+    // card") lives AFTER the truncated rest, so pending_card(rest)
+    // alone resurrects cross-round cards decide would reject. The
+    // card must be inside this round AND still pending over the
+    // whole history (same id).
+    let approval = pending_card(rest.iter().copied()).filter(|card| {
+        pending_card(msgs.iter()).is_some_and(|p| p.message_id == card.message_id)
+    });
     (true, direct_links(after.trim()), len, approval)
 }
 
@@ -620,6 +639,32 @@ mod round_scope_tests {
         // Empty sent id behaves as no id (text equality), not id match.
         let (saw, _, _, _) = state_after(&exact, "please continue", Some(&boundary), Some(""));
         assert!(saw);
+    }
+
+    #[test]
+    fn ask_cross_round_card_not_awaiting_and_window_slide_claims_by_id() {
+        // #12 A: card in this round, then a browser user message —
+        // decide rejects it, ask must not report awaiting either.
+        let boundary = AskBoundary { tail_id: Some("a0".into()), count: 1 };
+        let crossed = vec![msg("a0", "assistant", "prev"),
+            msg("u-hub", "user", "go"), card("c1", None),
+            msg("u-browser", "user", "new question"), msg("a2", "assistant", "answer")];
+        let (saw, _, _, approval) = state_after(&crossed, "go", Some(&boundary), Some("u-hub"));
+        assert!(saw && approval.is_none(), "cross-round card must not be awaiting: {approval:?}");
+        // Legit current card still awaiting.
+        let current = vec![msg("a0", "assistant", "prev"),
+            msg("u-hub", "user", "go"), card("c1", None)];
+        let (_, _, _, approval) = state_after(&current, "go", Some(&boundary), Some("u-hub"));
+        assert_eq!(approval.unwrap().message_id, "c1");
+        // #13 A: boundary tail slid out of the window, sent id +
+        // reply still inside — claim by id, keep partial.
+        let slid = vec![msg("u-hub", "user", "go"), msg("a1", "assistant", "partial reply")];
+        let gone = AskBoundary { tail_id: Some("a-gone".into()), count: 200 };
+        let (saw, after, _, _) = state_after(&slid, "go", Some(&gone), Some("u-hub"));
+        assert!(saw && after == "partial reply", "sent id in window claims the round");
+        // No sent id + slid boundary: text alone proves nothing.
+        let (saw, _, _, _) = state_after(&slid, "go", Some(&gone), None);
+        assert!(!saw);
     }
 
     #[test]

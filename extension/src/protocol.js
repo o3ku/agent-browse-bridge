@@ -11,7 +11,7 @@ export const PROTO_VERSION = 2;
 // with this literal still at 0.4.7). The literal is only the node-test
 // fallback; scripts/check-js.mjs fails CI if it drifts from the manifest.
 export const EXT_VERSION =
-  globalThis.chrome?.runtime?.getManifest?.()?.version || '0.4.31';
+  globalThis.chrome?.runtime?.getManifest?.()?.version || '0.4.32';
 export const DEFAULT_HUB_URL = 'ws://127.0.0.1:3220/api/ext';
 
 // Frame caps are asymmetric (protocol §1): hub -> extension carries only
@@ -109,6 +109,11 @@ export function hubUrlFromHostPort(host, port) {
 // to 3220. URL normalization drops an explicit default port, so those
 // store in the equivalent port-less form. Any other scheme is rejected
 // explicitly instead of being silently reinterpreted as a hostname.
+// Nothing is silently discarded (issue #13 G): a full URL's path must be
+// exactly /api/ext (no path, `/`, /api/ext/ and any other path are all
+// rejected) and neither form may carry a query or fragment, not even an
+// empty `?`/`#`. A bare address may likewise end in exactly /api/ext.
+// Port 0 is rejected in a full URL just as in the bare form.
 export function hubUrlFromAddress(address) {
   let a = String(address ?? '').trim();
   if (!a) throw new ExtError('invalid_params', '请填写 hub 地址');
@@ -121,6 +126,16 @@ export function hubUrlFromAddress(address) {
     if (url.username || url.password) {
       throw new ExtError('invalid_params', 'hub 地址不能带用户名/密码');
     }
+    // URL accepts port 0 (and normalizes 000 to 0); hubUrlFromHostPort
+    // already rejects it for the bare form, so reject it here too.
+    if (url.port === '0') {
+      throw new ExtError('invalid_params', 'hub 端口须为 1–65535');
+    }
+    // url.search/url.hash are '' for a bare trailing `?`/`#`, so check the
+    // raw text for those delimiters as well.
+    if (url.pathname !== '/api/ext' || url.search || url.hash || /[?#]/.test(a)) {
+      throw new ExtError('invalid_params', 'hub 地址路径须为 /api/ext，且不能带查询参数或片段');
+    }
     // URL.hostname for IPv6 already carries the brackets ([::1]).
     if (!validHubHost(url.hostname)) {
       throw new ExtError('invalid_params', 'hub 地址只能是 IP 或主机名');
@@ -128,7 +143,16 @@ export function hubUrlFromAddress(address) {
     const port = url.port ? `:${url.port}` : '';
     return `${url.protocol}//${url.hostname}${port}/api/ext`;
   }
-  a = a.replace(/\/.*$/, '');
+  if (/[?#]/.test(a)) {
+    throw new ExtError('invalid_params', 'hub 地址路径须为 /api/ext，且不能带查询参数或片段');
+  }
+  const slash = a.indexOf('/');
+  if (slash !== -1) {
+    if (a.slice(slash) !== '/api/ext') {
+      throw new ExtError('invalid_params', 'hub 地址路径须为 /api/ext，且不能带查询参数或片段');
+    }
+    a = a.slice(0, slash);
+  }
   const m = a.match(/^(\[[0-9A-Fa-f:]+\]|[^:]+)(?::(\d+))?$/);
   if (!m) throw new ExtError('invalid_params', 'hub 地址格式：主机或 主机:端口');
   return hubUrlFromHostPort(m[1], m[2] || 3220);
@@ -151,12 +175,23 @@ export function addressOfHubUrl(hubUrl) {
   return '127.0.0.1:3220';
 }
 
-// host:port a pairing token is bound to (protocol §10): a token is only ever
-// sent in a hello to the exact host:port it was paired with. Changing the hub
+// Binding key a pairing token is bound to (protocol §10), stored in the
+// pairedHost field: scheme://host:port, scheme included (issue #13 G) —
+// ws://h:3220 and wss://h:3220 are different addresses, so a token paired
+// over one protocol is never hello-ed over the other. A token is only ever
+// sent in a hello to the exact key it was paired with. Changing the hub
 // address means disconnecting from the old hub, dropping the old pairing and
 // pair_request-ing the new address for a fresh console confirmation.
-export function hostOfHubUrl(hubUrl) {
-  try { return new URL(hubUrl).host; } catch { return null; }
+// URL normalization makes an explicit default port (ws://h:80,
+// wss://h:443) key identically to the port-less form. A stored pre-scheme
+// key (bare host:port) never matches, so such a pairing is dropped and
+// re-paired rather than trusted under an unknown protocol.
+export function pairingKeyOfHubUrl(hubUrl) {
+  try {
+    const url = new URL(hubUrl);
+    if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return null;
+    return `${url.protocol}//${url.host}`;
+  } catch { return null; }
 }
 
 // Split a stored hubUrl back into the options page's host/port fields.

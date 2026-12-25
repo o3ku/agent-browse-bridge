@@ -128,7 +128,23 @@ pub fn spawn_remote_sync(ctx: &AdapterContext, nav: Arc<NavSync>, url: String) {
             nav.finish(seq);
             return;
         }
-        let nav_res = browse.navigate(&tab, &url).await;
+        // Issue #13 F: navigate can queue in the TabGate (60 s
+        // budget); a manual navigation / newer switch during the
+        // queue must cancel it BEFORE dispatch. Dropping the
+        // future removes its gate ticket (WaitGuard); once actually
+        // dispatched the page event re-checks below still apply.
+        let nav_fut = browse.navigate(&tab, &url);
+        tokio::pin!(nav_fut);
+        let nav_res = loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), &mut nav_fut).await {
+                Ok(r) => break r,
+                Err(_) if !nav.is_current(seq) => {
+                    log(format!("op=remote_sync site={site} id={} ms={} result=superseded via=queued-cancel", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+                    return;
+                }
+                Err(_) => continue,
+            }
+        };
         if let Err(e) = &nav_res {
             log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"navigate {url} 失败: {e}\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
             nav.finish(seq);

@@ -11,7 +11,7 @@ import {
   ExtError,
   backoffMs,
   byteLength,
-  hostOfHubUrl,
+  pairingKeyOfHubUrl,
   truncateMessage,
   validBrowserId,
 } from './protocol.js';
@@ -333,19 +333,22 @@ export class HubConnection {
       // NOT connect on their own (April 2026-12-24): pair_request only after
       // the user fills the hub address in options and clicks 配对/连接, which
       // persists pairRequested. A token is only valid for
-      // the host:port it was paired with (§10): changing the hub address means
-      // disconnecting from the old hub, clearing the old pairing and asking the
-      // new address afresh — never hello-ing the old token to a new host. A
-      // token without a usable browserId (old link flow) or without pairedHost
-      // (paired before this binding existed) is likewise dropped and re-paired.
-      const host = hostOfHubUrl(config.hubUrl);
+      // the scheme://host:port it was paired with (§10): changing the hub
+      // address — including ws<->wss on the same host:port — means
+      // disconnecting from the old hub, clearing the old pairing and asking
+      // the new address afresh — never hello-ing the old token to a new
+      // address or over a different protocol. A token without a usable
+      // browserId (old link flow), without pairedHost (paired before this
+      // binding existed), or with a pre-scheme pairedHost (bare host:port,
+      // protocol unknown) is likewise dropped and re-paired.
+      const pairingKey = pairingKeyOfHubUrl(config.hubUrl);
       this.currentHubUrl = config.hubUrl;
       this.pairing = !(config.token && validBrowserId(config.browserId)
-        && config.pairedHost && host && config.pairedHost === host);
+        && config.pairedHost && pairingKey && config.pairedHost === pairingKey);
       const pairRequested = !!config.pairRequested;
       if (this.pairing && config.token) {
-        if (config.pairedHost && host && config.pairedHost !== host) {
-          this.log(`hub 地址已变更（${config.pairedHost} -> ${host}），清除旧配对`);
+        if (config.pairedHost && pairingKey && config.pairedHost !== pairingKey) {
+          this.log(`hub 地址已变更（${config.pairedHost} -> ${pairingKey}），清除旧配对`);
         }
         await this.clearPairing();
         if (stale()) return;
@@ -774,7 +777,7 @@ export class HubConnection {
         await this.savePairing({
           token, browserId,
           hubUrl: this.currentHubUrl,
-          pairedHost: hostOfHubUrl(this.currentHubUrl),
+          pairedHost: pairingKeyOfHubUrl(this.currentHubUrl),
         });
       })();
       const saved = await this.pairingWrite.then(() => true, () => false);

@@ -18,7 +18,7 @@ import vm from 'node:vm';
 import { HubConnection } from '../src/connection.js';
 import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tabs.js';
 import { createChromeAdapter } from '../src/chrome-adapter.js';
-import { METHOD_TIMEOUTS_MS, PROTO_VERSION, backoffMs, detectBrowserKind, addressOfHubUrl, hostOfHubUrl, hubUrlFromAddress, hubUrlFromHostPort, parseHubUrl, validBrowserId } from '../src/protocol.js';
+import { METHOD_TIMEOUTS_MS, PROTO_VERSION, backoffMs, detectBrowserKind, addressOfHubUrl, hubUrlFromAddress, hubUrlFromHostPort, pairingKeyOfHubUrl, parseHubUrl, validBrowserId } from '../src/protocol.js';
 import { axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
 import { LogBook, redactSecrets } from '../src/logbook.js';
 
@@ -480,7 +480,7 @@ function defaultAxNodes() {
 function makeExtension({ hub, adapter, config, timers, now, logs, logEvents, retryStore = {} }) {
   // A config with a token simulates a completed pairing, which stores
   // pairedHost (§10); pass pairedHost: null explicitly for the legacy case.
-  if (config.token && config.pairedHost === undefined) config.pairedHost = hostOfHubUrl(config.hubUrl);
+  if (config.token && config.pairedHost === undefined) config.pairedHost = pairingKeyOfHubUrl(config.hubUrl);
   const tabs = new TabManager(adapter, {
     sendEvent: (event, params) => connection.sendEvent(event, params),
     timers,
@@ -566,6 +566,30 @@ await test('pure helpers: hub address, browser kind, browserId, backoff, eval se
   for (const bad of ['http://hub.example:3220/api/ext', 'https://hub.example/api/ext', 'ftp://hub.example/x']) {
     assert.throws(() => hubUrlFromAddress(bad), /ws/, `unsupported scheme rejected: ${bad}`);
   }
+  // Issue #13 G: port 0 in a full URL is rejected (bare form already was),
+  // and no path/query/fragment is silently discarded — the only path
+  // allowed is exactly /api/ext, in either form.
+  for (const bad of ['ws://hub.example:0/api/ext', 'wss://hub.example:0/api/ext',
+    'ws://[::1]:0/api/ext', 'ws://hub.example:000/api/ext']) {
+    assert.throws(() => hubUrlFromAddress(bad), /端口/, `port 0 rejected: ${bad}`);
+  }
+  assert.equal(hubUrlFromAddress('127.0.0.1:3220/api/ext'), 'ws://127.0.0.1:3220/api/ext',
+    'bare address ending in exactly /api/ext is allowed');
+  assert.equal(hubUrlFromAddress('[::1]:3220/api/ext'), 'ws://[::1]:3220/api/ext');
+  for (const bad of [
+    'ws://hub.example:3220', 'ws://hub.example:3220/', 'wss://hub.example',
+    'ws://hub.example:3220/other', 'ws://hub.example:3220/api',
+    'ws://hub.example:3220/api/ext/', 'ws://hub.example:3220/api/ext/extra',
+    'ws://hub.example:3220/api/ext?x=1', 'ws://hub.example:3220/api/ext#frag',
+    'ws://hub.example:3220/api/ext?', 'ws://hub.example:3220/api/ext#',
+    'ws://hub.example:3220?x=1', 'wss://hub.example/other?x=1#frag',
+    '127.0.0.1:3220/', '127.0.0.1:3220/other', '127.0.0.1:3220/api/ext/',
+    '127.0.0.1:3220/api/ext?x=1', '127.0.0.1:3220/api/ext#frag',
+    '127.0.0.1:3220?x=1', '127.0.0.1:3220#frag', 'hub.example/other',
+  ]) {
+    assert.throws(() => hubUrlFromAddress(bad), /\/api\/ext/,
+      `non-/api/ext path or query/fragment rejected, not dropped: ${bad}`);
+  }
   // addressOfHubUrl round-trips every normalized form; plain ws:port
   // still displays compactly, wss/port-less as the full URL.
   assert.equal(addressOfHubUrl('wss://hub.example:3220/api/ext'), 'wss://hub.example:3220/api/ext');
@@ -589,8 +613,23 @@ await test('pure helpers: hub address, browser kind, browserId, backoff, eval se
   assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36'), 'chrome');
   assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36 Helium/1.0'), 'helium');
   assert.equal(detectBrowserKind('', [{ brand: 'Helium' }, { brand: 'Chromium' }]), 'helium');
-  assert.equal(hostOfHubUrl('ws://192.168.1.5:3220/api/ext'), '192.168.1.5:3220');
-  assert.equal(hostOfHubUrl('not a url'), null);
+  // Issue #13 G: the token binding key includes the scheme, so ws and wss
+  // on the same host:port are different addresses; an explicit default
+  // port keys the same as the port-less form.
+  assert.equal(pairingKeyOfHubUrl('ws://192.168.1.5:3220/api/ext'), 'ws://192.168.1.5:3220');
+  assert.equal(pairingKeyOfHubUrl('wss://192.168.1.5:3220/api/ext'), 'wss://192.168.1.5:3220');
+  assert.notEqual(pairingKeyOfHubUrl('ws://hub.example:3220/api/ext'),
+    pairingKeyOfHubUrl('wss://hub.example:3220/api/ext'),
+    'ws<->wss same host:port: different binding keys');
+  assert.equal(pairingKeyOfHubUrl('ws://hub.example:80/api/ext'),
+    pairingKeyOfHubUrl('ws://hub.example/api/ext'));
+  assert.equal(pairingKeyOfHubUrl('wss://hub.example:443/api/ext'),
+    pairingKeyOfHubUrl('wss://hub.example/api/ext'));
+  assert.notEqual(pairingKeyOfHubUrl('ws://hub.example/api/ext'),
+    pairingKeyOfHubUrl('wss://hub.example:80/api/ext'));
+  assert.equal(pairingKeyOfHubUrl('ws://[::1]:3220/api/ext'), 'ws://[::1]:3220');
+  assert.equal(pairingKeyOfHubUrl('http://hub.example:3220/api/ext'), null);
+  assert.equal(pairingKeyOfHubUrl('not a url'), null);
   assert.equal(detectBrowserKind(''), 'unknown');
   assert.ok(validBrowserId('vivaldi-dell'));
   assert.ok(!validBrowserId('bad id!'));
@@ -1103,7 +1142,7 @@ await test('dispatch timeout, oversized outbound, proto_mismatch slow retry', as
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
   const connection = new HubConnection({
-    getConfig: async () => ({ hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell', pairedHost: 'x' }),
+    getConfig: async () => ({ hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell', pairedHost: 'ws://x' }),
     createSocket: hub.createSocket,
     handlers: {
       status: () => new Promise(() => {}), // never settles
@@ -1258,7 +1297,7 @@ await test('manual pairing: no auto-connect; click requests, approve hellos; rej
   await flush();
   assert.equal(config.token, token);
   assert.equal(config.browserId, 'edge-dell');
-  assert.equal(config.pairedHost, '127.0.0.1:3220', 'token bound to the paired host:port');
+  assert.equal(config.pairedHost, 'ws://127.0.0.1:3220', 'token bound to the paired scheme://host:port');
   assert.ok(hub.events.some((e) => e.event === 'pair_ack' && e.params.requestId === 'req-test-1'),
     'extension acked after persisting (hub counts the token delivered only then)');
   assert.equal(ext.connection.state, 'connected');
@@ -1359,6 +1398,56 @@ await test('hub address change clears pairing, never hellos old token to new hos
   assert.equal(ext2.connection.state, 'unpaired');
   assert.equal(hub2.hellos.length, 0);
   ext2.connection.stop();
+});
+
+
+// Issue #13 G: the binding key includes the scheme, so switching
+// ws<->wss on the same host:port is an address change — the old token is
+// cleared and never hello-ed over the other protocol. A pre-scheme stored
+// key (bare host:port) likewise never matches: protocol unknown, re-pair.
+await test('scheme change (ws<->wss same host:port) clears pairing, never hellos old token', async () => {
+  for (const [from, to] of [
+    ['ws://127.0.0.1:3220/api/ext', 'wss://127.0.0.1:3220/api/ext'],
+    ['wss://127.0.0.1:3220/api/ext', 'ws://127.0.0.1:3220/api/ext'],
+  ]) {
+    const hub = new MockHub({ tokens: { ['a'.repeat(64)]: 'edge-dell' } });
+    const config = {
+      hubUrl: from, token: 'a'.repeat(64),
+      browserId: 'edge-dell', browserKind: 'edge',
+    };
+    const ext = makeExtension({ hub, adapter: new FakeAdapter(), timers: new FakeTimers(), config });
+    await ext.connection.ensureConnected();
+    await flush();
+    assert.equal(ext.connection.state, 'connected', `paired over ${from}`);
+    assert.equal(hub.hellos.length, 1);
+    assert.equal(hub.hellos[0].url, from);
+    // User edits only the scheme (options save + restart).
+    config.hubUrl = to;
+    await ext.connection.restart();
+    await flush();
+    assert.equal(config.token, null, `old pairing cleared on ${from} -> ${to}`);
+    assert.equal(config.pairedHost, null);
+    assert.equal(ext.connection.state, 'unpaired', 'new protocol waits for manual 配对/连接');
+    assert.equal(hub.pendingPairs.length, 0);
+    assert.ok(!hub.hellos.some((h) => h.url === to),
+      `no hello (with the old token) was ever sent over ${to}`);
+    ext.connection.stop();
+  }
+
+  // Legacy pre-scheme binding key: even at the same host:port the token
+  // is dropped instead of being trusted under an unknown protocol.
+  const hub = new MockHub({ tokens: {} });
+  const config = {
+    hubUrl: 'ws://127.0.0.1:3220/api/ext', token: 'b'.repeat(64),
+    browserId: 'edge-dell', browserKind: 'edge', pairedHost: '127.0.0.1:3220',
+  };
+  const ext = makeExtension({ hub, adapter: new FakeAdapter(), timers: new FakeTimers(), config });
+  await ext.connection.ensureConnected();
+  await flush();
+  assert.equal(config.token, null, 'pre-scheme pairedHost cleared');
+  assert.equal(ext.connection.state, 'unpaired');
+  assert.equal(hub.hellos.length, 0, 'legacy token never hello-ed');
+  ext.connection.stop();
 });
 
 
@@ -2662,7 +2751,7 @@ function makeAuditConnection({ timers, sockets, handlers = {}, getConfig, retryS
     saveRetryState: async (state) => { retryStore.state = state; },
     getConfig: getConfig || (async () => ({
       hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64),
-      browserId: 'vivaldi-dell', pairedHost: 'x',
+      browserId: 'vivaldi-dell', pairedHost: 'ws://x',
     })),
     createSocket: (url) => {
       const socket = new AuditSocket(url);
@@ -2732,12 +2821,12 @@ await test('audit: restart races in-flight connect; connect exception backs off'
         await configGate;
         return {
           hubUrl: 'ws://old/api/ext', token: 'a'.repeat(64),
-          browserId: 'vivaldi-dell', pairedHost: 'old',
+          browserId: 'vivaldi-dell', pairedHost: 'ws://old',
         };
       }
       return {
         hubUrl: 'ws://new/api/ext', token: 'a'.repeat(64),
-        browserId: 'vivaldi-dell', pairedHost: 'new',
+        browserId: 'vivaldi-dell', pairedHost: 'ws://new',
       };
     },
   });
@@ -2767,7 +2856,7 @@ await test('audit: restart races in-flight connect; connect exception backs off'
       if (calls2 === 1) throw new Error('storage unavailable');
       return {
         hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64),
-        browserId: 'vivaldi-dell', pairedHost: 'x',
+        browserId: 'vivaldi-dell', pairedHost: 'ws://x',
       };
     },
   });
@@ -3284,7 +3373,7 @@ await test('hub deadlineMs caps dispatch; eval interrupted by navigation; site q
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
   const connection = new HubConnection({
-    getConfig: async () => ({ hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell', pairedHost: 'x' }),
+    getConfig: async () => ({ hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell', pairedHost: 'ws://x' }),
     createSocket: hub.createSocket,
     handlers: { eval: () => new Promise(() => {}) },
     timers, random: () => 0.5,
