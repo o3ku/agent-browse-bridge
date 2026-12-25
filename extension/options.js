@@ -1,8 +1,7 @@
-import { hostOfHubUrl, hubUrlFromHostPort, parseHubUrl } from './src/protocol.js';
+import { addressOfHubUrl, hostOfHubUrl, hubUrlFromAddress } from './src/protocol.js';
 import { API_PROBE_KEY, LOG_PANEL_KEY, LOG_STORAGE_KEY, LogBook } from './src/logbook.js';
 
-const hostInput = document.getElementById('host');
-const portInput = document.getElementById('port');
+const addressInput = document.getElementById('address');
 const statusBox = document.getElementById('status');
 const errorBox = document.getElementById('error');
 const pairMsg = document.getElementById('pairmsg');
@@ -65,18 +64,17 @@ async function refreshStatus() {
 
 async function load() {
   const stored = await chrome.storage.local.get(['hubUrl']);
-  const { host, port } = parseHubUrl(stored.hubUrl);
-  hostInput.value = host;
-  portInput.value = port;
+  addressInput.value = addressOfHubUrl(stored.hubUrl);
   await refreshStatus();
 }
 
-async function saveAddress(pair) {
+async function saveAddress() {
+  const pair = true;
   errorBox.textContent = '';
-  if (pair) { pairPending = true; pairMsg.textContent = '正在发送配对请求，等待 hub 授权…'; }
+  pairPending = true; pairMsg.textContent = '正在发送配对请求，等待 hub 授权…';
   let hubUrl;
   try {
-    hubUrl = hubUrlFromHostPort(hostInput.value, portInput.value);
+    hubUrl = hubUrlFromAddress(addressInput.value);
   } catch (e) {
     errorBox.textContent = e.message;
     return;
@@ -91,31 +89,15 @@ async function saveAddress(pair) {
   const pairedHost = stored.pairedHost || null; // no pairedHost = pre-binding token: re-pair too
   if (stored.token && pairedHost !== hostOfHubUrl(hubUrl)) {
     await chrome.storage.local.remove(['token', 'browserId', 'pairedHost', 'pairRequested']);
-    errorBox.textContent = pair
-      ? '地址已变更：已断开旧 hub 并清除旧配对，正在向新地址请求配对（在新 hub 控制台确认）'
-      : '地址已变更：已断开旧 hub 并清除旧配对；点「配对/连接」向新地址请求配对';
+    errorBox.textContent = '地址已变更：已断开旧 hub 并清除旧配对，正在向新地址请求配对（在新 hub 控制台确认）';
   }
-  await chrome.storage.local.set({ hubUrl, paused: false, ...(pair ? { pairRequested: true } : {}) });
-  if (pair) await chrome.runtime.sendMessage({ type: 'reconnect' }).catch(() => {});
+  await chrome.storage.local.set({ hubUrl, paused: false, pairRequested: true });
+  await chrome.runtime.sendMessage({ type: 'reconnect' }).catch(() => {});
   setTimeout(refreshStatus, 600);
 }
 
-document.getElementById('pair').addEventListener('click', () => saveAddress(true));
-document.getElementById('save').addEventListener('click', () => saveAddress(false));
-
-document.getElementById('repair').addEventListener('click', async () => {
-  errorBox.textContent = '';
-  pairPending = true; pairMsg.textContent = '正在发送配对请求，等待 hub 授权…';
-  // Drop the current token locally and ask the hub again; the console
-  // confirms and issues a fresh token. The old token is NOT revoked by this:
-  // it stays in the hub console's token list (and keeps the old node name
-  // occupied, so the new card may suggest a -2 name) until revoked there.
-  errorBox.textContent = '重新配对只清本地令牌：旧令牌仍在 hub 控制台令牌列表里占着旧节点名，不需要了请在那里吊销';
-  await chrome.storage.local.remove(['token', 'browserId', 'pairedHost']);
-  await chrome.storage.local.set({ paused: false, pairRequested: true });
-  await chrome.runtime.sendMessage({ type: 'reconnect' }).catch(() => {});
-  setTimeout(refreshStatus, 600);
-});
+document.getElementById('pair').addEventListener('click', saveAddress);
+addressInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveAddress(); });
 
 document.getElementById('unpair').addEventListener('click', async () => {
   errorBox.textContent = '';

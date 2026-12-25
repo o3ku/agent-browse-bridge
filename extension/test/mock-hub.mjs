@@ -18,7 +18,7 @@ import vm from 'node:vm';
 import { HubConnection } from '../src/connection.js';
 import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tabs.js';
 import { createChromeAdapter } from '../src/chrome-adapter.js';
-import { METHOD_TIMEOUTS_MS, PROTO_VERSION, backoffMs, detectBrowserKind, hostOfHubUrl, hubUrlFromHostPort, parseHubUrl, validBrowserId } from '../src/protocol.js';
+import { METHOD_TIMEOUTS_MS, PROTO_VERSION, backoffMs, detectBrowserKind, addressOfHubUrl, hostOfHubUrl, hubUrlFromAddress, hubUrlFromHostPort, parseHubUrl, validBrowserId } from '../src/protocol.js';
 import { axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
 import { LogBook, redactSecrets } from '../src/logbook.js';
 
@@ -538,6 +538,15 @@ await test('pure helpers: hub address, browser kind, browserId, backoff, eval se
   assert.throws(() => hubUrlFromHostPort('127.0.0.1', 70000), /端口/);
   assert.deepEqual(parseHubUrl('ws://127.0.0.1:3220/api/ext'), { host: '127.0.0.1', port: 3220 });
   assert.deepEqual(parseHubUrl(undefined), { host: '127.0.0.1', port: 3220 });
+  // Single hub address field (April 2026-12-25).
+  assert.equal(hubUrlFromAddress('127.0.0.1:3220'), 'ws://127.0.0.1:3220/api/ext');
+  assert.equal(hubUrlFromAddress('192.168.1.5'), 'ws://192.168.1.5:3220/api/ext');
+  assert.equal(hubUrlFromAddress('ws://192.168.1.5:4000/api/ext'), 'ws://192.168.1.5:4000/api/ext');
+  assert.equal(hubUrlFromAddress('[::1]:3220'), 'ws://[::1]:3220/api/ext');
+  assert.throws(() => hubUrlFromAddress(''), /地址/);
+  assert.throws(() => hubUrlFromAddress('evil.example:99999'), /端口/);
+  assert.equal(addressOfHubUrl('ws://192.168.1.5:4000/api/ext'), '192.168.1.5:4000');
+  assert.equal(addressOfHubUrl(undefined), '127.0.0.1:3220');
   assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36 Edg/131.0'), 'edge');
   assert.equal(detectBrowserKind('Mozilla/5.0 Chrome/131.0 Safari/537.36 Vivaldi/7.0'), 'vivaldi');
   assert.equal(detectBrowserKind('', [{ brand: 'Microsoft Edge' }, { brand: 'Chromium' }]), 'edge');

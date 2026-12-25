@@ -11,7 +11,7 @@ export const PROTO_VERSION = 2;
 // with this literal still at 0.4.7). The literal is only the node-test
 // fallback; scripts/check-js.mjs fails CI if it drifts from the manifest.
 export const EXT_VERSION =
-  globalThis.chrome?.runtime?.getManifest?.()?.version || '0.4.29';
+  globalThis.chrome?.runtime?.getManifest?.()?.version || '0.4.30';
 export const DEFAULT_HUB_URL = 'ws://127.0.0.1:3220/api/ext';
 
 // Frame caps are asymmetric (protocol §1): hub -> extension carries only
@@ -94,6 +94,28 @@ export function hubUrlFromHostPort(host, port) {
     throw new ExtError('invalid_params', 'hub 端口须为 1–65535');
   }
   return `ws://${h}:${p}/api/ext`;
+}
+
+// One hub address per extension (April 2026-12-25): the options page has a
+// single address field. Accept `host`, `host:port`, `[ipv6]:port`, or a
+// pasted ws://…/api/ext URL; port defaults to 3220.
+export function hubUrlFromAddress(address) {
+  let a = String(address ?? '').trim();
+  if (!a) throw new ExtError('invalid_params', '请填写 hub 地址');
+  if (/^wss?:\/\//i.test(a)) {
+    let url;
+    try { url = new URL(a); } catch { throw new ExtError('invalid_params', 'hub 地址无效'); }
+    return hubUrlFromHostPort(url.hostname.includes(':') ? `[${url.hostname}]` : url.hostname, url.port || 3220);
+  }
+  a = a.replace(/\/.*$/, '');
+  const m = a.match(/^(\[[0-9A-Fa-f:]+\]|[^:]+)(?::(\d+))?$/);
+  if (!m) throw new ExtError('invalid_params', 'hub 地址格式：主机或 主机:端口');
+  return hubUrlFromHostPort(m[1], m[2] || 3220);
+}
+
+// Display form of the stored hubUrl for the single address field.
+export function addressOfHubUrl(hubUrl) {
+  return hostOfHubUrl(hubUrl) || '127.0.0.1:3220';
 }
 
 // host:port a pairing token is bound to (protocol §10): a token is only ever

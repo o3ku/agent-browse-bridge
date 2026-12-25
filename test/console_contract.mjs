@@ -105,6 +105,12 @@ ok(html.includes('extStaleBanner') && html.includes('bundledExtVersion'),
 const optsHtml = read('extension/options.html');
 ok(optsHtml.includes('id="pair"') && optsHtml.includes('id="unpair"'),
   'options page has manual pair + disconnect buttons');
+// One hub address per extension: single field, no save/re-pair buttons.
+ok(optsHtml.includes('id="address"') && !optsHtml.includes('id="host"') && !optsHtml.includes('id="port"')
+  && !optsHtml.includes('id="save"') && !optsHtml.includes('id="repair"'),
+  'options page single hub address field only');
+ok(opts.includes('hubUrlFromAddress') && opts.includes('addressOfHubUrl'),
+  'options uses single-address parse/display');
 ok(opts.includes('paused: true'), 'disconnect pauses the extension');
 
 // Structured op logs + complex-scenario stress coverage (2026-12-24).
