@@ -905,9 +905,11 @@ fn sse(deps: Arc<WebDeps>) -> Response<Boxed> {
         loop {
             tokio::select! {
                 Ok((kind, e)) = sub.recv() => {
-                    // Page moved: status caches must not keep showing the old
-                    // current task/activity when the console re-reads status.
-                    if kind == "page" { if let Some(site) = e.get("site").and_then(|x| x.as_str()) { deps.sessions.invalidate_activity(site); } }
+                    // Page events are consumed ONCE by the hub itself
+                    // (Sessions' bus consumer invalidates that site's
+                    // snapshot, issue #13 item 4); SSE clients only
+                    // forward them, so cache state no longer depends
+                    // on a console being connected.
                     let ev = match kind { "log" => "log", "trace" => "trace", "inbound" => "inbound", "page" => "page", _ => "reply" };
                     if tx.send(frame(ev, &e)).await.is_err() { return; }
                 }

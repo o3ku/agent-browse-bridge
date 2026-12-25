@@ -65,12 +65,23 @@ pub struct Sessions {
     /// Sites whose browser is offline: skip activity/current probes until
     /// this instant (60 s), instead of a wait_connected burn per status poll.
     offline_until: Mutex<HashMap<SiteId, Instant>>,
-    /// Whole-map current-task cache (5 s): status polls every 2 s, the showing task changes only on open/create.
-    current_cache: Mutex<Option<(Instant, HashMap<SiteId, Option<Task>>)>>,
-    /// Single-flight guards for status probes: polls every 2 s must not
-    /// pile page evals onto the per-tab chain while one probe is still
-    /// running (that queue is what a chat switch waits behind).
-    current_busy: Arc<tokio::sync::Mutex<()>>,
+    /// Per-site current-task snapshot (issue #13 item 3): each site
+    /// carries its own timestamp, so one site's page event invalidates
+    /// only that site. The old whole-map cache meant a single node
+    /// changing forced every site to re-probe and status waited for
+    /// the slowest unrelated node (measured 508 ms with one slow
+    /// node among ten, vs 29 ms without).
+    current_cache: Mutex<HashMap<SiteId, (Instant, Option<Task>)>>,
+    /// Per-site snapshot generation, bumped on invalidate: a probe
+    /// that started before a page event must not resurrect its
+    /// pre-event value as a fresh snapshot after the event landed.
+    current_gen: Mutex<HashMap<SiteId, u64>>,
+    /// Per-site single-flight guards for current probes (item 5,
+    /// hub side): concurrent status polls share one in-flight probe
+    /// per site instead of piling page evals onto the per-tab chain
+    /// (that queue is what a chat switch waits behind); a busy site
+    /// answers from its last snapshot, other sites probe normally.
+    current_busy: Mutex<HashMap<SiteId, Arc<tokio::sync::Mutex<()>>>>,
     activities_busy: Arc<tokio::sync::Mutex<()>>,
     prevent_sleep: bool,
 }
@@ -79,7 +90,38 @@ impl Sessions {
     pub fn new(hub: Arc<Hub>) -> Arc<Self> { Self::with_prevent_sleep(hub, true) }
 
     pub fn with_prevent_sleep(hub: Arc<Hub>, prevent_sleep: bool) -> Arc<Self> {
-        Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), open_inflight: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(None), current_busy: Arc::new(tokio::sync::Mutex::new(())), activities_busy: Arc::new(tokio::sync::Mutex::new(())), prevent_sleep })
+        let sessions = Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), open_inflight: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(HashMap::new()), current_gen: Mutex::new(HashMap::new()), current_busy: Mutex::new(HashMap::new()), activities_busy: Arc::new(tokio::sync::Mutex::new(())), prevent_sleep });
+        // Issue #13 item 4: the HUB consumes page events once, here,
+        // instead of every SSE client invalidating caches as a side
+        // effect of forwarding. With no console connected, MCP/status
+        // readers still see fresh state; with five consoles, the
+        // invalidation still happens exactly once. Weak ref: the
+        // consumer exits when Sessions is dropped.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&sessions);
+            let mut sub = sessions.hub.bus.subscribe();
+            handle.spawn(async move {
+                loop {
+                    match sub.recv().await {
+                        Ok((kind, e)) => {
+                            let Some(s) = weak.upgrade() else { break };
+                            if kind == "page" {
+                                if let Some(site) = e.get("site").and_then(|x| x.as_str()) {
+                                    s.invalidate_activity(site);
+                                }
+                            }
+                        }
+                        // Lagged: some events were dropped; the 1.5 s
+                        // snapshot TTL bounds staleness, keep listening.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if weak.upgrade().is_none() { break; }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+        sessions
     }
 
     /// Tasks of one site; served from cache for 60 s unless `refresh`. Concurrent refreshes share one page read.
@@ -160,12 +202,18 @@ impl Sessions {
         out
     }
 
-    /// A page-change event arrived for this site: drop cached activity and
-    /// current-task so the next status read mirrors the remote page at once
-    /// (sidebar page-current mark), instead of up to 5 s later.
+    /// A page-change event arrived for this site: drop ONLY this
+    /// site's cached activity/current-task so the next status read
+    /// mirrors its remote page at once (sidebar page-current mark),
+    /// instead of up to 1.5 s later — other sites keep their
+    /// snapshots and are not re-probed (issue #13 item 3). A page
+    /// event also proves the browser is back, so its offline
+    /// backoff ends immediately and the site recalibrates.
     pub fn invalidate_activity(&self, site: &str) {
         self.activity_cache.lock().remove(site);
-        *self.current_cache.lock() = None;
+        self.current_cache.lock().remove(site);
+        *self.current_gen.lock().entry(site.to_string()).or_insert(0) += 1;
+        self.offline_until.lock().remove(site);
     }
 
     pub async fn blocked(&self) -> HashMap<SiteId, String> {
@@ -173,31 +221,67 @@ impl Sessions {
     }
 
     pub async fn current(&self) -> HashMap<SiteId, Option<Task>> {
-        if let Some((at, m)) = self.current_cache.lock().as_ref() {
-            if at.elapsed() < Duration::from_millis(1500) { return m.clone(); }
-        }
-        let Ok(_probe_guard) = self.current_busy.clone().try_lock_owned() else {
-            return self.current_cache.lock().as_ref().map(|(_, m)| m.clone()).unwrap_or_default();
-        };
-        // Sites in parallel: each leg is a page eval on its own tab.
-        let pairs: Vec<(SiteId, Option<Task>)> = futures::future::join_all(self.hub.sites().into_iter().map(|site| async move {
-            if self.offline_until.lock().get(&site).is_some_and(|t| Instant::now() < *t) {
-                return (site, None);
+        let sites = self.hub.sites();
+        // Fresh per-site snapshots answer from memory; only stale or
+        // invalidated sites are probed, so an unrelated slow node
+        // cannot delay this read (issue #13 item 3).
+        let mut out: HashMap<SiteId, Option<Task>> = HashMap::new();
+        let mut stale: Vec<SiteId> = Vec::new();
+        {
+            let mut cache = self.current_cache.lock();
+            cache.retain(|site, _| sites.contains(site));
+            for site in &sites {
+                match cache.get(site) {
+                    Some((at, t)) if at.elapsed() < Duration::from_millis(1500) => { out.insert(site.clone(), t.clone()); }
+                    _ => stale.push(site.clone()),
+                }
             }
+        }
+        if stale.is_empty() { return out; }
+        // Stale sites in parallel: each leg is a page eval on its own tab.
+        let pairs: Vec<(SiteId, Option<Task>, bool, u64)> = futures::future::join_all(stale.into_iter().map(|site| async move {
+            let cached = self.current_cache.lock().get(&site).map(|(_, t)| t.clone());
+            let gen = self.current_gen.lock().get(&site).copied().unwrap_or(0);
+            if self.offline_until.lock().get(&site).is_some_and(|t| Instant::now() < *t) {
+                // Last valid snapshot, not a fabricated "nowhere";
+                // not re-cached, so its age stays honest.
+                return (site, cached.flatten(), false, gen);
+            }
+            // Merge duplicate reads: another poll is already probing
+            // this site — answer from its last snapshot instead of
+            // queueing a second identical eval (item 5, hub side).
+            let key = self.current_busy.lock().entry(site.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
+            let Ok(_probe_guard) = key.try_lock_owned() else {
+                return (site, cached.flatten(), false, gen);
+            };
             // hark maps a project uuid to its name only after a listing (a cheap DOM read, no navigation).
             if family_of(&site) == "hark" { let _ = tokio::time::timeout(Duration::from_secs(3), self.tasks(&site, false)).await; }
             let a = self.hub.adapter(&site).ok();
-            let t = match a { Some(a) => tokio::time::timeout(Duration::from_secs(6), a.current_task()).await.ok().and_then(|r| r.ok()).flatten(), None => None };
-            (site, t)
+            // Probe failure keeps the last valid value (timestamp
+            // refreshed to bound re-probe cadence); unknown must not
+            // overwrite a known current task with "nowhere".
+            let t = match a {
+                Some(a) => match tokio::time::timeout(Duration::from_secs(6), a.current_task()).await {
+                    Ok(Ok(v)) => v,
+                    _ => cached.flatten(),
+                },
+                None => cached.flatten(),
+            };
+            (site, t, true, gen)
         })).await;
         // Enrich the page-current task from the last listing by identity:
         // with the sidebar collapsed (or an older extension) the page name
         // is unreadable and arrives as the raw URL, which matched nothing
         // in the sidebar even though the id was the listed chat's.
-        let mut out: HashMap<SiteId, Option<Task>> = pairs.into_iter().collect();
+        let mut probed: HashMap<SiteId, Option<Task>> = HashMap::new();
+        let mut cacheable: Vec<(SiteId, u64)> = Vec::new();
+        for (site, t, cache_it, gen) in pairs {
+            if cache_it { cacheable.push((site.clone(), gen)); }
+            probed.insert(site, t);
+        }
         {
             let cache = self.task_cache.lock();
-            for (site, cur) in out.iter_mut() {
+            for (site, cur) in probed.iter_mut() {
                 let Some(cur) = cur else { continue };
                 let Some(cid) = task_identity(cur) else { continue };
                 if let Some((_, tasks)) = cache.get(site) {
@@ -209,11 +293,22 @@ impl Sessions {
                 }
             }
         }
-        *self.current_cache.lock() = Some((Instant::now(), out.clone()));
+        {
+            let gens = self.current_gen.lock();
+            let mut cache = self.current_cache.lock();
+            for (site, gen) in &cacheable {
+                // Skip if a page event invalidated this site while
+                // the probe was in flight: the next read re-probes.
+                if gens.get(site).copied().unwrap_or(0) == *gen {
+                    if let Some(t) = probed.get(site) { cache.insert(site.clone(), (Instant::now(), t.clone())); }
+                }
+            }
+        }
+        out.extend(probed);
         out
     }
 
-    fn drop_current_cache(&self) { *self.current_cache.lock() = None; }
+    fn drop_current_cache(&self, site: &str) { self.current_cache.lock().remove(site); }
 
     async fn resolve(&self, r: &TaskRef) -> Result<(Task, Arc<dyn SiteAdapter>)> {
         let adapter = self.hub.adapter(&r.site)?;
@@ -420,7 +515,7 @@ impl Sessions {
         if !out.showing {
             bail!("[{}] 打开「{}」后页面仍未显示该会话（页面在 {}），拒绝显示其它会话内容", r.site, task.name, out.url);
         }
-        self.drop_current_cache();
+        self.drop_current_cache(&r.site);
         if out.showing && !out.url.is_empty() {
             let mut c = self.task_cache.lock();
             if let Some((_, tasks)) = c.get_mut(&r.site) { if let Some(x) = tasks.iter_mut().find(|t| t.name == task.name) { x.url = Some(out.url.clone()); } }
@@ -611,7 +706,7 @@ impl Sessions {
             Err(e) => { self.hub.bus.op("create", site, None, "", t0.elapsed().as_millis() as u64, "error", Some(&e.to_string())); return Err(e); }
         };
         self.task_cache.lock().remove(site);
-        self.drop_current_cache();
+        self.drop_current_cache(site);
         Ok(task)
     }
     pub async fn rename(&self, r: &TaskRef, name: &str) -> Result<()> {
@@ -729,6 +824,10 @@ mod stress_tests {
         older_msgs: Vec<TranscriptMessage>,
         older_has_more: bool,
         load_older_calls: usize,
+        // current-probe scripting (issue #13 items 3/4): count probes
+        // and optionally make this site the slow unrelated node.
+        current_calls: usize,
+        current_delay_ms: u64,
     }
     struct Fake {
         site: SiteId,
@@ -751,6 +850,20 @@ mod stress_tests {
     }
     fn ask_make(timeout_ms: u64) -> (Arc<Sessions>, Arc<Fake>, Arc<Bus>) {
         make_tracker(TrackerOptions { poll_ms: 10, quiet_polls: 2, timeout_ms })
+    }
+    fn make_two_sites() -> (Arc<Sessions>, Arc<Fake>, Arc<Fake>, Arc<Bus>) {
+        let mk = |site: &str| Arc::new(Fake { site: site.into(), st: Mutex::new(FakeState {
+            tasks: vec![task("aaa", "Alpha"), task("bbb", "Beta"), task("ccc", "Gamma")],
+            current: Some(task("aaa", "Alpha")), ..Default::default() }) });
+        let fast = mk("muse@fast");
+        let slow = mk("muse@slow");
+        slow.st.lock().current_delay_ms = 300;
+        let bus = Arc::new(Bus::default());
+        let mut adapters: HashMap<SiteId, Arc<dyn SiteAdapter>> = HashMap::new();
+        adapters.insert("muse@fast".into(), fast.clone() as Arc<dyn SiteAdapter>);
+        adapters.insert("muse@slow".into(), slow.clone() as Arc<dyn SiteAdapter>);
+        let hub = Hub::new(adapters, TrackerOptions::default(), bus.clone());
+        (Sessions::with_prevent_sleep(hub, false), fast, slow, bus)
     }
     fn msg(id: &str, role: &str, text: &str) -> TranscriptMessage {
         TranscriptMessage { id: id.into(), role: role.into(), text: text.into(), ..Default::default() }
@@ -778,11 +891,15 @@ mod stress_tests {
         async fn activity(&self) -> Result<Activity> { Ok(Activity::default()) }
         async fn recover(&self) -> Result<()> { Ok(()) }
         async fn current_task(&self) -> Result<Option<Task>> {
-            let st = self.st.lock();
-            if st.offline { bail!("not_connected: extension offline"); }
-            Ok(st.current.clone().map(|mut t| {
-                if st.name_unknown { t.name = t.url.clone().unwrap_or_default(); } t
-            }))
+            let (delay, out) = { let mut st = self.st.lock();
+                st.current_calls += 1;
+                if st.offline { bail!("not_connected: extension offline"); }
+                let out = st.current.clone().map(|mut t| {
+                    if st.name_unknown { t.name = t.url.clone().unwrap_or_default(); } t
+                });
+                (st.current_delay_ms, out) };
+            if delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
+            Ok(out)
         }
         async fn list_tasks(&self) -> Result<Vec<Task>> {
             let st = self.st.lock();
@@ -922,6 +1039,45 @@ mod stress_tests {
         assert!(new_out.showing && new_out.messages[0].text == "content of aaa");
         assert_eq!(fake.st.lock().current.as_ref().unwrap().id, "aaa",
             "final page state is the last switch (A), not the older B");
+    }
+
+    #[tokio::test]
+    async fn concurrent_a_b_c_a_final_binding_is_a() {
+        // Issue #13 item 2, explicit A->B->C->A: B is in flight
+        // (gated inside open_task), C queues, then A queues last.
+        // Neither the in-flight B nor the queued C may land last;
+        // the final page binding must be A, with B and C reported
+        // superseded — not merely ignored after landing.
+        let (s, fake, _bus) = make();
+        let (entered, release) = { let mut st = fake.st.lock();
+            st.gate_task = Some("bbb".into());
+            (st.gate_entered.clone(), st.gate_release.clone()) };
+        let s1 = s.clone();
+        let b = tokio::spawn(async move { s1.open(&r("bbb", "Beta")).await });
+        entered.notified().await; // B holds the site lock inside open_task
+        let wait_seq = |s: &Arc<Sessions>, want: u64| {
+            let s = s.clone();
+            async move {
+                for _ in 0..2000 {
+                    if s.open_seq.lock().get("muse@node").copied().unwrap_or(0) >= want { return; }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                panic!("open_seq never reached {want}");
+            }
+        };
+        let s2 = s.clone();
+        let c = tokio::spawn(async move { s2.open(&r("ccc", "Gamma")).await });
+        wait_seq(&s, 2).await; // C registered before A: order is B, C, A
+        let s3 = s.clone();
+        let a = tokio::spawn(async move { s3.open(&r("aaa", "Alpha")).await });
+        wait_seq(&s, 3).await;
+        release.notify_one();
+        assert_eq!(b.await.unwrap().unwrap().superseded, Some(true), "in-flight B superseded");
+        assert_eq!(c.await.unwrap().unwrap().superseded, Some(true), "queued C superseded, never lands");
+        let a_out = a.await.unwrap().unwrap();
+        assert!(a_out.showing && a_out.messages[0].text == "content of aaa", "final A shows its own content");
+        assert_eq!(fake.st.lock().current.as_ref().unwrap().id, "aaa",
+            "A->B->C->A final binding is A");
     }
 
     #[tokio::test]
@@ -1137,6 +1293,51 @@ mod stress_tests {
             .await.expect("older must not deadlock").unwrap();
         assert_eq!(out["hasMoreOlder"], false);
         assert_eq!(out["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn per_site_current_snapshot_and_hub_event_consumption() {
+        // Issue #13 items 3+4: one site changing must not re-probe
+        // (or wait for) an unrelated slow site, and the hub itself
+        // consumes the page event — no SSE client is involved here.
+        let (s, fast, slow, bus) = make_two_sites();
+        let cur = s.current().await;
+        assert_eq!(cur["muse@fast"].as_ref().unwrap().id, "aaa");
+        assert_eq!(cur["muse@slow"].as_ref().unwrap().id, "aaa");
+        assert_eq!((fast.st.lock().current_calls, slow.st.lock().current_calls), (1, 1));
+        // Both pages move; only fast is invalidated. Slow must answer
+        // from its snapshot (still aaa, no new probe, no 300 ms wait).
+        fast.st.lock().current = Some(task("bbb", "Beta"));
+        slow.st.lock().current = Some(task("ccc", "Gamma"));
+        s.invalidate_activity("muse@fast");
+        let t0 = Instant::now();
+        let cur = s.current().await;
+        assert!(t0.elapsed() < Duration::from_millis(250),
+            "unrelated slow node must not delay the read: {:?}", t0.elapsed());
+        assert_eq!(cur["muse@fast"].as_ref().unwrap().id, "bbb", "invalidated site re-probed");
+        assert_eq!(cur["muse@slow"].as_ref().unwrap().id, "aaa", "other site keeps its snapshot");
+        assert_eq!((fast.st.lock().current_calls, slow.st.lock().current_calls), (2, 1),
+            "only the changed site was re-probed");
+        // Hub-side event consumption: a page event alone (no console,
+        // no explicit invalidate call) refreshes that site's snapshot.
+        fast.st.lock().current = Some(task("ccc", "Gamma"));
+        bus.page_event("muse@fast", "navigated");
+        let mut seen = String::new();
+        for _ in 0..200 {
+            seen = s.current().await["muse@fast"].as_ref().map(|t| t.id.clone()).unwrap_or_default();
+            if seen == "ccc" { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(seen, "ccc", "page event consumed by hub without any SSE client");
+        assert_eq!(slow.st.lock().current_calls, 1, "slow site still never re-probed");
+        // Duplicate concurrent reads merge: many simultaneous polls
+        // after invalidation share one probe of the changed site.
+        s.invalidate_activity("muse@fast");
+        let before = fast.st.lock().current_calls;
+        let polls: Vec<_> = (0..8).map(|_| { let s = s.clone(); tokio::spawn(async move { s.current().await }) }).collect();
+        for p in polls { p.await.unwrap(); }
+        let probes = fast.st.lock().current_calls - before;
+        assert!(probes <= 2, "concurrent polls must share the in-flight probe, got {probes} probes");
     }
 
     #[tokio::test]

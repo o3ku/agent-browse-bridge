@@ -78,49 +78,84 @@ impl Drop for GateGuard {
         self.0.notify.notify_waiters();
     }
 }
+/// Cancellation-safe queue ticket (issue #13 P0): once enqueued, the
+/// ticket must leave the queue on EVERY exit — granted, internal
+/// deadline, outer timeout dropping the acquire future, or task
+/// abort. Before this guard, an outer timeout (e.g. the 4 s activity
+/// cap around a longer-budget high-lane eval) dropped the future
+/// with its ticket still at the head: holder=none yet both lanes
+/// blocked forever, since GateGuard::drop only clears the holder.
+/// `armed` is cleared when the ticket is granted (popped) or already
+/// removed by the internal-timeout path, so Drop never cleans twice;
+/// a real removal wakes successors (the new head may now be eligible
+/// while the holder is already gone).
+struct WaitGuard { gate: Arc<TabGate>, high: bool, ticket: Option<u64> }
+impl WaitGuard {
+    /// Remove the ticket if still queued; returns whether it was.
+    fn disarm_remove(&mut self) -> bool {
+        let Some(t) = self.ticket.take() else { return false };
+        let mut st = self.gate.state.lock();
+        let q = if self.high { &mut st.high_queue } else { &mut st.low_queue };
+        let before = q.len();
+        q.retain(|x| *x != t);
+        q.len() != before
+    }
+}
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if self.disarm_remove() { self.gate.notify.notify_waiters(); }
+    }
+}
 impl TabGate {
     async fn acquire(self: &Arc<Self>, name: &str, high: bool, deadline: Instant) -> std::result::Result<GateGuard, String> {
-        let mut ticket: Option<u64> = None;
+        let mut wait = WaitGuard { gate: self.clone(), high, ticket: None };
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let mut st = self.state.lock();
-                let eligible = st.holder.is_none() && match ticket {
+                let eligible = st.holder.is_none() && match wait.ticket {
                     None => st.high_queue.is_empty() && (high || st.low_queue.is_empty()),
                     Some(t) => if high { st.high_queue.front() == Some(&t) }
                                else { st.high_queue.is_empty() && st.low_queue.front() == Some(&t) },
                 };
                 if eligible {
-                    if let Some(t) = ticket {
+                    if let Some(t) = wait.ticket.take() {
+                        // Granted: pop our ticket and disarm the guard
+                        // (ticket=None) so its Drop cannot remove a
+                        // successor or wake spuriously.
                         let q = if high { &mut st.high_queue } else { &mut st.low_queue };
                         if q.front() == Some(&t) { q.pop_front(); }
                     }
                     st.holder = Some((name.to_string(), Instant::now()));
                     return Ok(GateGuard(self.clone()));
                 }
-                if ticket.is_none() {
+                if wait.ticket.is_none() {
                     st.next_ticket += 1;
                     let t = st.next_ticket;
-                    ticket = Some(t);
+                    wait.ticket = Some(t);
                     if high { st.high_queue.push_back(t); } else { st.low_queue.push_back(t); }
                 }
             }
             let remain = deadline.saturating_duration_since(Instant::now());
             if remain.is_zero() || tokio::time::timeout(remain, notified).await.is_err() {
-                let mut st = self.state.lock();
-                if let Some(t) = ticket {
-                    let q = if high { &mut st.high_queue } else { &mut st.low_queue };
-                    q.retain(|x| *x != t);
-                }
+                // Internal deadline: remove via the guard (disarms it),
+                // then report post-removal waiter counts.
+                let removed = wait.disarm_remove();
+                let st = self.state.lock();
                 let holder = st.holder.as_ref().map(|(n, t)| format!("{n} for {:.1}s", t.elapsed().as_secs_f64())).unwrap_or_else(|| "none".into());
                 let diag = format!("queue: holder={holder} high_waiters={} low_waiters={}", st.high_queue.len(), st.low_queue.len());
                 drop(st);
-                self.notify.notify_waiters();
+                if removed { self.notify.notify_waiters(); }
                 return Err(diag);
             }
         }
+    }
+    #[cfg(test)]
+    fn queue_lens(&self) -> (usize, usize, bool) {
+        let st = self.state.lock();
+        (st.high_queue.len(), st.low_queue.len(), st.holder.is_some())
     }
 }
 
@@ -921,6 +956,123 @@ mod ext_request_tests {
         assert_eq!(high.await.unwrap().unwrap(), "high", "list jumps queued poll");
         // high guard dropped at end of its task; low proceeds next.
         assert_eq!(low.await.unwrap().unwrap(), "low");
+        assert_eq!(gate.queue_lens(), (0, 0, false), "queues drain to zero");
+    }
+    async fn wait_queue(gate: &Arc<TabGate>, high: usize, low: usize) {
+        // Deterministic enqueue sync: poll queue state, never guess
+        // with a fixed sleep that a loaded CI box can outrun.
+        for _ in 0..2000 {
+            let (h, l, _) = gate.queue_lens();
+            if h == high && l == low { return; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("queue never reached high={high} low={low}: {:?}", gate.queue_lens());
+    }
+    #[tokio::test]
+    async fn tab_gate_outer_timeout_head_ticket_does_not_block_lanes() {
+        // Issue #13 repro: holder + high waiter whose OUTER timeout
+        // (40 ms) fires long before its internal deadline. The ticket
+        // must be gone, and after the holder releases both lanes must
+        // acquire without reconnect — previously holder=none with
+        // high_waiters=1 blocked high AND low forever.
+        let gate = Arc::new(TabGate::default());
+        let far = Instant::now() + Duration::from_secs(5);
+        let holder = gate.acquire("eval", false, far).await.unwrap();
+        let g = gate.clone();
+        let cancelled = tokio::time::timeout(Duration::from_millis(40),
+            async move { g.acquire("status", true, far).await }).await;
+        assert!(cancelled.is_err(), "outer timeout must fire");
+        assert_eq!(gate.queue_lens(), (0, 0, true), "cancelled head ticket removed while holder still held");
+        drop(holder);
+        for high in [true, false] {
+            let permit = tokio::time::timeout(Duration::from_millis(500),
+                gate.acquire("eval", high, far)).await
+                .expect("lane must not stay blocked after cancellation").unwrap();
+            drop(permit);
+        }
+        assert_eq!(gate.queue_lens(), (0, 0, false));
+    }
+    #[tokio::test]
+    async fn tab_gate_abort_head_and_non_head_tickets_are_removed() {
+        // Abort of the high head: queued low successor proceeds once
+        // the holder releases (removal wakes successors).
+        let gate = Arc::new(TabGate::default());
+        let far = Instant::now() + Duration::from_secs(5);
+        let holder = gate.acquire("eval", false, far).await.unwrap();
+        let g = gate.clone();
+        let head = tokio::spawn(async move { g.acquire("status", true, far).await.map(|_| "head") });
+        wait_queue(&gate, 1, 0).await;
+        let g = gate.clone();
+        let low = tokio::spawn(async move { g.acquire("eval", false, far).await.map(|_| "low") });
+        wait_queue(&gate, 1, 1).await;
+        head.abort();
+        assert!(head.await.unwrap_err().is_cancelled());
+        assert_eq!(gate.queue_lens(), (0, 1, true), "aborted head removed, successor stays queued");
+        drop(holder);
+        assert_eq!(tokio::time::timeout(Duration::from_millis(500), low).await
+            .expect("low successor must wake").unwrap().unwrap(), "low");
+        assert_eq!(gate.queue_lens(), (0, 0, false));
+
+        // Abort of a NON-head ticket (both lanes): the head still
+        // proceeds in order and nothing is left behind.
+        let holder = gate.acquire("eval", false, far).await.unwrap();
+        let g = gate.clone();
+        let first = tokio::spawn(async move { g.acquire("eval", true, far).await.map(|_| "first") });
+        wait_queue(&gate, 1, 0).await;
+        let g = gate.clone();
+        let second = tokio::spawn(async move { g.acquire("eval", true, far).await.map(|_| "second") });
+        wait_queue(&gate, 2, 0).await;
+        let g = gate.clone();
+        let low1 = tokio::spawn(async move { g.acquire("eval", false, far).await.map(|_| "low1") });
+        wait_queue(&gate, 2, 1).await;
+        let g = gate.clone();
+        let low2 = tokio::spawn(async move { g.acquire("eval", false, far).await.map(|_| "low2") });
+        wait_queue(&gate, 2, 2).await;
+        second.abort(); low2.abort();
+        assert!(second.await.unwrap_err().is_cancelled());
+        assert!(low2.await.unwrap_err().is_cancelled());
+        assert_eq!(gate.queue_lens(), (1, 1, true), "non-head tickets removed, heads intact");
+        drop(holder);
+        assert_eq!(first.await.unwrap().unwrap(), "first");
+        assert_eq!(low1.await.unwrap().unwrap(), "low1");
+        assert_eq!(gate.queue_lens(), (0, 0, false));
+    }
+    #[tokio::test]
+    async fn tab_gate_outer_timeout_low_head_and_internal_timeout_clean_up() {
+        let gate = Arc::new(TabGate::default());
+        let far = Instant::now() + Duration::from_secs(5);
+        let holder = gate.acquire("eval", false, far).await.unwrap();
+        // Low head dropped by an outer timeout; a low successor queued
+        // behind it must still get the gate after release.
+        let g = gate.clone();
+        let low_head = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(40), g.acquire("poll", false, far)).await
+        });
+        wait_queue(&gate, 0, 1).await;
+        let g = gate.clone();
+        let low_next = tokio::spawn(async move { g.acquire("eval", false, far).await.map(|_| "next") });
+        wait_queue(&gate, 0, 2).await;
+        assert!(low_head.await.unwrap().is_err(), "outer timeout fired");
+        assert_eq!(gate.queue_lens(), (0, 1, true), "only the cancelled low ticket is gone");
+        // Internal (own-deadline) timeout in each lane: error diag,
+        // ticket removed exactly once, queues back to the successor.
+        let diag = gate.acquire("status", true, Instant::now() + Duration::from_millis(30)).await.err().unwrap();
+        assert!(diag.contains("holder=eval") && diag.contains("high_waiters=0") && diag.contains("low_waiters=1"), "{diag}");
+        let diag = gate.acquire("poll", false, Instant::now() + Duration::from_millis(30)).await.err().unwrap();
+        assert!(diag.contains("high_waiters=0") && diag.contains("low_waiters=1"), "{diag}");
+        assert_eq!(gate.queue_lens(), (0, 1, true));
+        drop(holder);
+        assert_eq!(tokio::time::timeout(Duration::from_millis(500), low_next).await
+            .expect("successor completes after cancellations").unwrap().unwrap(), "next");
+        assert_eq!(gate.queue_lens(), (0, 0, false), "queues drain to zero");
+        // Granted path disarms the guard: a normal acquire/release
+        // cycle leaves no ticket and the next waiter is unaffected.
+        let p = gate.acquire("eval", true, far).await.unwrap();
+        assert_eq!(gate.queue_lens(), (0, 0, true));
+        drop(p);
+        let p = tokio::time::timeout(Duration::from_millis(500), gate.acquire("eval", false, far)).await.unwrap().unwrap();
+        drop(p);
+        assert_eq!(gate.queue_lens(), (0, 0, false));
     }
     #[test]
     fn relay_vocabulary_maps_to_protocol_methods() {
