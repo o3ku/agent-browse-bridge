@@ -42,6 +42,12 @@ ok(html.includes("confirmDialog({ title: '吊销配对'"), 'revoke uses custom c
 ok(html.includes("r.ok !== true"), 'revoke checks hub ok field');
 ok(html.includes('/api/ext/tokens/revoke'), 'revoke API wired');
 ok(html.includes('/api/ext/nodes/rename'), 'rename API wired');
+// Site rows: actions right-aligned as one group (columns), no per-button
+// margin-left:auto spreading them by hint length (April 2026-12-25).
+ok(html.includes('#siteList .siteactions { margin-left:auto;') && !html.includes('#siteList .linkrow button { margin-left:auto; }'), 'site actions right-aligned as a group');
+ok(html.includes('class="ghost sm ph"'), 'missing revoke keeps column via placeholder');
+// Pairing success copy stays minimal (no restart reassurance).
+ok(!html.includes('无需重启') && !html.includes('不用重启'), 'pairing success has no restart copy');
 
 // Sites area: paired nodes only, no delete-site anywhere.
 ok(!html.includes('data-delsite') && !html.includes('删除站点'), 'no delete-site UI');

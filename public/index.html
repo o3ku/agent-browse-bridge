@@ -149,7 +149,10 @@
   .pairrow input:focus { outline:none; border-color:var(--acc); }
   .pairmsg { display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:13px; }
   #siteList .linkrow { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px; }
-  #siteList .linkrow button { margin-left:auto; }
+  /* Actions as one right-aligned group so 改节点名/吊销 form columns across
+     rows (per-button margin-left:auto spread them by hint length). */
+  #siteList .siteactions { margin-left:auto; display:flex; gap:8px; flex:none; }
+  #siteList .siteactions .ph { visibility:hidden; }
   #siteList .adot { flex:none; width:8px; height:8px; border-radius:50%; background:var(--mut); }
   #siteList .adot.idle { background:var(--mut); } #siteList .adot.busy { background:var(--ok); } #siteList .adot.await { background:#f37a1f; border-radius:2px; transform:rotate(45deg) scale(.9); }
   #siteList .adot.blocked, #siteList .adot.auth { background:var(--err); } #siteList .adot.offline { background:transparent; border:1.5px solid var(--mut); width:6px; height:6px; }
@@ -2486,7 +2489,7 @@
       if (r.explicitDriver) {
         setPairMsg('已配对：' + r.browser + '，但 driver 是显式设置，未自动生成站点', true); toast('已配对：' + r.browser + '，但 driver: ' + r.explicitDriver + ' 是显式设置，未自动生成站点，页面仍走 Browse；在设置「连接」改 driver 为 extension（或清空）保存后即生效', 'error');
       } else {
-        setPairMsg('已配对：' + r.browser + '，站点已绑定，无需重启'); toast('已配对：' + r.browser + '，站点已绑定，无需重启');
+        setPairMsg('已配对：' + r.browser); toast('已配对：' + r.browser);
       }
     } catch (e) { setPairMsg('配对失败：' + e.message, true); toast('配对失败：' + e.message, 'error'); await loadExt(true); }
     finally { pairBusy.delete(id); renderPairBoxes(extInfo?.pendingPairs || []); }
@@ -2782,8 +2785,9 @@
       return '<div class="linkrow"><span class="dot ' + (b.connected ? 'ok' : 'err') + '"></span>'
         + '<b class="mono">' + esc(b.id) + '</b>'
         + '<span class="hint">' + (b.connected ? '已连接 · 扩展 ' + esc(b.extVersion || '?') : '已配对 · 未连接') + ' · 站点 ' + esc((b.sites || []).join(', ') || '-') + '</span>'
-        + '<button class="ghost sm" data-renamenode="' + esc(b.id) + '"' + (siteBusy ? ' disabled' : '') + '>改节点名</button>'
-        + (tok ? '<button class="ghost sm" data-revokeext="' + esc(tok.id) + '"' + (siteBusy ? ' disabled' : '') + '>吊销</button>' : '')
+        + '<span class="siteactions"><button class="ghost sm" data-renamenode="' + esc(b.id) + '"' + (siteBusy ? ' disabled' : '') + '>改节点名</button>'
+        + (tok ? '<button class="ghost sm" data-revokeext="' + esc(tok.id) + '"' + (siteBusy ? ' disabled' : '') + '>吊销</button>'
+               : '<button class="ghost sm ph" aria-hidden="true" tabindex="-1" disabled>吊销</button>') + '</span>'
         + '</div>';
     }).join('');
     setHtml(box, nodeRows || '<p class="hint">暂无已配对节点：在扩展选项页填 hub 地址点「配对/连接」，在此确认。</p>');
