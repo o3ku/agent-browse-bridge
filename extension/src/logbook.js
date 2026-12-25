@@ -12,7 +12,9 @@
 //     flooding the ring (a hub that is down reconnects on a backoff loop
 //     and would otherwise evict everything else within minutes).
 
-export const LOG_CAPACITY = 200;
+// 600: a muse [store] structure dump is dozens of chunked lines and
+// must survive alongside [api] traffic until April copies the log.
+export const LOG_CAPACITY = 600;
 // Repeats of the same level+category+message within this window merge
 // into the existing entry (count += 1, lastTs moves) rather than append.
 export const LOG_MERGE_WINDOW_MS = 60_000;

@@ -12,6 +12,18 @@
 // function name + file basename:line (query strings stripped), data
 // type/byte length. No message bodies, no tokens.
 //
+// Phase 2 (v0.3.104): April's phase-1 log located the page globals
+// __hatch_store__ (zustand), __HATCH_GATEWAY_INIT__,
+// __hatchEarlyGatewayRuntimeState and __HATCH_GATEWAY_QUERY_QUEUE__.
+// This phase dumps their STRUCTURE (key names / types / function
+// names+arity / array+map sizes; string values only as lengths,
+// sensitive keys only as types — never bodies or token values) and
+// subscribes to the store, reporting which top-level keys change
+// when the user switches chats / sends. That identifies the session
+// list, current session, send action and status fields so the next
+// step can call page actions directly and delete the muse DOM
+// adapter. Lines are prefixed "[store]".
+//
 // Lines go through the same bridge channel as api-probe.js
 // ({__abApiProbe:1, line}, "[locate] ..." prefix). Because this runs
 // at document_start, the ISOLATED bridge may not be listening yet:
@@ -32,7 +44,7 @@
     if (state.stopped) return;
     const clean = `[locate] ${String(line)}`.slice(0, 460);
     queue.push(clean);
-    if (queue.length > 200) queue.shift();
+    if (queue.length > 400) queue.shift();
     post(clean);
   };
   const flush = () => { for (const line of queue) post(line); flushed += 1; };
@@ -155,11 +167,185 @@
     window.addEventListener('load', () => scanGlobals('window-load'), { once: true });
   }
 
+  // ---- Phase 2: __hatch_store__ / gateway structure dump ----
+  const SENSITIVE = /token|secret|password|passwd|authorization|credential|cookie|api[-_]?key|private/i;
+  const CANDIDATE = /thread|chat|session|conversation|message|send|gateway|rpc|client|socket|current|active|selected|busy|stream|approval|choice|quota|account|composer|draft|unread|title|archive|rename|delete|create|stop|cancel|upload|attach|file|image|model|status|connect/i;
+  // Structure-only skeleton: key names, types, function name/arity,
+  // container sizes, string lengths. Never a value.
+  const skeleton = (v, depth, seen, keyName) => {
+    try {
+      if (keyName && SENSITIVE.test(keyName)) return typeof v;
+      if (v === null) return 'null';
+      const t = typeof v;
+      if (t === 'string') return `string(${v.length})`;
+      if (t === 'function') return `fn:${(v.name || 'anon').slice(0, 40)}/${v.length}`;
+      if (t !== 'object') return t;
+      if (seen.has(v)) return '<cycle>';
+      if (typeof Date !== 'undefined' && v instanceof Date) return 'date';
+      if (typeof Promise !== 'undefined' && v instanceof Promise) return 'promise';
+      seen.add(v);
+      try {
+        if (Array.isArray(v)) {
+          if (depth <= 0 || v.length === 0) return `array(${v.length})`;
+          const parts = [];
+          for (const item of v.slice(0, 3)) {
+            const s = skeleton(item, depth - 1, seen, '');
+            if (!parts.includes(s)) parts.push(s);
+          }
+          return `array(${v.length})[${parts.join('|').slice(0, 300)}]`;
+        }
+        if (typeof Map !== 'undefined' && v instanceof Map) {
+          if (depth <= 0 || v.size === 0) return `map(${v.size})`;
+          const [k, val] = v.entries().next().value;
+          return `map(${v.size}){${typeof k}=>${skeleton(val, depth - 1, seen, '')}}`;
+        }
+        if (typeof Set !== 'undefined' && v instanceof Set) {
+          if (depth <= 0 || v.size === 0) return `set(${v.size})`;
+          return `set(${v.size})[${skeleton(v.values().next().value, depth - 1, seen, '')}]`;
+        }
+        const keys = Object.keys(v);
+        const ctor = v.constructor && v.constructor.name && v.constructor.name !== 'Object'
+          ? `${String(v.constructor.name).slice(0, 32)}` : '';
+        if (depth <= 0) {
+          return `${ctor}{${keys.slice(0, 24).join(',')}${keys.length > 24 ? `,+${keys.length - 24}` : ''}}`;
+        }
+        const body = keys.slice(0, 24)
+          .map((k) => `${k}:${skeleton(v[k], depth - 1, seen, k)}`).join(',');
+        return `${ctor}{${body}${keys.length > 24 ? `,+${keys.length - 24}` : ''}}`;
+      } finally { seen.delete(v); }
+    } catch { return '?'; }
+  };
+  const skel = (v, depth, keyName) => skeleton(v, depth, new Set(), keyName || '');
+  // Long skeletons split into numbered chunks (log entry cap ~500).
+  const reportChunked = (prefix, text) => {
+    const s = String(text);
+    if (prefix.length + s.length <= 430) { report(`${prefix}${s}`); return; }
+    const parts = [];
+    for (let i = 0; i < s.length; i += 340) parts.push(s.slice(i, i + 340));
+    parts.forEach((p, i) => report(`${prefix}(${i + 1}/${parts.length}) ${p}`));
+  };
+  // Walk collecting function paths + candidate paths (bounded).
+  const walk = (v, path, depth, out, seen) => {
+    if (!v || typeof v !== 'object' || depth < 0 || out.visited > 3000) return;
+    if (seen.has(v)) return;
+    seen.add(v);
+    out.visited += 1;
+    try {
+      const entries = Array.isArray(v)
+        ? v.slice(0, 3).map((item) => ['[]', item])
+        : (typeof Map !== 'undefined' && v instanceof Map)
+          ? [...v.entries()].slice(0, 3).map(([, val]) => ['<map>', val])
+          : Object.keys(v).slice(0, 60).map((k) => [k, v[k]]);
+      for (const [k, val] of entries) {
+        const p = k === '[]' || k === '<map>' ? `${path}${k}` : `${path}.${k}`;
+        if (typeof val === 'function') {
+          out.fns.push(`${p}=fn:${(val.name || 'anon').slice(0, 40)}/${val.length}`);
+        }
+        if (CANDIDATE.test(k)) out.cands.push(`${p}:${skel(val, 1, k)}`);
+        if (val && typeof val === 'object') walk(val, p, depth - 1, out, seen);
+      }
+    } catch { /* getters may throw; structure only */ }
+    seen.delete(v);
+  };
+  const reportWalk = (label, v, path) => {
+    const out = { fns: [], cands: [], visited: 0 };
+    walk(v, path, 4, out, new Set());
+    reportChunked(`[store] ${label} fns(${out.fns.length}): `, out.fns.slice(0, 120).join(' '));
+    reportChunked(`[store] ${label} cand(${out.cands.length}): `, out.cands.slice(0, 120).join(' '));
+  };
+
+  let storeSubscribed = false;
+  let storeUnsub = null;
+  let changeTimer = null;
+  const pendingChanged = new Set();
+  const subscribeStore = (store) => {
+    if (storeSubscribed || typeof store.subscribe !== 'function') return;
+    storeSubscribed = true;
+    try {
+      storeUnsub = store.subscribe((next, prev) => {
+        try {
+          if (!next || !prev) return;
+          for (const k of Object.keys(next)) {
+            if (next[k] !== prev[k]) pendingChanged.add(k);
+          }
+          if (!pendingChanged.size || changeTimer) return;
+          changeTimer = setTimeout(() => {
+            changeTimer = null;
+            const keys = [...pendingChanged].slice(0, 40);
+            pendingChanged.clear();
+            report(`[store] changed keys=[${keys.join(',').slice(0, 380)}]`);
+            try {
+              const cur = store.getState();
+              for (const k of keys.filter((x) => CANDIDATE.test(x)).slice(0, 12)) {
+                reportChunked(`[store] changed state.${k}=`, skel(cur[k], 2, k));
+              }
+            } catch { /* ignore */ }
+          }, 600);
+        } catch { /* ignore */ }
+      });
+      report('[store] subscribed');
+    } catch { /* ignore */ }
+  };
+
+  const dumpStore = () => {
+    try {
+      const store = window.__hatch_store__;
+      if (!store || typeof store.getState !== 'function') {
+        report('[store] __hatch_store__ missing');
+        return false;
+      }
+      subscribeStore(store);
+      const st = store.getState();
+      const keys = st && typeof st === 'object' ? Object.keys(st) : [];
+      reportChunked(`[store] state topKeys(${keys.length}): `, keys.join(','));
+      for (const k of keys) reportChunked(`[store] state.${k}=`, skel(st[k], 3, k));
+      reportWalk('state', st, 'state');
+      for (const name of ['__HATCH_GATEWAY_INIT__', '__hatchEarlyGatewayRuntimeState', '__HATCH_GATEWAY_QUERY_QUEUE__']) {
+        try {
+          const v = window[name];
+          reportChunked(`[store] ${name}=`, v === undefined ? 'undefined' : skel(v, 3, name));
+          if (v && typeof v === 'object') reportWalk(name, v, name);
+        } catch { /* ignore */ }
+      }
+      try {
+        const rt = window.__hatchEarlyGatewayRuntimeState
+          && window.__hatchEarlyGatewayRuntimeState.activeRuntime;
+        if (rt && typeof rt === 'object') {
+          const proto = Object.getPrototypeOf(rt);
+          const methods = proto
+            ? Object.getOwnPropertyNames(proto).filter((k) => typeof proto[k] === 'function') : [];
+          reportChunked('[store] activeRuntime proto methods: ', methods.join(','));
+        }
+      } catch { /* ignore */ }
+      return true;
+    } catch { return false; }
+  };
+  // Dump once the app has hydrated, again later (identical lines
+  // merge in the logbook; new/changed structure shows up). Poll
+  // briefly in case the store appears after document_start.
+  const storeTimers = [
+    setTimeout(dumpStore, 8000),
+    setTimeout(dumpStore, 30000),
+  ];
+  let storePolls = 0;
+  const storePoll = setInterval(() => {
+    storePolls += 1;
+    const store = window.__hatch_store__;
+    if (store && typeof store.getState === 'function') {
+      subscribeStore(store);
+      clearInterval(storePoll);
+    } else if (storePolls >= 30) clearInterval(storePoll);
+  }, 1000);
+
   const stop = () => {
     if (state.stopped) return;
     state.stopped = true;
     clearInterval(flushTimer);
+    clearInterval(storePoll);
+    if (changeTimer) clearTimeout(changeTimer);
     for (const t of scanTimers) clearTimeout(t);
+    for (const t of storeTimers) clearTimeout(t);
+    try { if (typeof storeUnsub === 'function') storeUnsub(); } catch { /* ignore */ }
     window.removeEventListener('message', onMessage);
     try { if (window.WebSocket === WrappedWS) window.WebSocket = OrigWS; } catch { /* ignore */ }
     try { if (window.fetch === wrappedFetch) window.fetch = origFetch; } catch { /* ignore */ }
@@ -170,6 +356,7 @@
     if (event.source !== window || event.origin !== location.origin) return;
     if (!event.data) return;
     if (event.data.__abLocateFlush === 1) { flush(); return; }
+    if (event.data.__abStoreDump === 1) { dumpStore(); return; }
     if (event.data.__abApiProbeStop === 1) stop();
   };
   window.addEventListener('message', onMessage);

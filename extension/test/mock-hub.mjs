@@ -3444,7 +3444,7 @@ await test('api probe toggle: claim-only lines, inject flag, stop on disable', a
 });
 
 
-await test('muse locate probe: ws construct/send stacks, no token values, stop restores', async () => {
+await test('muse locate+store probe: ws stacks, store structure, changed keys, no values', async () => {
   const win = fakeWindow('https://muse.ai', '/');
   win.location.href = 'https://muse.ai/';
   win.document = { readyState: 'loading' };
@@ -3457,6 +3457,26 @@ await test('muse locate probe: ws construct/send stacks, no token values, stop r
     close() {}
   }
   win.WebSocket = FakeWS;
+  // Phase 2: fake zustand store + gateway globals with secret values
+  // that must never appear in [store] lines (structure only).
+  let storeState = {
+    threads: [{ id: 'thread-secret-id', title: 'SECRET-TITLE', updatedAt: 1 }],
+    currentThreadId: 'thread-secret-id',
+    authToken: 'SECRETTOKEN',
+    busy: false,
+    sendMessage: function sendMessage(text, opts) { return text; },
+    gateway: { client: { request: function request(method) { return method; } } },
+  };
+  let storeListener = null;
+  win.__hatch_store__ = {
+    getState: () => storeState,
+    setState: () => {},
+    getInitialState: () => storeState,
+    subscribe: (fn) => { storeListener = fn; return () => { storeListener = null; }; },
+  };
+  win.__HATCH_GATEWAY_INIT__ = { version: 1, authToken: 'SECRETTOKEN', gatewayUrl: 'wss://x' };
+  win.__hatchEarlyGatewayRuntimeState = { activeRuntime: { send: function send() {} } };
+  win.__HATCH_GATEWAY_QUERY_QUEUE__ = [];
   const sandbox = { window: win, document: win.document, location: win.location, URL, Date, JSON, Map, Set, ArrayBuffer, Blob, setInterval, clearInterval, setTimeout, clearTimeout };
   loadPageScript('muse-locate.js', sandbox);
   const lines = () => win.posts.filter(([d]) => d.__abApiProbe === 1).map(([d]) => d.line);
@@ -3465,6 +3485,29 @@ await test('muse locate probe: ws construct/send stacks, no token values, stop r
   assert.ok(lines().some((l) => l.includes('[locate] ws#1 construct hatch.metaaivm.com/v1/noise?vm_id&auth_token&request_id')), lines().join(' | '));
   assert.ok(lines().some((l) => l.includes('ws#1 send#1 bytes(3)')), lines().join(' | '));
   assert.ok(!lines().join(' ').includes('SECRETTOKEN'), 'no token values in locate lines');
+
+  // Store dump on demand: keys/types/functions only.
+  win.dispatch('message', { source: win, origin: 'https://muse.ai', data: { __abStoreDump: 1 } });
+  const storeLines = lines().filter((l) => l.includes('[store]'));
+  assert.ok(storeLines.some((l) => l.includes('state topKeys(6)') && l.includes('threads')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('state.threads=array(1)[{id:string(16),title:string(12),updatedAt:number}]')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('state.authToken=string')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('state fns(') && l.includes('state.sendMessage=fn:sendMessage/2')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('state.gateway.client.request=fn:request/1')), storeLines.join(' | '));
+  assert.ok(storeLines.some((l) => l.includes('__HATCH_GATEWAY_INIT__=') && l.includes('authToken:string')), storeLines.join(' | '));
+  assert.ok(!lines().join(' ').includes('SECRET-TITLE'), 'no titles in store lines');
+  assert.ok(!lines().join(' ').includes('thread-secret-id'), 'no ids in store lines');
+  assert.ok(!lines().join(' ').includes('SECRETTOKEN'), 'no token values in store lines');
+
+  // Subscription reports changed top-level keys (switch/send signal).
+  assert.equal(typeof storeListener, 'function', 'subscribed to store');
+  const prev = storeState;
+  storeState = { ...prev, currentThreadId: 'other-id', busy: true };
+  storeListener(storeState, prev);
+  await new Promise((r) => setTimeout(r, 800));
+  assert.ok(lines().some((l) => l.includes('[store] changed keys=[currentThreadId,busy]')), lines().join(' | '));
+  assert.ok(!lines().join(' ').includes('other-id'), 'no ids in changed lines');
+
   win.dispatch('message', { source: win, origin: 'https://muse.ai', data: { __abApiProbeStop: 1 } });
   assert.equal(win.WebSocket, FakeWS, 'WebSocket restored');
   assert.equal(win.fetch, origFetch, 'fetch restored');
