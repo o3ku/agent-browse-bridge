@@ -34,11 +34,14 @@ pub struct MuseAdapter {
     /// chat.history limit; load_older raises it (no cursor observed yet).
     history_limit: Mutex<usize>,
     last_history_count: Mutex<usize>,
+    /// Last self-heal reload for a never-created gateway runtime;
+    /// cooldown stops reload loops if the page stays broken.
+    last_runtime_reload: Mutex<Option<std::time::Instant>>,
 }
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)), history_limit: Mutex::new(200), last_history_count: Mutex::new(0) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)), history_limit: Mutex::new(200), last_history_count: Mutex::new(0), last_runtime_reload: Mutex::new(None) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
@@ -51,6 +54,31 @@ impl MuseAdapter {
     /// per-op budget well under the console's 25 s and segmented errors
     /// (which step, how long) instead of one opaque timeout.
     async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> {
+        match self.api_once(req.clone(), budget_ms).await {
+            Err(e) if runtime_never_created(&e.to_string()) && self.claim_runtime_reload() => {
+                // Page loaded long ago but gateway runtime never
+                // created (INIT is a config object, activeRuntime
+                // undefined): wake hooks are no-ops, only a reload
+                // reboots hydration. The op never reached the
+                // gateway, so retrying even a write cannot duplicate.
+                (self.ctx.log)(format!("{}: gateway runtime 未创建，reload 页面自愈后重试", self.ctx.site));
+                self.ctx.browse.reload(&self.ctx.tab_id).await
+                    .map_err(|re| anyhow::anyhow!("{e}（reload 自愈失败：{re}）"))?;
+                self.api_once(req, budget_ms.max(15_000)).await
+            }
+            other => other,
+        }
+    }
+    fn claim_runtime_reload(&self) -> bool {
+        let mut last = self.last_runtime_reload.lock();
+        let now = std::time::Instant::now();
+        if last.map(|t| now.duration_since(t) < std::time::Duration::from_secs(60)).unwrap_or(false) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+    async fn api_once(&self, req: Value, budget_ms: u64) -> Result<Value> {
         let op = req["op"].as_str().unwrap_or("?").to_string();
         let js = self.base().page("api", &[("req", req.to_string())])?;
         let t0 = std::time::Instant::now();
@@ -463,6 +491,12 @@ fn addressed_id(bound: Option<&Task>, page_url: &str) -> Option<String> {
     }
 }
 
+/// api.js marker for "runtime never created, reload required" —
+/// distinct from idle-release (wakeable) and still-booting (poll).
+fn runtime_never_created(err: &str) -> bool {
+    err.contains("runtimeState=never-created")
+}
+
 fn bound_matches(bound: &Task, task: &Task) -> bool {
     if task.kind == TaskKind::Main { return bound.kind == TaskKind::Main; }
     bound.kind != TaskKind::Main
@@ -499,6 +533,14 @@ mod tests {
         // Unbound falls back to the page's own thread.
         assert_eq!(addressed_id(None, "https://muse.ai/thread/abc").as_deref(), Some("abc"));
         assert_eq!(addressed_id(None, HOME), None);
+    }
+    #[test]
+    fn never_created_marker_gates_reload_retry() {
+        // April 2026-12-25 14:42: INIT config object, activeRuntime
+        // undefined, wakeAttempts=27 — reload is the only self-heal.
+        assert!(runtime_never_created("muse api list 失败：gateway runtime not found (runtimeState=never-created; activeRuntime=undefined)"));
+        assert!(!runtime_never_created("gateway runtime not found (activeRuntime=null)"));
+        assert!(!runtime_never_created("chat.stream timed out"));
     }
     #[test]
     fn open_side_without_id_errors() {

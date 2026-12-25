@@ -3969,6 +3969,33 @@ await test('muse api script: idle-released runtime woken via INIT, retained, dia
     assert.ok(out.error.includes('started=true'), out.error);
     assert.ok(out.error.includes('wakeAttempts='), out.error);
   }
+  // April 2026-12-25 14:42: INIT is a config object (token fields —
+  // diag must show keys only), activeRuntime undefined on a
+  // long-loaded page: fail fast with never-created marker for the
+  // hub's reload self-heal, no wake-attempt burn.
+  {
+    const win = {
+      __hatchEarlyGatewayRuntimeState: { activeRuntime: undefined, started: undefined },
+      __HATCH_GATEWAY_INIT__: { version: 1, gatewayUrl: 'x', authToken: 'SECRET-VALUE' },
+      dispatchEvent: () => true,
+    };
+    const sandbox = {
+      window: win, location: { href: 'https://muse.ai/' },
+      document: { readyState: 'complete', visibilityState: 'hidden', dispatchEvent: () => true },
+      localStorage: { getItem: () => null, setItem: () => {} },
+      crypto: { randomUUID: () => 'hint-uuid-1' },
+      performance: { now: () => 60000 },
+      Event: class { constructor(type) { this.type = type; } },
+      setTimeout, clearTimeout,
+    };
+    const t0 = Date.now();
+    const out = JSON.parse(await vm.runInNewContext(
+      code.replace('{{=req}}', JSON.stringify({ op: 'list' })), sandbox));
+    assert.ok(out.error.includes('runtimeState=never-created'), out.error);
+    assert.ok(out.error.includes('activeRuntime=undefined'), out.error);
+    assert.ok(!out.error.includes('SECRET-VALUE'), 'INIT token value never logged');
+    assert.ok(Date.now() - t0 < 2000, 'fails fast instead of burning budget');
+  }
 });
 
 await test('observer keepalive: retain muse runtime, INIT-wake when released, stop clears', async () => {

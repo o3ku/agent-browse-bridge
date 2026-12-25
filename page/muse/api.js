@@ -160,6 +160,12 @@
       ' activeRuntime=' + shapeOf(g ? g.activeRuntime : undefined) +
       ' INIT=' + shapeOf(window.__HATCH_GATEWAY_INIT__);
     if (g && typeof g === 'object') diag += ' started=' + String(g.started);
+    // INIT is a config object (contains token fields): keys only,
+    // never values. pageAge distinguishes "still booting" from
+    // "runtime never created" (April 2026-12-25 14:42: complete,
+    // activeRuntime=undefined, INIT object, 27 wake attempts no-op).
+    try { diag += ' pageAgeMs=' + Math.round(performance.now()); } catch { /* ignore */ }
+    try { diag += ' visibility=' + document.visibilityState; } catch { /* ignore */ }
     const wake = window.__abMuseWake;
     if (wake) diag += ' wakeAttempts=' + wake.attempts + (wake.lastError ? ' wakeError=' + wake.lastError : '');
     return diag;
@@ -241,10 +247,38 @@
   // runtime appears seconds later; poll within the op budget instead
   // of failing the first call. 6 s wait + 6 s call (+ one idempotent
   // retry) stays inside the hub's 15 s list/history budget.
+  // Runtime never created: INIT is a config object (not callable),
+  // activeRuntime stays undefined on a long-loaded page — hydration
+  // evidently never ran (background/discarded-wake load). Polling and
+  // wake hooks cannot fix that; only a reload reboots the app. Fail
+  // fast with a marker so the hub reloads once and retries, instead
+  // of burning the whole budget on no-op wake attempts.
+  const neverCreated = () => {
+    const g = window.__hatchEarlyGatewayRuntimeState;
+    const init = window.__HATCH_GATEWAY_INIT__;
+    let age = 0;
+    try { age = performance.now(); } catch { age = 0; }
+    return !!g && g.activeRuntime === undefined
+      && !!init && typeof init === 'object'
+      && typeof document !== 'undefined' && document.readyState === 'complete'
+      && age > 8000;
+  };
+  let nudged = false;
+  const nudgePage = () => {
+    if (nudged) return; nudged = true;
+    // Cheap hydration triggers first: focus/visibility/pageshow.
+    try { window.dispatchEvent(new Event('focus')); } catch { /* ignore */ }
+    try { document.dispatchEvent(new Event('visibilitychange')); } catch { /* ignore */ }
+    try { window.dispatchEvent(new Event('pageshow')); } catch { /* ignore */ }
+  };
   const waitSnapshot = async (ms = req.waitMs || 6000) => {
     const t0 = Date.now();
     for (;;) {
       try { return snapshotNow(); } catch (e) {
+        nudgePage();
+        if (neverCreated()) {
+          throw new Error('muse api: gateway runtime not found (runtimeState=never-created; ' + diagPage() + '; hub reload required)');
+        }
         if (Date.now() - t0 >= ms) throw e;
         // Idle-released runtime will not reappear by polling alone:
         // actively wake it (INIT / prepare / retain, throttled).
