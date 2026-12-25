@@ -105,7 +105,7 @@ export class TabManager {
     return this.debugger.abortAllUploads();
   }
 
-  // muse gateway keepalive poke (alarm, 1 min): background/unfocused,
+  // muse gateway keepalive poke (SW 10 s interval + 1 min alarm): background/unfocused,
   // the muse page releases its gateway runtime (activeRuntime null)
   // and hub calls fail until the user focuses the window. The page
   // observer heartbeats retain/INIT in-page, but background timers

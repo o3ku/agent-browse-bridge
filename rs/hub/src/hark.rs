@@ -74,11 +74,16 @@ impl HarkAdapter {
 
     /// One API op through page/hark/api.js, per-op budget + segmented
     /// errors (which step, how long) instead of a 120 s eval_long.
-    async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> {
+    async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> { self.api_ms_lane(req, budget_ms, false).await }
+    async fn api_ms_lane(&self, req: Value, budget_ms: u64, heartbeat: bool) -> Result<Value> {
         let op = req["op"].as_str().unwrap_or("?").to_string();
         let js = self.base().page("api", &[("req", req.to_string())])?;
         let t0 = std::time::Instant::now();
-        let raw = self.ctx.browse.eval_timeout(&self.ctx.tab_id, &js, budget_ms).await
+        let raw = if heartbeat {
+            self.ctx.browse.eval_heartbeat(&self.ctx.tab_id, &js, budget_ms).await
+        } else {
+            self.ctx.browse.eval_timeout(&self.ctx.tab_id, &js, budget_ms).await
+        }
             .map_err(|e| anyhow!("hark api {op} 失败（{:.1}s，预算 {}s）：{e}", t0.elapsed().as_secs_f64(), budget_ms / 1000))?;
         let v: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
         if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
@@ -261,6 +266,12 @@ impl SiteAdapter for HarkAdapter {
             Ok(_) => Ok(()),
             Err(e) => { if crate::browse::tab_hung(&e) { self.ctx.browse.reopen(self.tab_opts()).await?; } Ok(()) }
         }
+    }
+
+    /// Lightweight: one status REST call in-page (also proves the
+    /// hark session is still logged in), low eval lane.
+    async fn heartbeat(&self) -> Result<Value> {
+        self.api_ms_lane(json!({"op": "ping"}), 5_000, true).await
     }
 
     /// The conversation the remote page itself shows (sidebar ring),

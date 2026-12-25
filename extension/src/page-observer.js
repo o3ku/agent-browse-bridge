@@ -261,5 +261,5 @@
   // the SW alarm poke.
   keepaliveMuse();
   // No in-page interval: background timers throttle to ~1/min, so the
-  // SW drives keepalive via bridge message every 20 s (tabs.js).
+  // SW drives keepalive via bridge message every 10 s (background.js).
 })();

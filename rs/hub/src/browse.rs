@@ -707,6 +707,16 @@ impl Browse {
         Ok(r)
     }
 
+    /// Low-lane heartbeat eval: never jumps queued user ops, and does
+    /// not count as tab activity for the heartbeat skip check.
+    pub async fn eval_heartbeat(&self, tab: &str, expression: &str, timeout_ms: u64) -> Result<Value> {
+        let r = self.call_heartbeat("eval", json!({"tab":tab,"expression":expression}), timeout_ms).await?;
+        if let Some(o) = r.as_object() {
+            if let Some(v) = o.get("value") { return Ok(v.clone()); }
+        }
+        Ok(r)
+    }
+
     /// Page heartbeat / wake probe: one read-only eval returning "<readyState>:<composer?>:<url>".
     /// No navigation, click or reload; pure local JS in the page, consumes no agent quota.
     /// Short timeout so a hung page fails fast. The URL lets the heartbeat spot a login page.

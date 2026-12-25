@@ -910,7 +910,7 @@ async fn status(deps: Arc<WebDeps>) -> Value {
         "activityAgeMs": age_of(&activity_meta),
         "authRequired": auth_required,
         "lastPing": last_ping,
-        "heartbeatSeconds": deps.cfg.heartbeat_seconds.unwrap_or(60),
+        "heartbeatSeconds": deps.cfg.heartbeat_seconds(),
         "blocked": blocked,
         "caps": caps,
         "sites": sites,

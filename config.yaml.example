@@ -34,9 +34,9 @@ tracker:
   pollMs: 1000                       # 等待回复轮询间隔（1s 一轮 + quietPolls=2，完成判定约 2s 静默；eval 为本机 JS，不耗 agent 额度）
   quietPolls: 2                      # 连续 N 次"长度不变且未在生成"判定完成
   timeoutMs: 600000                  # 最长等待，超时返回已读到的部分回复并标 timedOut（整段 tracker 不填时内置默认 1500ms / 3 次 / 600000ms）
-heartbeatMinutes: 10                 # relay 30 分钟无调用会自停，定时 recover 保活
+heartbeatMinutes: 10                 # 仅 heartbeatSeconds=0 时的最后兜底 recover 保活（页面心跳开启时不跑，避免重复扰动）
 preventSleep: true                   # ask 等待回复期间阻止 Windows 睡眠（不防息屏）；false=关闭
-heartbeatSeconds: 60                 # 页面心跳：每 N 秒对受管标签页做只读 eval 防浏览器休眠/丢弃页面（纯本机 JS，不消耗 agent 额度）；0=关闭
+heartbeatSeconds: 15                 # 页面心跳：每 N 秒低优先级健康检查（muse 查 gateway runtime 快照，hark 轻量 status；近期真实调用/忙碌跳过，首次失败即标 stale 并进恢复）；0=关闭
 web:                                 # 内置控制台 http://127.0.0.1:3220/#token=…（控制台总是启动，没有 enabled 开关）
   host: 127.0.0.1                    # 默认仅本机。局域网访问（手机/另一台机开控制台）改 0.0.0.0，并放行防火墙入站 TCP 3220；注意控制台 token 即完整控制权
   port: 3220

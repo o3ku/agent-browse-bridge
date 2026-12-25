@@ -44,7 +44,10 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
 pub const PROTO_VERSION: u64 = 3;
-pub const PING_INTERVAL_MS: u64 = 20_000;
+// Hub -> extension WS ping every 5 s; either side declares the
+// connection dead after 3x with no frame (15 s). This only proves
+// connection liveness, never muse runtime/page health.
+pub const PING_INTERVAL_MS: u64 = 5_000;
 /// One deadline for the whole handshake (upgrade + first frame), protocol §2.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Close codes on top of the protocol's 4001 (superseded): 4003 token refused/revoked, 4004 proto_mismatch,
@@ -1789,7 +1792,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
     let claims: Vec<Value> = registry.last_urls.lock().get(&browser).map(|m| m.iter().map(|(f, u)| json!({ "site": f, "url": u })).collect()).unwrap_or_default();
     let welcome = json!({ "id": id, "ok": true, "result": {
         "hubVersion": crate::update::CURRENT, "protoVersion": proto.min(PROTO_VERSION), "pingIntervalMs": registry.ping_interval.lock().as_millis() as u64,
-        "browserId": browser, "sites": my_sites, "claims": claims, "policy": { "debuggerIdleDetachMs": 8000, "heartbeatMs": 60000 } } });
+        "browserId": browser, "sites": my_sites, "claims": claims, "policy": { "debuggerIdleDetachMs": 8000, "heartbeatMs": 15000 } } });
     if !send_ws(&mut ws, welcome.to_string()).await {
         registry.unregister(&conn);
         if newly_bound { registry.unbind_token_in_memory(&conn.token_id); }
@@ -2841,6 +2844,7 @@ mod ws_tests {
 
     #[tokio::test]
     async fn ping_pong_keeps_the_socket_and_silence_closes_it() {
+        assert_eq!(PING_INTERVAL_MS, 5_000, "WS ping 5s, 3x death = 15s");
         let (reg, _g) = registry(Duration::from_millis(80));
         let tok = reg.create_token("v").unwrap();
         let addr = spawn_hub(reg.clone()).await;

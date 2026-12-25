@@ -49,7 +49,7 @@
     switch (req.op) {
       case 'ping': {
         const s = await call('GET', '/api/conversations/status');
-        return JSON.stringify({ ok: true, statuses: s.statuses || {}, unread: s.unread || [] });
+        return JSON.stringify({ ok: true, url: location.href, statuses: s.statuses || {}, unread: s.unread || [] });
       }
       case 'list': {
         const [list, main] = await Promise.all([

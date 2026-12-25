@@ -1,7 +1,7 @@
 # 系统测试矩阵
 
 CI 三层：`scripts/check-js.mjs`（语法+版本防漂移）、`extension/test/mock-hub.mjs`
-（扩展协议/状态机，66 组）、`test/console_contract.mjs`（控制台接线契约）、
+（扩展协议/状态机，68 组）、`test/console_contract.mjs`（控制台接线契约）、
 Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-12-24 要求
 覆盖的接口协议与状态变化流程；「缺口」是当前只能实机验证的部分，不假装已覆盖。
 
@@ -22,7 +22,9 @@ Rust `cargo test`（hub 协议/配对/配置）。下表逐项对应 April 2026-
 | 会话切换/选中/▶ 页面当前 | ⚠️ 契约+mock navigate | console_contract；mock SPA navigate | 真机切换速度/落地 |
 | 发送消息（文本/附件/目标锁定/失败回填原会话草稿） | ✅ 行为 | console_contract 实际 send 函数 + 延迟拒绝 apiForm（切 B 后失败不污染 B、新输入不被覆盖）；Rust ask 基线划界 | 页面 composer 真实发送 |
 | 读取消息（增量/迟到结果隔离/等待回复判定） | ✅ 行为 | Rust ask：同文问题/同文回复/历史滞后/基线失败/旧已选卡/新卡 awaiting/sent_id；console_contract | 真实转录 DOM 变化 |
-| 断开/重连（drop 退避、superseded、paused、stop） | ✅ | mock-hub drop/supersede/paused/disconnect | SW 休眠真机时序 |
+| 断开/重连（drop 退避、superseded、paused、stop；WS ping 5s/15s 判死、短命连接不清退避、稳定 60s 清零防重连风暴） | ✅ | mock-hub drop/supersede/paused/disconnect/flapping | SW 休眠/虚拟网卡抖动真机时序 |
+| 控制台左右布局（左栏通顶 logo/搜索/折叠、折叠窄栏隐藏搜索与文字保留状态点/tooltip/持久化、右栏会话→节点→agent→空白→连接心跳→日志→设置顺序、长名截断、移动端列表/会话互斥） | ✅ 契约+本地渲染截图 | console_contract 布局组；stub 桌面/折叠/移动截图 | 真机窄窗口/折叠切换/移动设备观感 |
+| 页面心跳（默认 15s 低优先级、muse runtime 快照/hark status、近期调用/忙碌跳过、首次失败 stale+5s 确认、第三次 recover、多节点并发防堆积、SW keepalive 10s+alarm、heartbeatMinutes 仅心跳关时兜底） | ⚠️ 契约+逻辑 | Rust muse poll-op/熔断；console_contract 心跳文案 | 真机睡眠恢复时延/多节点 eval 队列 |
 | 设置保存/重启（校验/端口/忙碌守卫） | ⚠️ 契约 | console_contract；Rust config_* | 真机重启恢复 |
 | 协议帧（hello/welcome/ping/超大帧/未知方法） | ✅ | mock-hub；Rust handshake_* | — |
 | 上传（分块/跨机） | ✅ | mock-hub upload；Rust upload_* | 真实文件选择器 |

@@ -35,7 +35,7 @@ hub (Rust)                                 browser（Edge / Vivaldi）
 
 - **连接方向**：扩展 → hub（扩展不能监听 TCP）。hub 在控制台同一端口开 `/api/ext`，用独立的**扩展令牌**鉴权（不是控制台 token；未配对扩展在用户于选项页点「配对/连接」后才连 hub 发 `pair_request`，控制台确认后 hub 经该连接下发长期密钥（不做 6 位一次性码、无配对链接粘贴，见 ext-protocol.md §2.1），存 `chrome.storage.local`，可吊销）。
 - **协议**：每帧一个 JSON：请求 `{id, method, params}`、响应 `{id, ok, result|error}`、事件 `{event, params}`（`claim`/`release` 是 hub→扩展的请求；hub→扩展事件只有 `ping`）。每个浏览器一条连接；每标签页的串行化（tab chain）仍在 hub 侧，与现在一致。
-- **保活**：MV3 service worker 空闲 30 s 会被杀，但 **WebSocket 收发会重置计时**（Chrome 116+）。hub 每 20 s 发 ping；断线后 SW 指数退避重连，`chrome.alarms` 作兜底唤醒。连接断开期间 hub 把该浏览器标为 offline，`ensure_tab` 等重连。
+- **保活**：MV3 service worker 空闲 30 s 会被杀，但 **WebSocket 收发会重置计时**（Chrome 116+）。hub 每 5 s 发 ping（15 s 无帧判死，只证连接存活不证 muse runtime）；断线后 SW 指数退避重连（稳定 60 s 才清退避，防虚拟网卡抖动重连风暴），`chrome.alarms` 作兜底唤醒。连接断开期间 hub 把该浏览器标为 offline，`ensure_tab` 等重连。
 
 ## 3. 原语映射（CDP driver 的代码大部分能搬）
 

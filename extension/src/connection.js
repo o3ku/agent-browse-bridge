@@ -24,9 +24,17 @@ const HANDSHAKE_TIMEOUT_MS = 5_000;
 // immediate reconnect (frame order vs pair_ack), but not forever: if the
 // close frame is lost, this grace timer runs the reconnect path itself.
 const CLOSE_GRACE_MS = 5_000;
-// A hub asking for a longer ping interval than this would let a half-open
-// socket (and the MV3 SW idle timer) go unnoticed too long; clamp it.
+// Current hubs ping every 5 s (15 s no-frame death). The 25 s ceiling
+// is retained for compatibility: an old hub still pinging every 20 s
+// must not be watchdog-killed at 15 s, and an absurd hub value must not
+// let a half-open socket go unnoticed for minutes.
+const DEFAULT_PING_INTERVAL_MS = 5_000;
 const MAX_PING_INTERVAL_MS = 25_000;
+// Reconnect backoff resets only after a connection proves stable.
+// With 15 s death detection, virtual-NIC flapping could otherwise
+// cycle connect -> hello -> drop every ~16 s at the 1 s first delay,
+// repeatedly triggering claim/startup checks (reconnect storm).
+const STABLE_CONNECTION_MS = 60_000;
 // proto_mismatch / duplicate_browser: stop fast retry and fall back to the
 // alarms cadence (protocol §2.5). unauthorized instead clears the token and
 // returns to the pairing flow (§2.1).
@@ -92,6 +100,7 @@ export class HubConnection {
     this.reconnectTimer = null;
     this.handshakeTimer = null;
     this.watchdogTimer = null;
+    this.stableTimer = null;
     this.closeTimer = null;
     this.connecting = null;
     this.ensuring = null;
@@ -103,7 +112,7 @@ export class HubConnection {
     this.retryLoaded = false;
     this.retryLoadPromise = null;
     this.retryPersistChain = Promise.resolve();
-    this.pingIntervalMs = 20_000;
+    this.pingIntervalMs = DEFAULT_PING_INTERVAL_MS;
     this.stopped = false;
     this.generation = 0; // invalidates callbacks from replaced sockets
   }
@@ -281,6 +290,7 @@ export class HubConnection {
     this.clearTimer('reconnectTimer');
     this.clearTimer('handshakeTimer');
     this.clearTimer('watchdogTimer');
+    this.clearTimer('stableTimer');
     this.clearTimer('closeTimer');
     const socket = this.socket;
     this.socket = null;
@@ -302,6 +312,7 @@ export class HubConnection {
     this.clearTimer('reconnectTimer');
     this.clearTimer('handshakeTimer');
     this.clearTimer('watchdogTimer');
+    this.clearTimer('stableTimer');
     this.clearTimer('closeTimer');
     if (this.socket) {
       try { this.socket.close(1000, 'stopped'); } catch { /* ignore */ }
@@ -432,6 +443,7 @@ export class HubConnection {
       this.welcome = null;
       this.clearTimer('handshakeTimer');
       this.clearTimer('watchdogTimer');
+      this.clearTimer('stableTimer');
       this.clearTimer('closeTimer');
       // Page-side upload assemblies cannot outlive the connection that was
       // feeding them (§4): abort locally instead of leaving up to 64 MiB in
@@ -511,6 +523,7 @@ export class HubConnection {
     this.generation += 1;
     this.clearTimer('handshakeTimer');
     this.clearTimer('watchdogTimer');
+    this.clearTimer('stableTimer');
     this.clearTimer('closeTimer');
     this.socket = null;
     this.welcome = null;
@@ -553,6 +566,7 @@ export class HubConnection {
       const nextGen = this.generation;
       this.clearTimer('handshakeTimer');
       this.clearTimer('watchdogTimer');
+      this.clearTimer('stableTimer');
       this.socket = null;
       this.welcome = null;
       try { this.onDisconnected(); } catch { /* cleanup only */ }
@@ -689,14 +703,23 @@ export class HubConnection {
       const ping = this.welcome.pingIntervalMs;
       this.pingIntervalMs = Number.isFinite(ping) && ping >= 1000
         ? Math.min(ping, MAX_PING_INTERVAL_MS)
-        : 20_000;
+        : DEFAULT_PING_INTERVAL_MS;
       // Node renamed on the hub: welcome carries the current name; sync
       // local storage so the next hello uses it (old name was an alias).
       if (validBrowserId(this.welcome.browserId) && this.welcome.browserId !== this.helloBrowserId) {
         const renamed = this.welcome.browserId;
         this.saveBrowserId(renamed).catch((e) => this.log(`节点名同步保存失败（下次连接重试）: ${e?.message || e}`));
       }
-      this.attempt = 0;
+      // Do not reset backoff on hello alone: a flapping link that
+      // survives only seconds must keep backing off. Reset after
+      // STABLE_CONNECTION_MS on this same socket/generation.
+      this.clearTimer('stableTimer');
+      this.stableTimer = this.timers.setTimeout(() => {
+        this.stableTimer = null;
+        if (this.stopped || gen !== this.generation || this.socket !== socket
+          || this.state !== 'connected') return;
+        this.attempt = 0;
+      }, STABLE_CONNECTION_MS);
       this.slowRetry = false;
       this.clearRetryWait();
       this.setState('connected', this.welcome.hubVersion ? `hub ${this.welcome.hubVersion}` : '');

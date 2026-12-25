@@ -594,6 +594,8 @@
           connected: snap.isConnected !== false,
           connectionState: str(snap.connectionState),
           hasStore: !!store(),
+          url: location.href,
+          hasComposer: !!document.querySelector('[data-hatch-composer-root] textarea, [data-testid="chat-input"], textarea, [contenteditable="true"]'),
           hasNodeId: !!ctx.nodeId,
           hasCaps: !!(ctx.streamCaps || ctx.subscribeCaps),
         });

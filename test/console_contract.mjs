@@ -613,4 +613,54 @@ ok(sess.includes('frequent_switching_never_crosses_content')
   ok(html.includes('sameTask(selected, t) && tx.showing && !tx.opening && !remoteDiffers(t.site, t)) { readTx(); return; }'),
     're-selecting diverged chat falls through to open, not readTx only');
 }
+
+// Left/right shell (April 2026-12-25): full-height sidebar with
+// logo + search + collapse on top; right column top bar in the exact
+// order session, node, agent, spacer, connection, log, settings.
+{
+  const idx = (x) => html.indexOf(x);
+  ok(idx('class="shell"') > 0 && idx('id="sidebar"') > idx('class="shell"')
+    && idx('class="right"') > idx('id="sidebar"'),
+    'shell: sidebar column before right column, no full-width header');
+  ok(idx('id="logoBtn"') < idx('id="taskSearch"')
+    && idx('id="taskSearch"') < idx('id="toggleList"')
+    && idx('id="toggleList"') < idx('id="taskList"'),
+    'sidebar top: logo, search, collapse icon');
+  const order = ['id="taskTitle"', 'id="nodeName"', 'id="agentBar"', 'class="barspacer"',
+    'id="statusBtn"', 'id="diagBtn"', 'id="settingsBtn"'].map(idx);
+  ok(order.every((v, i) => v > 0 && (i === 0 || v > order[i - 1])),
+    'rightbar order: session, node, agent, spacer, connection, log, settings');
+  ok(html.includes('grid-template-columns:min(var(--sidew),45vw) minmax(0,1fr)')
+    && html.includes('body.side-collapsed .shell { grid-template-columns:64px'),
+    'sidebar full-height column; collapsed is a 64px rail');
+  ok(html.includes('body.side-collapsed .listsearch')
+    && html.includes('body.side-collapsed .taskitem .n')
+    && html.includes('body.side-collapsed .sitegroup .title .name'),
+    'collapsed hides search box and text labels');
+  ok(html.includes("localStorage.setItem('agent_bridge_side_collapsed'")
+    && html.includes("localStorage.getItem('agent_bridge_hidelist') === '1'")
+    && html.includes("btn.setAttribute('aria-expanded', String(!collapsed))"),
+    'collapse persisted, old hide-list migrates, aria-expanded synced');
+  ok(html.includes("q.value = ''; renderTasks();"),
+    'collapsing clears the now-hidden search filter');
+  ok(html.includes("e.key === 'Enter' && first") && html.includes("e.key === 'ArrowDown' && first")
+    && html.includes("ev.key.toLowerCase() === 'k'"),
+    'search keyboard: Enter first match, ArrowDown into list, Ctrl+K palette kept');
+  ok(html.includes("setText(st, '未选择会话')") && html.includes('bar.hidden = false; // rightbar always shows agent state'),
+    'agent state always in rightbar (no-session and idle included)');
+  ok((html.match(/id="agentBar"/g) || []).length === 1
+    && idx('id="agentBar"') < idx('id="conv"'),
+    'agent bar only in rightbar, not duplicated above composer');
+  ok(html.includes('id="heartbeat"') && html.includes('function heartbeatInfo()')
+    && html.includes('status?.lastPing') && html.includes('muse runtime 快照健康检查')
+    && html.includes('不保证发送/列表一定成功'),
+    'connection status shows heartbeat age; muse scope is runtime snapshot, no send guarantee claimed');
+  ok(html.includes('body.show-tx .col.list { display:none; }')
+    && html.includes('body:not(.show-tx) .right main { display:none; }'),
+    'mobile: list and conversation exclusive, rightbar entries stay reachable');
+  ok(html.includes('#taskTitle { flex:1 1 0; min-width:0; max-width:34vw;')
+    && html.includes('#nodeName { flex:none; min-width:0; max-width:18ch;'),
+    'long session/node names truncate in rightbar');
+}
+
 console.log(`console-contract: ${n} checks passed`);

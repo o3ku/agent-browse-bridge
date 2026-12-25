@@ -162,7 +162,12 @@ impl Sessions {
                                         // node_back_online already cleared +
                                         // fresh-probed; this event is for the
                                         // console (reload task list now).
-                                    } else if e.get("kind").and_then(|x| x.as_str()) == Some("recovery_failed") {
+                                    } else if e.get("kind").and_then(|x| x.as_str()) == Some("recovery_failed")
+                                        || e.get("kind").and_then(|x| x.as_str()) == Some("heartbeat_failed") {
+                                        // First heartbeat failure already
+                                        // marks snapshots stale (status
+                                        // propagation now, not after 3
+                                        // failures); throttle/backoff stay.
                                         s.note_recovery_failed(site);
                                     } else {
                                         s.invalidate_activity(site);

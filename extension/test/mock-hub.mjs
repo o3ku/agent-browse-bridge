@@ -105,7 +105,7 @@ class FakeClientSocket {
 
 class MockHub {
   // tokens: { [token]: browserId | null } — null binds on first hello (§2.5)
-  constructor({ tokens, pingIntervalMs = 20_000, sites = ['muse', 'hark'], expectedProto = PROTO_VERSION, welcomeProtoVersion = PROTO_VERSION, holdHello = false, policy = { debuggerIdleDetachMs: 8000, heartbeatMs: 60000 } }) {
+  constructor({ tokens, pingIntervalMs = 5_000, sites = ['muse', 'hark'], expectedProto = PROTO_VERSION, welcomeProtoVersion = PROTO_VERSION, holdHello = false, policy = { debuggerIdleDetachMs: 8000, heartbeatMs: 60000 } }) {
     this.tokens = new Map(Object.entries(tokens));
     this.pingIntervalMs = pingIntervalMs;
     this.sites = sites;
@@ -752,6 +752,38 @@ await test('ping/pong and watchdog reconnect', async () => {
   connection.stop();
 });
 
+await test('flapping link keeps backing off until 60s stable (no reconnect storm)', async () => {
+  const timers = new FakeTimers();
+  const hub = new MockHub({ tokens: { ['c'.repeat(64)]: null } }); // default ping 5s
+  const { connection } = makeExtension({
+    hub, adapter: new FakeAdapter(), timers,
+    config: { hubUrl: 'ws://x/api/ext', token: 'c'.repeat(64), browserId: 'vivaldi-dell' },
+  });
+  await connection.ensureConnected(); await flush();
+  assert.equal(connection.pingIntervalMs, 5_000, 'default hub ping 5s (15s death)');
+  // Short-lived connections must NOT reset backoff on hello.
+  hub.drop('vivaldi-dell'); await flush();
+  await timers.advance(1_000); await flush();
+  assert.equal(connection.state, 'connected');
+  hub.drop('vivaldi-dell'); await flush();
+  await timers.advance(1_999); await flush();
+  assert.equal(hub.connectCount, 2, 'second flap waits 2s, not 1s');
+  await timers.advance(1); await flush();
+  assert.equal(connection.state, 'connected');
+  hub.drop('vivaldi-dell'); await flush();
+  await timers.advance(3_999); await flush();
+  assert.equal(hub.connectCount, 3, 'third flap waits 4s');
+  await timers.advance(1); await flush();
+  assert.equal(connection.state, 'connected');
+  // Stay up 60s (ping every 5s keeps the 15s watchdog fed): backoff resets.
+  for (let i = 0; i < 12; i++) { await timers.advance(5_000); hub.ping('vivaldi-dell'); await flush(); }
+  assert.equal(connection.state, 'connected');
+  hub.drop('vivaldi-dell'); await flush();
+  await timers.advance(1_000); await flush();
+  assert.equal(connection.state, 'connected', 'stable 60s reset backoff to 1s');
+  connection.stop();
+});
+
 await test('drop -> exponential backoff reconnect', async () => {
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['d'.repeat(64)]: null } });
@@ -1189,7 +1221,7 @@ await test('dispatch timeout, oversized outbound, proto_mismatch slow retry', as
 });
 
 await test('welcome validation, handshake drop, label hint, superseded release', async () => {
-  // Bad pingIntervalMs falls back to 20s instead of a watchdog spin loop.
+  // Bad pingIntervalMs falls back to the 5s default instead of a watchdog spin loop.
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null }, pingIntervalMs: 'soon' });
   const ext = makeExtension({
@@ -1199,7 +1231,7 @@ await test('welcome validation, handshake drop, label hint, superseded release',
   await ext.connection.ensureConnected();
   await flush();
   assert.equal(ext.connection.state, 'connected');
-  assert.equal(ext.connection.pingIntervalMs, 20_000);
+  assert.equal(ext.connection.pingIntervalMs, 5_000);
   ext.connection.stop();
 
   // Negotiated protoVersion beyond ours: slow retry, not connected.
@@ -2743,7 +2775,7 @@ class AuditSocket {
   open() { this.onopen?.(); }
   message(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
   emitClose(code = 1006) { this.onclose?.({ code, reason: '' }); }
-  welcome(pingIntervalMs = 20_000) {
+  welcome(pingIntervalMs = 5_000) {
     this.message({
       id: 'x-0', ok: true,
       result: { protoVersion: PROTO_VERSION, pingIntervalMs, hubVersion: 'audit' },
@@ -2797,14 +2829,14 @@ await test('audit: half-open connect/handshake/watchdog timeouts schedule reconn
   sockets[2].open();
   sockets[2].welcome(3_600_000); // absurd ping interval
   assert.equal(connection.state, 'connected');
-  assert.equal(connection.pingIntervalMs, 25_000, 'pingIntervalMs clamped to 25s');
+  assert.equal(connection.pingIntervalMs, 25_000, 'pingIntervalMs clamped to 25s compat ceiling');
   // Watchdog: 3x clamped ping without a ping, socket never closes.
   await timers.advance(74_999);
   assert.equal(connection.state, 'connected');
   await timers.advance(1);
   assert.equal(connection.state, 'waiting', 'watchdog schedules reconnect itself');
   assert.equal(sockets[2].closeCalls, 1);
-  await timers.advance(1_000); // attempt was reset by the welcome
+  await timers.advance(1_000); // attempt reset after 60s stable (75s watchdog)
   assert.equal(sockets.length, 4, 'reconnected after watchdog');
   connection.stop();
 });
@@ -3376,8 +3408,10 @@ await test('welcome.browserId syncs renamed node into storage', async () => {
 
 await test('hub deadlineMs caps dispatch; eval interrupted by navigation; site queue', async () => {
   // Dispatch timeout follows the hub budget (+2 s slack), not the 120 s cap.
+  // Long advance must not trip the 15s ping watchdog (real hub pings
+  // every 5s; mock hub does not auto-ping).
   const timers = new FakeTimers();
-  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });
+  const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null }, pingIntervalMs: 60_000 });
   const connection = new HubConnection({
     getConfig: async () => ({ hubUrl: 'ws://x/api/ext', token: 'a'.repeat(64), browserId: 'vivaldi-dell', pairedHost: 'ws://x' }),
     createSocket: hub.createSocket,

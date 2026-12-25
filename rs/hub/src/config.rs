@@ -31,8 +31,12 @@ pub struct Config {
     /// hello, revocable from the console. Masked in GET /api/config like every credential.
     pub extension: Option<ExtensionCfg>,
     pub heartbeat_minutes: Option<u64>,
-    /// Page heartbeat interval in seconds (read-only eval per managed tab, keeps the page from being
-    /// discarded by the browser while idle). Default 60; 0 disables.
+    /// Page heartbeat interval in seconds: low-priority health eval
+    /// per managed tab (muse gateway runtime snapshot / hark status),
+    /// skipped after recent real calls or while the site is busy.
+    /// Default 15; 0 disables (then heartbeatMinutes recover remains
+    /// as the last-resort keepalive). An explicitly configured value
+    /// is always respected.
     pub heartbeat_seconds: Option<u64>,
     /// Keep Windows awake while an ask waits for its reply (SetThreadExecutionState). Default true.
     pub prevent_sleep: Option<bool>,
@@ -164,6 +168,8 @@ pub fn valid_browser_id(id: &str) -> bool {
 pub fn valid_family(family: &str) -> bool { matches!(family, "muse" | "hark") }
 
 impl Config {
+    pub fn heartbeat_seconds(&self) -> u64 { self.heartbeat_seconds.unwrap_or(15) }
+
     pub fn load(path: &PathBuf) -> anyhow::Result<Config> {
         let text = std::fs::read_to_string(path)?;
         let mut cfg: Config = serde_yaml::from_str(&text)?;
@@ -311,6 +317,10 @@ mod tests {
         assert!(dead_key_warnings(text).is_empty(), "example shape has no dead keys");
         let t = c.tracker(); assert_eq!((t.poll_ms, t.quiet_polls, t.timeout_ms), (1000, 2, 600_000));
         assert_eq!(c.heartbeat_seconds, Some(60));
+        assert_eq!(c.heartbeat_seconds(), 60, "explicit heartbeatSeconds respected");
+        assert_eq!(Config::default().heartbeat_seconds(), 15, "page heartbeat default 15s");
+        let off: Config = serde_yaml::from_str("heartbeatSeconds: 0\n").unwrap();
+        assert_eq!(off.heartbeat_seconds(), 0, "0 disables page heartbeat");
         assert_eq!(c.prevent_sleep, Some(true));
         assert_eq!(c.web.as_ref().and_then(|w| w.port), Some(3220));
         assert_eq!(c.sites(), vec!["hark".to_string(), "muse".to_string()]);

@@ -297,6 +297,13 @@ pub trait SiteAdapter: Send + Sync {
     async fn activity(&self) -> Result<Activity>;
     /// Probe the page with a tiny eval; anything but a prompt answer reopens the tab.
     async fn recover(&self) -> Result<()>;
+    /// Low-priority page heartbeat (default every 15 s): muse checks
+    /// gateway runtime snapshot health, hark a lightweight status
+    /// call. Must not queue ahead of user ops. Returns the raw ping
+    /// object ({ok, connected?, url?, hasComposer?}).
+    async fn heartbeat(&self) -> Result<serde_json::Value> {
+        anyhow::bail!("heartbeat not supported for {}", self.site())
+    }
     /// Fail with a clear message when the tab is visible but has no layout. A tab opened while its window was
     /// minimized stays 0x0 even after the window is restored (Chromium never lays out a background tab it created
     /// iconic) — every real-input call then fails with the relay's misleading "X is on top of it", and a reload

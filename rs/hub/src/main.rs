@@ -241,92 +241,117 @@ async fn run() -> Result<()> {
             }
         }));
     }
-    // Heartbeat: every N minutes probe each site and reopen a hung tab (src/index.ts heartbeat).
+    // Page heartbeat: every heartbeatSeconds (default 15, 0 = off) a
+    // LOW-priority health eval per managed tab: muse checks the
+    // gateway runtime snapshot (not just readyState/composer/url),
+    // hark one lightweight status call. Skipped after a recent real
+    // call or while the site lock is busy (busy = awake). First
+    // failure immediately marks snapshots stale via heartbeat_failed
+    // and runtime-not-found enters the reload/debugger ladder inside
+    // the muse adapter at once; retry backs off 5 s -> interval, and
+    // the third consecutive failure escalates to recover(). Sites run
+    // concurrently (one hung node must not delay other nodes'
+    // heartbeats); per-site in-flight guard prevents stacking.
     {
-        let hub = hub.clone(); let bus = bus.clone(); let minutes = cfg.heartbeat_minutes.unwrap_or(10).max(1);
-        let browse_hb = browse.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
-                for site in hub.sites() {
-                    // Offline extension browser: recover would only burn its
-                    // wait budget; the register path re-allocates claims.
-                    if let Ok(a) = hub.adapter(&site) {
-                        if !browse_hb.tab_browser_connected(a.tab_id()) { continue; }
-                    }
-                    let _ = hub.with_site(&site, |a| async move { a.recover().await }, None).await;
-                }
-                let _ = bus;
-            }
-        });
-    }
-
-    // Page heartbeat: every heartbeatSeconds (default 60, 0 = off) a read-only eval per managed tab so the
-    // browser does not discard/freeze the muse/hark page while idle. Pure local JS, no agent quota. Tabs with
-    // a real relay call inside the interval are skipped; failures back off (x2, cap 5 min) and only the third
-    // consecutive failure escalates to recover(). Coexists with the minutes heartbeat above (relay keepalive).
-    {
-        let seconds = cfg.heartbeat_seconds.unwrap_or(60);
+        let seconds = cfg.heartbeat_seconds();
         if seconds > 0 {
             let hub = hub.clone(); let browse = browse.clone(); let log = log.clone();
             tokio::spawn(async move {
+                use std::collections::HashSet;
                 use std::time::{Duration, Instant};
                 // site -> (consecutive failures, next due)
-                let mut state: HashMap<String, (u32, Instant)> = HashMap::new();
+                let state: Arc<Mutex<HashMap<String, (u32, Instant)>>> = Arc::default();
+                let inflight: Arc<Mutex<HashSet<String>>> = Arc::default();
                 loop {
-                    tokio::time::sleep(Duration::from_secs(seconds.min(5))).await;
+                    tokio::time::sleep(Duration::from_secs(seconds.min(5).max(1))).await;
                     for site in hub.sites() {
                         let now = Instant::now();
-                        let (fails, due) = state.get(&site).copied().unwrap_or((0, now));
-                        if now < due { continue; }
-                        let Ok(adapter) = hub.adapter(&site) else { continue };
-                        let tab = adapter.tab_id().to_string();
-                        // Offline extension browser: don't burn a 5 s
-                        // wait_connected every cycle — recheck in 60 s.
-                        if !browse.tab_browser_connected(&tab) {
-                            state.insert(site, (0, now + Duration::from_secs(60)));
-                            continue;
+                        {
+                            let st = state.lock();
+                            if let Some((_, due)) = st.get(&site) { if now < *due { continue; } }
                         }
-                        // Recently used for real work: the page is awake already, check again after the interval.
-                        if let Some(last) = browse.last_call(&tab) {
-                            if last.elapsed() < Duration::from_secs(seconds) {
-                                state.insert(site, (0, last + Duration::from_secs(seconds)));
-                                continue;
+                        if !inflight.lock().insert(site.clone()) { continue; }
+                        let (hub, browse, log) = (hub.clone(), browse.clone(), log.clone());
+                        let (state, inflight) = (state.clone(), inflight.clone());
+                        tokio::spawn(async move {
+                            let _guard = scopeguard_remove(inflight.clone(), site.clone());
+                            let now = Instant::now();
+                            let fails = state.lock().get(&site).map(|(f, _)| *f).unwrap_or(0);
+                            let Ok(adapter) = hub.adapter(&site) else { return };
+                            let tab = adapter.tab_id().to_string();
+                            // Offline extension browser: don't burn a wait
+                            // every cycle — recheck in 60 s.
+                            if !browse.tab_browser_connected(&tab) {
+                                state.lock().insert(site, (0, now + Duration::from_secs(60)));
+                                return;
                             }
-                        }
-                        // max_wait 1 ms: never queue behind a send; a busy site is awake by definition.
-                        let b = browse.clone(); let t = tab.clone();
-                        let pinged = hub.with_site(&site, |_a| async move { b.ping(&t).await }, Some(1)).await;
-                        match pinged {
-                            Ok(v) => {
-                                // "<readyState>:<composer?>:<url>": no composer on a login-ish URL means the
-                                // session expired — flag it for the console banner instead of failing sends later.
-                                let raw = v.as_str().map(|x| x.to_string()).or_else(|| v.as_object().and_then(|o| o.get("value")).and_then(|x| x.as_str()).map(|x| x.to_string())).unwrap_or_default();
-                                let mut parts = raw.splitn(3, ':');
-                                let _ready = parts.next();
-                                let composer = parts.next() == Some("true");
-                                let url = parts.next().unwrap_or("").to_ascii_lowercase();
-                                let loginish = ["login", "signin", "sign-in", "oauth", "/auth", "accounts."].iter().any(|k| url.contains(k));
-                                hub.set_auth_required(&site, !composer && loginish);
-                                hub.note_ping(&site);
-                                state.insert(site, (0, now + Duration::from_secs(seconds)));
-                            }
-                            Err(e) if e.to_string().contains("正忙") => {
-                                state.insert(site, (fails, now + Duration::from_secs(seconds)));
-                            }
-                            Err(e) => {
-                                let fails = fails + 1;
-                                log(format!("heartbeat {site}: ping failed ({fails}/3): {e}"));
-                                if fails >= 3 {
-                                    log(format!("heartbeat {site}: recovering tab after 3 failed pings"));
-                                    let _ = hub.with_site(&site, |a| async move { a.recover().await }, Some(1_000)).await;
-                                    state.insert(site, (0, now + Duration::from_secs(seconds)));
-                                } else {
-                                    let backoff = (seconds << fails).min(300);
-                                    state.insert(site, (fails, now + Duration::from_secs(backoff)));
+                            // Recently used for real work: page is awake.
+                            if let Some(last) = browse.last_call(&tab) {
+                                if last.elapsed() < Duration::from_secs(seconds) {
+                                    state.lock().insert(site, (0, last + Duration::from_secs(seconds)));
+                                    return;
                                 }
                             }
+                            // max_wait 1 ms: never queue behind a send; a
+                            // busy site is awake by definition.
+                            let pinged = hub.with_site(&site, |a| async move { a.heartbeat().await }, Some(1)).await;
+                            match pinged {
+                                Ok(v) => {
+                                    let url = v["url"].as_str().unwrap_or("").to_ascii_lowercase();
+                                    let composer = v["hasComposer"].as_bool().unwrap_or(true);
+                                    let loginish = ["login", "signin", "sign-in", "oauth", "/auth", "accounts."].iter().any(|k| url.contains(k));
+                                    hub.set_auth_required(&site, !composer && loginish);
+                                    hub.note_ping(&site);
+                                    state.lock().insert(site, (0, now + Duration::from_secs(seconds)));
+                                }
+                                Err(e) if e.to_string().contains("正忙") => {
+                                    state.lock().insert(site, (fails, now + Duration::from_secs(seconds)));
+                                }
+                                Err(e) => {
+                                    let fails = fails + 1;
+                                    let msg = e.to_string();
+                                    if ["401", "403", "login", "unauthorized"].iter().any(|k| msg.to_ascii_lowercase().contains(k)) {
+                                        hub.set_auth_required(&site, true);
+                                    }
+                                    log(format!("op=heartbeat site={site} result=failed fails={fails} err=\"{}\"",
+                                        msg.chars().take(200).collect::<String>()));
+                                    // Status propagation on FIRST failure:
+                                    // snapshots go stale now; console
+                                    // re-reads status via SSE.
+                                    hub.bus.page_event(&site, "heartbeat_failed", None);
+                                    if fails >= 3 {
+                                        log(format!("op=heartbeat site={site} result=recover fails={fails}"));
+                                        let _ = hub.with_site(&site, |a| async move { a.recover().await }, Some(1_000)).await;
+                                        state.lock().insert(site, (0, now + Duration::from_secs(seconds)));
+                                    } else {
+                                        // Confirm quickly (5 s), then the
+                                        // normal interval: bounded backoff,
+                                        // never 3x60 s of silence.
+                                        let backoff = if fails == 1 { seconds.min(5) } else { seconds };
+                                        state.lock().insert(site, (fails, now + Duration::from_secs(backoff.max(1))));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        } else {
+            // heartbeatMinutes recover: LAST-RESORT only, when the page
+            // heartbeat is disabled. With the 15 s heartbeat on it is
+            // duplicate disturbance (extra recover evals/reopens), so
+            // it does not run. Relay keepalive is covered by the page
+            // heartbeat's own relay calls.
+            let hub = hub.clone(); let minutes = cfg.heartbeat_minutes.unwrap_or(10).max(1);
+            let browse_hb = browse.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
+                    for site in hub.sites() {
+                        if let Ok(a) = hub.adapter(&site) {
+                            if !browse_hb.tab_browser_connected(a.tab_id()) { continue; }
                         }
+                        let _ = hub.with_site(&site, |a| async move { a.recover().await }, None).await;
                     }
                 }
             });
@@ -383,3 +408,13 @@ fn rand_suffix() -> String { use std::time::{SystemTime, UNIX_EPOCH}; SystemTime
 
 #[allow(dead_code)]
 fn _unused(_: Value) {}
+
+/// Remove `site` from the heartbeat in-flight set on drop (every
+/// early return path in the per-site heartbeat task).
+fn scopeguard_remove(set: Arc<Mutex<std::collections::HashSet<String>>>, site: String) -> impl Drop {
+    struct Guard(Arc<Mutex<std::collections::HashSet<String>>>, String);
+    impl Drop for Guard {
+        fn drop(&mut self) { self.0.lock().remove(&self.1); }
+    }
+    Guard(set, site)
+}

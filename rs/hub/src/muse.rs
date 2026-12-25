@@ -81,12 +81,13 @@ impl MuseAdapter {
     /// A write is retried only when runtime-not-found proves it never
     /// reached the gateway; after an eval timeout its outcome is
     /// unknown and it is never resent.
-    async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> {
+    async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> { self.api_ms_lane(req, budget_ms, false).await }
+    async fn api_ms_lane(&self, req: Value, budget_ms: u64, heartbeat: bool) -> Result<Value> {
         let op = req["op"].as_str().unwrap_or("?").to_string();
         if is_poll_op(&op) && self.breaker_open() {
             return Ok(self.stale_poll_value(&op));
         }
-        let first = self.api_once(req.clone(), budget_ms).await;
+        let first = self.api_once_lane(req.clone(), budget_ms, heartbeat).await;
         let e = match first {
             Ok(v) => { self.note_success(&op, &v); return Ok(v); }
             Err(e) => e,
@@ -106,7 +107,7 @@ impl MuseAdapter {
                     self.ctx.clone(), self.health.clone(),
                     "eval_timeout_streak", streak, &op).await;
                 if recovery["recovered"].as_bool() == Some(true) && !is_write_op(&op) {
-                    return self.retry_after_recovery(req, budget_ms, &op).await;
+                    return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                 }
                 if recovery["recovered"].as_bool() == Some(true) {
                     bail!("{e}（debugger 已恢复页面，但写操作结果未知，未自动重发；先看转录确认）");
@@ -134,12 +135,12 @@ impl MuseAdapter {
                     self.ctx.clone(), self.health.clone(),
                     "runtime_never_created_after_reload", 1, &op).await;
                 if recovery["recovered"].as_bool() == Some(true) {
-                    return self.retry_after_recovery(req, budget_ms, &op).await;
+                    return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                 }
                 bail!("{e}（reload 自愈失败：{re}；debugger 恢复未成功：{}）",
                     recovery_error_text(&recovery));
             }
-            match self.api_once(req.clone(), budget_ms.max(15_000)).await {
+            match self.api_once_lane(req.clone(), budget_ms.max(15_000), heartbeat).await {
                 Ok(v) => { self.note_success(&op, &v); Ok(v) }
                 Err(retry_e) => {
                     let retry_msg = retry_e.to_string();
@@ -151,7 +152,7 @@ impl MuseAdapter {
                             self.ctx.clone(), self.health.clone(),
                             "runtime_never_created_after_reload", 1, &op).await;
                         if recovery["recovered"].as_bool() == Some(true) {
-                            return self.retry_after_recovery(req, budget_ms, &op).await;
+                            return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                         }
                         bail!("{retry_e}（debugger 恢复未成功：{}）",
                             recovery_error_text(&recovery));
@@ -165,7 +166,7 @@ impl MuseAdapter {
                             self.ctx.clone(), self.health.clone(),
                             "runtime_never_created_after_reload", streak, &op).await;
                         if recovery["recovered"].as_bool() == Some(true) && !is_write_op(&op) {
-                            return self.retry_after_recovery(req, budget_ms, &op).await;
+                            return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                         }
                         if recovery["recovered"].as_bool() == Some(true) {
                             bail!("{retry_e}（debugger 已恢复页面，但写操作结果未知，未自动重发；先看转录确认）");
@@ -182,8 +183,8 @@ impl MuseAdapter {
         }
     }
 
-    async fn retry_after_recovery(&self, req: Value, budget_ms: u64, op: &str) -> Result<Value> {
-        match self.api_once(req, budget_ms.max(15_000)).await {
+    async fn retry_after_recovery_lane(&self, req: Value, budget_ms: u64, op: &str, heartbeat: bool) -> Result<Value> {
+        match self.api_once_lane(req, budget_ms.max(15_000), heartbeat).await {
             Ok(v) => { self.note_success(op, &v); Ok(v) }
             Err(e) => {
                 if eval_timeout_error(&e.to_string()) { self.note_timeout(); }
@@ -200,7 +201,9 @@ impl MuseAdapter {
 
     fn stale_poll_value(&self, op: &str) -> Value {
         let h = self.health.lock();
-        if op == "activity" {
+        if op == "ping" {
+            json!({"ok": false, "stale": true, "connected": false})
+        } else if op == "activity" {
             let mut v = h.last_activity.clone()
                 .unwrap_or_else(|| json!({"text": "", "busy": false, "awaiting": null}));
             v["known"] = json!(false);
@@ -257,11 +260,17 @@ impl MuseAdapter {
         h.last_runtime_reload = Some(now);
         true
     }
-    async fn api_once(&self, req: Value, budget_ms: u64) -> Result<Value> {
+    async fn api_once_lane(&self, req: Value, budget_ms: u64, heartbeat: bool) -> Result<Value> {
         let op = req["op"].as_str().unwrap_or("?").to_string();
         let js = self.base().page("api", &[("req", req.to_string())])?;
         let t0 = std::time::Instant::now();
-        let raw = self.ctx.browse.eval_timeout(&self.ctx.tab_id, &js, budget_ms).await
+        // Heartbeat rides the low eval lane: user ops jump it, and it
+        // does not count as tab activity for its own skip check.
+        let raw = if heartbeat {
+            self.ctx.browse.eval_heartbeat(&self.ctx.tab_id, &js, budget_ms).await
+        } else {
+            self.ctx.browse.eval_timeout(&self.ctx.tab_id, &js, budget_ms).await
+        }
             .map_err(|e| anyhow::anyhow!("muse api {op} 失败（{:.1}s，预算 {}s）：{e}", t0.elapsed().as_secs_f64(), budget_ms / 1000))?;
         let v: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
         if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
@@ -416,6 +425,24 @@ impl SiteAdapter for MuseAdapter {
             Ok(_) => Ok(()),
             Err(e) => { if tab_hung(&e) { self.ctx.browse.reopen(self.tab_opts()).await?; } Ok(()) }
         }
+    }
+
+    /// Runtime health, not just page reachability: api.js ping waits
+    /// briefly for the gateway snapshot (waking a released runtime),
+    /// so runtime-not-found enters the reload/debugger ladder on the
+    /// FIRST failed heartbeat. Poll-op circuit breaker applies: eval
+    /// timeouts count toward the streak and spawn debugger recovery
+    /// at 3 instead of stacking evals.
+    async fn heartbeat(&self) -> Result<Value> {
+        let v = self.api_ms_lane(json!({"op": "ping", "waitMs": 2_000}), 3_500, true).await?;
+        if v["stale"].as_bool() == Some(true) {
+            bail!("muse heartbeat stale (eval circuit breaker open)");
+        }
+        if v["connected"].as_bool() == Some(false) {
+            bail!("muse gateway disconnected (connectionState={})",
+                v["connectionState"].as_str().unwrap_or("?"));
+        }
+        Ok(v)
     }
 
     /// The session the remote page itself shows (sidebar ring), from
@@ -733,7 +760,7 @@ fn addressed_id(bound: Option<&Task>, page_url: &str) -> Option<String> {
     }
 }
 
-fn is_poll_op(op: &str) -> bool { matches!(op, "activity" | "probe") }
+fn is_poll_op(op: &str) -> bool { matches!(op, "activity" | "probe" | "ping") }
 fn is_write_op(op: &str) -> bool { matches!(op, "send" | "decide" | "delete" | "create") }
 
 /// executeScript itself hung (frozen/sleeping renderer): the eval
@@ -957,7 +984,7 @@ mod tests {
         assert!(!runtime_not_found("muse api send 失败：chat.stream timed out"));
         assert!(is_write_op("send") && is_write_op("decide") && is_write_op("delete"));
         assert!(!is_write_op("list") && !is_write_op("history"));
-        assert!(is_poll_op("activity") && is_poll_op("probe") && !is_poll_op("list"));
+        assert!(is_poll_op("activity") && is_poll_op("probe") && is_poll_op("ping") && !is_poll_op("list"));
         // Circuit breaker backoff: polls stop stacking, capped at 60 s.
         assert_eq!(breaker_ms_for_streak(1), 2_000);
         assert_eq!(breaker_ms_for_streak(2), 5_000);

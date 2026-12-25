@@ -51,11 +51,11 @@
 { "id": "x-0", "ok": true, "result": {
     "hubVersion": "0.3.66",
     "protoVersion": 3,                // 协商版本 = min(扩展, hub)，hub 只对协商版本 ≥ 引入版本的方法发起调用
-    "pingIntervalMs": 20000,
+    "pingIntervalMs": 5000,
     "sites": ["muse", "hark"],        // 本浏览器在 hub 配置中承担的站点族名（可为空，见下）
     "claims": [ { "site": "muse", "url": "https://muse.ai/thread/…" } ],
                                       // hub 记住的上一连接各站点最后 URL（不含 tabId，仅诊断/匹配用）
-    "policy": { "debuggerIdleDetachMs": 8000, "heartbeatMs": 60000 }
+    "policy": { "debuggerIdleDetachMs": 8000, "heartbeatMs": 15000 }
 } }
 ```
 
@@ -193,8 +193,8 @@ hub → 扩展的事件有 `ping`（§7）与配对决定 `pair_result` / `pair_
 
 ## 7. 保活、断线与重连
 
-- **保活**：hub 每 `pingIntervalMs`（20 s）发 `ping` 事件帧；扩展**必须**回 `pong` 事件帧（`{"event":"pong","params":{}}`）。WS 收发重置 MV3 service worker 空闲计时（Chrome 116+，Edge/Vivaldi 待实测确认）。hub 以最近一次收到任意上行帧判活，`3 × pingIntervalMs` 无帧才判 offline 并断开；扩展侧对称：`3 × pingIntervalMs` 未收到 `ping` → 主动 close 并按退避重连。
-- **断线重连**：WS close/error 后扩展指数退避重试：1 s 起、翻倍、**封顶 10 s**、带随机抖动（防多浏览器同时重连撞车）。本机连接重试成本极低，封顶取小值换恢复速度。
+- **保活**：hub 每 `pingIntervalMs`（5 s）发 `ping` 事件帧；扩展**必须**回 `pong` 事件帧（`{"event":"pong","params":{}}`）。WS 收发重置 MV3 service worker 空闲计时（Chrome 116+，Edge/Vivaldi 待实测确认）。hub 以最近一次收到任意上行帧判活，`3 × pingIntervalMs`（15 s）无帧才判 offline 并断开；扩展侧对称：15 s 未收到 `ping` → 主动 close 并按退避重连。扩展默认值/非法值回退 5 s，上限保留 25 s 兼容旧 hub 的 20 s ping（下限钳制会误杀旧 hub）。WS ping 只证明连接存活，不验证 muse runtime/页面健康（见 §8 页面心跳）。虚拟网卡抖动/中断超过 15 s 会判死重连，退避见下。
+- **断线重连**：WS close/error 后扩展指数退避重试：1 s 起、翻倍、**封顶 10 s**、带随机抖动（防多浏览器同时重连撞车）。退避计数只在连接稳定存活 60 s 后清零：虚拟网卡抖动下短命连接（hello 成功数秒即断）继续翻倍退避，不以约 16 s 周期反复 claim/startup_check 形成重连风暴；手动 restart/配对立即重连不受影响。
 - **兜底唤醒**：worker 仍被回收时，`chrome.alarms` 每分钟唤醒检查连接状态，没连就重连。
 - **在途请求语义**：断线时未收到响应的请求，hub 按幂等性处理——幂等方法（`status`/`snapshot`/`navigate`/`reload`/`claim`/`open`/`close` 等）可在重连后重试；**非幂等方法（`click`/`press`/`fill`/`upload`，及上层 send）结果未知**（可能已生效），不重发，hub 必须先读页面状态（如 muse `read_state.saw_user`）再决定是否重试，避免重复发送。`eval` 由调用点声明幂等性。
 - **验收目标**（阶段 2 实测校准；hub 沿用 `on_call` trace 记录每调用点）：
@@ -210,7 +210,7 @@ hub → 扩展的事件有 `ping`（§7）与配对决定 `pair_result` / `pair_
 ## 8. 睡眠三层
 
 1. **扩展 service worker 回收**：对策为 §7 的 ping/pong 保活 + alarms 兜底。极端情况（省电模式、系统休眠、浏览器更新）仍可能断，恢复时间见 §7 表格；断开期间 hub 把该浏览器标 offline，`ensure_tab` 等重连，不丢消息。
-2. **被驱动标签页睡眠**（Edge Sleeping Tabs / Vivaldi 标签休眠）：claim 成功即 `autoDiscardable: false`（§3）从源头防丢弃；仍被冻结时观察器停、`page` 事件中断，hub 侧表现为事件静默——**不等于页面无变化**，链式轮询校准保留兜底。对策：hub 60 s 页面心跳（只读 eval，沿用现有 heartbeat）；安装文档建议把 muse.ai/hark.com 加入睡眠例外并 pin 住标签页。页面被 discard 后首次操作触发重载，hub 等 composer 就绪再继续（沿用现有 ensure_ready 语义），表现为第一次操作慢几秒。
+2. **被驱动标签页睡眠**（Edge Sleeping Tabs / Vivaldi 标签休眠）：claim 成功即 `autoDiscardable: false`（§3）从源头防丢弃；仍被冻结时观察器停、`page` 事件中断，hub 侧表现为事件静默——**不等于页面无变化**，链式轮询校准保留兜底。对策：hub 页面心跳默认 15 s（`heartbeatSeconds`，显式配置优先、0=关）低优先级 eval——muse 查 gateway runtime 快照健康（connected/connectionState，runtime-not-found 首次失败即进 reload/debugger 阶梯），hark 轻量 status；近期真实调用/站点忙碌跳过，首次失败即 `heartbeat_failed` 标快照 stale 并 5 s 后确认、第三次 recover，多节点并发且单站防堆积、muse 熔断计数。SW→muse keepalive 10 s + 1 min alarm 兜底；控制台 2 s+SSE 不变。`heartbeatMinutes`（默认 10）recover 只在页面心跳关闭时作最后兜底，心跳开启时不跑以免重复扰动；安装文档建议把 muse.ai/hark.com 加入睡眠例外并 pin 住标签页。页面被 discard 后首次操作触发重载，hub 等 composer 就绪再继续（沿用现有 ensure_ready 语义），表现为第一次操作慢几秒。
 3. **muse 页面内睡眠**（tab 看似正常、JS 可执行，但 gateway runtime 已被拆除，或 renderer frozen 使 executeScript 本身挂住且 tab.discarded 未报）：浏览器 API 看不见这一层，靠页内探针（runtime 全局/visibility/pageAge）与连续 eval timeout 计数判定。恢复阶梯：普通 eval + keepalive retain/prepare → never-created marker 后 hub reload 一次重试 → 仍失败（或连续 ≥3 次 eval timeout）才 `recover_runtime` debugger 兜底（§4）。熔断：muse 轮询 op（activity/probe）timeout 后开断路器（5 s 起翻倍、60 s 封顶）回 stale/unknown，不再每约 2 s 堆积 eval；session 快照探针失败同样指数退避（2→60 s）保留 stale 显示，避免可用状态抖动闪烁。
 
 ## 9. 错误码
