@@ -3114,6 +3114,14 @@ await test('logbook: redaction, ring cap, merge counting, restore, format', asyn
   assert.equal(ring.list()[0].message, 'entry 50');
   assert.equal(ring.list().at(-1).message, 'entry 249');
 
+  // Phase 6: send-class probe lines survive ring eviction under flood.
+  const pri = new LogBook({ capacity: 10, now: () => t });
+  pri.add('info', 'api', '[locate] [store] sendRequest#1 name=chat.stream paramsKeys=[text]');
+  for (let i = 0; i < 30; i += 1) pri.add('info', 'api', `ws msg noise bytes(${i})`);
+  assert.equal(pri.list().length, 10);
+  assert.ok(pri.list().some((e) => e.message.includes('name=chat.stream')),
+    'priority send line not evicted by flood');
+
   // Restore merges persisted entries under fresh ones, re-redacts, and
   // drops malformed rows.
   const restored = new LogBook({ now: () => t });
@@ -3437,6 +3445,22 @@ await test('api probe toggle: claim-only lines, inject flag, stop on disable', a
   assert.deepEqual(logEvents.at(-1),
     { level: 'info', category: 'api', message: 'fetch GET muse.ai/api/x -> 200' });
 
+  // Phase 6: refresh flood exhausts the 120/min gate, but send-class
+  // lines are exempt and the first drop is reported, not silent.
+  for (let i = 0; i < 130; i += 1) {
+    await tabs.onApiProbe(41, `ws msg hatch.metaaivm.com/v1/noise bytes(${i})`);
+  }
+  assert.equal(await tabs.onApiProbe(41, 'ws msg hatch.metaaivm.com/v1/noise bytes(999)'), false,
+    'non-priority dropped once gate is full');
+  assert.ok(logEvents.some((e) => e.message.includes('diag probe-gate full')),
+    'gate drop reported once');
+  assert.equal(await tabs.onApiProbe(41,
+    '[locate] [store] sendRequest#1 name=chat.stream paramsKeys=[session_id,text]'), true,
+  'chat.* send line exempt from gate');
+  assert.equal(await tabs.onApiProbe(41,
+    '[locate] [store] send-miss? trigger=pendingSend'), true,
+  'send-miss diag exempt from gate');
+
   await tabs.setProbeEnabled(false);
   await observerIdle(tabs);
   assert.deepEqual(adapter.stopProbeCalls, [41], 'disabling stops only the probe');
@@ -3581,6 +3605,62 @@ await test('muse locate+store probe: ws stacks, store structure, changed keys, n
   assert.ok(!lines().join(' ').includes('SECRET-BODY'), 'no bodies in phase-4 lines');
   assert.ok(!lines().join(' ').includes('SECRET-TITLE'), 'no titles in phase-4 lines');
   assert.ok(!lines().join(' ').includes(MSG_ID), 'no uuid ids in phase-4 lines');
+
+  // Phase 6: registration flood is first-per-name only.
+  for (let i = 0; i < 5; i += 1) snap.onEvent('ui.navigate.chat', () => {});
+  assert.equal(lines().filter((l) => l.includes('onEvent#') && l.includes('name=ui.navigate.chat')).length, 1,
+    'onEvent registration reported once per name');
+
+  // Phase 6: runtime replacement via global assignment is hooked at
+  // assignment time (trap), before page code captures sendRequest;
+  // chat.* calls/results are never rate-limited.
+  const snapB = {
+    isConnected: true,
+    sendRequest: async (method) => ({ ok: true, method }),
+    onEvent: () => () => {},
+    onClientInvoke: () => () => {},
+  };
+  win.__hatchEarlyGatewayRuntimeState = {
+    activeRuntime: { getSnapshot: () => snapB, subscribe: () => () => {} },
+    descriptors: new Map(),
+  };
+  assert.ok(lines().some((l) => l.includes('runtime-state assigned')), lines().join(' | '));
+  assert.ok(lines().some((l) => l.includes('gateway hooks installed rt#')), lines().join(' | '));
+  const capturedSend = win.__hatchEarlyGatewayRuntimeState.activeRuntime.getSnapshot().sendRequest;
+  for (let i = 0; i < 6; i += 1) await capturedSend('chat.stream', { text: 'SECRET-BODY' });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(lines().filter((l) => /sendRequest#\d+ name=chat\.stream/.test(l)).length, 6,
+    'chat.* calls uncapped on replaced runtime');
+  assert.equal(lines().filter((l) => /sendRequest result#\d+ name=chat\.stream/.test(l)).length, 6,
+    'chat.* results uncapped on replaced runtime');
+
+  // Phase 6: activeRuntime replacement on the same state object.
+  const snapC = { sendRequest: async () => ({ ok: true }), onEvent: () => () => {}, onClientInvoke: () => () => {} };
+  win.__hatchEarlyGatewayRuntimeState.activeRuntime = {
+    getSnapshot: () => snapC, subscribe: () => () => {},
+  };
+  assert.ok(lines().some((l) => l.includes('runtime replaced via=activeRuntime-set')), lines().join(' | '));
+  await snapC.sendRequest('chat.send', { text: 'SECRET-BODY' });
+  assert.ok(lines().some((l) => l.includes('name=chat.send')), 'replaced activeRuntime snapshot wrapped');
+
+  // Phase 6: send-signal + send-miss when pendingSend flips with no
+  // chat.* sendRequest around it (bypassed entry).
+  const prevSend = storeState;
+  storeState = {
+    ...prevSend,
+    composer: { inputValue: '', pendingAttachments: [], pendingSend: { text: 'SECRET-BODY', session_id: MSG_ID } },
+    chat: { ...prevSend.chat, isExpectingBotResponse: true },
+  };
+  // Age out the chat.send above so the miss check is deterministic:
+  // it fired <2s ago, so wait past the 2s window before signalling.
+  await new Promise((r) => setTimeout(r, 2100));
+  storeListener(storeState, prevSend);
+  assert.ok(lines().some((l) => l.includes('send-signal trigger=pendingSend')
+    && l.includes('text:string(11)')), lines().join(' | '));
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.ok(lines().some((l) => l.includes('send-miss? trigger=pendingSend')), lines().join(' | '));
+  assert.ok(!lines().join(' ').includes('SECRET-BODY'), 'no bodies in phase-6 lines');
+  assert.ok(!lines().join(' ').includes(MSG_ID), 'no uuid ids in phase-6 lines');
 
   win.dispatch('message', { source: win, origin: 'https://muse.ai', data: { __abApiProbeStop: 1 } });
   assert.equal(win.WebSocket, FakeWS, 'WebSocket restored');

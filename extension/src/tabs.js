@@ -277,16 +277,34 @@ export class TabManager {
   // logEvent. Flood cap: a page forging postMessages (or a chatty WS)
   // must not evict the whole diagnostic ring — 120 lines/minute max,
   // the probe itself already coalesces repeat shapes.
+  // Phase 6 (v0.3.108): April refreshed, switched and SENT, but the
+  // send line never landed — the reconnect/subscription flood had
+  // exhausted the 120/min gate within seconds and the send was
+  // silently dropped here. Send-class lines (chat.*/chats.*/session.*
+  // sendRequest + result) and [store] hook/send diagnostics are now
+  // exempt from the gate (and logbook eviction); non-claim lines no
+  // longer consume the quota; the first drop in a window is reported
+  // instead of silent.
   async onApiProbe(tabId, line) {
     if (!this.probeEnabled || typeof line !== 'string' || !line) return false;
-    const now = this.now();
-    if (now - this.probeGate.windowStart >= 60_000) {
-      this.probeGate = { windowStart: now, count: 0 };
-    }
-    if (this.probeGate.count >= 120) return false;
-    this.probeGate.count += 1;
     await this.loadState();
     if (![...this.claims.values()].includes(tabId)) return false;
+    const priority = /\[store\] (sendRequest|send-miss|send-signal|gateway hooks|runtime|snapshot replaced|diag)|name=(chat\.|chats\.|session\.|sessions\.list)/.test(line);
+    if (!priority) {
+      const now = this.now();
+      if (now - this.probeGate.windowStart >= 60_000) {
+        this.probeGate = { windowStart: now, count: 0, reported: false };
+      }
+      if (this.probeGate.count >= 120) {
+        if (!this.probeGate.reported && this.logEvent) {
+          this.probeGate.reported = true;
+          this.logEvent('info', 'api',
+            '[locate] [store] diag probe-gate full (120/min): dropping non-priority probe lines this minute; chat.* exempt');
+        }
+        return false;
+      }
+      this.probeGate.count += 1;
+    }
     if (this.logEvent) this.logEvent('info', 'api', line.slice(0, 500));
     return true;
   }

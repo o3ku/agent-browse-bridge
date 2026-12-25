@@ -54,6 +54,32 @@
 // sendRequest settles and on store changes, plus a periodic
 // empty-chat slice-size summary so an empty chat is diagnosable.
 //
+// Phase 6 (v0.3.108): April cleared the log, refreshed, switched
+// chat and SENT a message, yet no send sendRequest appeared — only
+// reconnect/subscription flood. Three holes, all fixed here + tabs.js:
+// (1) the SW probe gate caps 120 lines/minute and the refresh/
+// reconnect flood (dozens of onEvent/onClientInvoke registrations,
+// ui.navigate.* x40, ws/fetch lines) exhausts it within seconds, so
+// the later send line was silently dropped — chat.*/session.* lines
+// and [store] diag lines are now exempt from that gate (tabs.js) and
+// from logbook ring eviction (logbook.js), and registration lines
+// here are first-per-name only so the flood itself shrinks;
+// (2) the page may capture the sendRequest FUNCTION REFERENCE at
+// composer mount, before the 1s poll wraps the snapshot property —
+// replacing snap.sendRequest then never intercepts those calls.
+// Now assignment traps on window.__hatchEarlyGatewayRuntimeState /
+// __hatch_store__ / __HATCH_GATEWAY_QUERY_QUEUE__ and on the state
+// object's activeRuntime hook every runtime instance the instant it
+// is published (before page code can capture from it), a 250ms poll
+// plus a candidate-global scan catch any other runtime/snapshot
+// instance, and every install/replacement is a diag line with
+// rt#/snap# ids;
+// (3) if a send still bypasses every wrapper, the store betrays it:
+// composer.pendingSend appearing / chat.isExpectingBotResponse
+// flipping reports a send-signal line immediately (pendingSend
+// skeleton = send payload shape) and a send-miss? line 1s later if
+// no chat.* sendRequest was seen around it.
+//
 // Lines go through the same bridge channel as api-probe.js
 // ({__abApiProbe:1, line}, "[locate] ..." prefix). Because this runs
 // at document_start, the ISOLATED bridge may not be listening yet:
@@ -67,6 +93,13 @@
 
   const queue = [];
   let flushed = 0;
+  // Priority lines (send-class calls/results + hook diagnostics) must
+  // survive every cap between here and the logbook: this queue, the
+  // SW 120/min probe gate (tabs.js) and ring eviction (logbook.js)
+  // all exempt them. Phase 6: the refresh flood ate the SW gate and
+  // April's send line never landed.
+  const PRIORITY_LINE = /\[store\] (sendRequest|send-miss|send-signal|gateway hooks|runtime|snapshot replaced|diag)|name=(chat\.|chats\.|session\.|sessions\.list)/;
+  const isPriorityLine = (line) => PRIORITY_LINE.test(line);
   const post = (line) => {
     try { window.postMessage({ __abApiProbe: 1, line }, location.origin); } catch { /* teardown */ }
   };
@@ -74,7 +107,10 @@
     if (state.stopped) return;
     const clean = `[locate] ${String(line)}`.slice(0, 460);
     queue.push(clean);
-    if (queue.length > 400) queue.shift();
+    while (queue.length > 400) {
+      const i = queue.findIndex((l) => !isPriorityLine(l));
+      queue.splice(i >= 0 ? i : 0, 1);
+    }
     post(clean);
   };
   const flush = () => { for (const line of queue) post(line); flushed += 1; };
@@ -391,7 +427,14 @@
   // depends on are never rate-limited (April's phase-4 paste lost the
   // sessions.list / chat.history results to the cap + paste truncation),
   // and go one level deeper. Still structure only.
-  const PRIORITY_RESULT = /^(sessions\.list|chat\.history|chat\.stream|chat\.subscribe|session\.|chats\.|navigation\.subscribe)/;
+  // Phase 6: ALL send-class methods (chat.*/chats.*/session.*) are
+  // never rate-limited — call, result, reject and throw alike.
+  const PRIORITY_RESULT = /^(sessions\.list|chat\.|chats\.|session\.|navigation\.subscribe)/;
+  const isPriorityName = (name) => PRIORITY_RESULT.test(name);
+  // Send-miss diagnostics: last sendRequest seen through any wrapper.
+  let lastSendRequest = null; // {name, at}
+  let lastPrioritySendAt = 0;
+  const sendCounts = new Map();
   const reportResult = (key, name, v) => {
     if (PRIORITY_RESULT.test(name)) {
       const sig = `${key}-result:${name}`;
@@ -427,7 +470,7 @@
     } catch { /* ignore */ }
     return '';
   };
-  const argsShape = (args) => args.slice(0, 4).map((a, i) => `a${i}=${skel(a, 3, '')}`).join(' ');
+  const argsShape = (args, depth = 3) => args.slice(0, 4).map((a, i) => `a${i}=${skel(a, depth, '')}`).join(' ');
   const wrapCallback = (label, name, fn) => {
     if (typeof fn !== 'function' || fn.__abProbeWrapped) return fn;
     const wrapped = function (...cbArgs) {
@@ -446,31 +489,54 @@
   const wrapSnapshotFn = (snap, key) => {
     try {
       const orig = snap[key];
-      if (typeof orig !== 'function' || orig.__abProbeWrapped) return;
+      if (typeof orig !== 'function') return 'missing';
+      if (orig.__abProbeWrapped) return 'already';
       const wrapped = function (...args) {
         const name = nameOf(args[0]);
+        const priority = key === 'sendRequest' && isPriorityName(name);
+        if (key === 'sendRequest') {
+          lastSendRequest = { name, at: Date.now() };
+          sendCounts.set(name, (sendCounts.get(name) || 0) + 1);
+          if (priority) lastPrioritySendAt = Date.now();
+        }
         let result;
         try {
           result = orig.apply(this, args.map((a) => (
             typeof a === 'function' ? wrapCallback(key, name, a) : a)));
         } catch (e) {
           try {
-            const n = shouldReportCall(`${key}:${name}:throw`);
+            const sig = `${key}:${name}:throw`;
+            const n = priority
+              ? (() => { const c = (callCounts.get(sig) || 0) + 1; callCounts.set(sig, c); return c; })()
+              : shouldReportCall(sig);
             if (n) {
               reportChunked(`[store] ${key}#${n} name=${name} paramsKeys=[${paramsKeysOf(args)}] `,
-                `${argsShape(args)} threw=${String(e && e.name || 'error').slice(0, 40)}`);
+                `${argsShape(args, priority ? 3 : 1)} threw=${String(e && e.name || 'error').slice(0, 40)}`);
             }
           } catch { /* ignore */ }
           throw e;
         }
         try {
           const sig = `${key}:${name}:${paramsKeysOf(args)}:${args.map((a) => typeof a).join(',')}`;
-          const n = PRIORITY_RESULT.test(name)
-            ? (() => { const c = (callCounts.get(sig) || 0) + 1; callCounts.set(sig, c); return c; })()
-            : shouldReportCall(sig);
+          // Phase 6 flood control: onEvent/onClientInvoke REGISTRATION
+          // lines are first-per-name only (reconnect re-registers
+          // dozens: ui.navigate.* alone was ~40 lines and ate the SW
+          // gate); send-class sendRequest is never capped; the rest
+          // keeps first-3 + every-20th.
+          let n;
+          if (priority) {
+            n = (callCounts.get(sig) || 0) + 1;
+            callCounts.set(sig, n);
+          } else if (key === 'onEvent' || key === 'onClientInvoke') {
+            const c = (callCounts.get(sig) || 0) + 1;
+            callCounts.set(sig, c);
+            n = c === 1 ? 1 : 0;
+          } else {
+            n = shouldReportCall(sig);
+          }
           if (n) {
             reportChunked(`[store] ${key}#${n} name=${name} paramsKeys=[${paramsKeysOf(args)}] `,
-              `${argsShape(args)} ret=${skel(result, 2, '')}`);
+              `${argsShape(args, priority ? 3 : 1)} ret=${skel(result, 2, '')}`);
           }
           if (result && typeof result.then === 'function') {
             result.then(
@@ -482,7 +548,10 @@
               },
               (e) => {
                 try {
-                  const m = shouldReportCall(`${key}-reject:${name}`);
+                  const rsig = `${key}-reject:${name}`;
+                  const m = priority
+                    ? (() => { const c = (callCounts.get(rsig) || 0) + 1; callCounts.set(rsig, c); return c; })()
+                    : shouldReportCall(rsig);
                   if (m) report(`[store] ${key} reject#${m} name=${name} err=${String(e && e.name || 'error').slice(0, 40)}`);
                 } catch { /* ignore */ }
               },
@@ -493,64 +562,166 @@
       };
       wrapped.__abProbeWrapped = true;
       snap[key] = wrapped;
+      if (snap[key] !== wrapped) return 'failed';
       wrappedOriginals.push([snap, key, orig, wrapped]);
-    } catch { /* frozen snapshot etc. */ }
+      return 'wrapped';
+    } catch { return 'failed'; }
   };
-  const wrapSnapshot = (snap) => {
+  // Phase 6: every runtime/snapshot INSTANCE gets an id and a diag
+  // line when first hooked, so a replacement (reconnect, VM wake,
+  // second runtime) is visible instead of silently unwrapped.
+  const runtimeIds = new WeakMap();
+  const snapshotIds = new WeakMap();
+  let runtimeSeq = 0;
+  let snapshotSeq = 0;
+  let currentHook = 'none'; // "rt#1 snap#1" for diag lines
+  const idOf = (map, obj, prefix, next) => {
+    let id = map.get(obj);
+    if (!id) { id = `${prefix}#${next()}`; map.set(obj, id); }
+    return id;
+  };
+  const wrapSnapshot = (snap, source) => {
     if (!snap || typeof snap !== 'object') return snap;
-    for (const key of ['sendRequest', 'onEvent', 'onClientInvoke']) wrapSnapshotFn(snap, key);
+    const isNew = !snapshotIds.has(snap);
+    const snapId = idOf(snapshotIds, snap, 'snap', () => { snapshotSeq += 1; return snapshotSeq; });
+    const status = ['sendRequest', 'onEvent', 'onClientInvoke']
+      .map((key) => `${key}=${wrapSnapshotFn(snap, key)}`).join(' ');
+    if (isNew) {
+      report(`[store] gateway hooks installed ${snapId} via=${source || 'poll'} ${status}`);
+    }
     return snap;
   };
-  let hookedRuntime = null;
-  let lastHookCheckAt = 0;
+  const hookedRuntimes = new WeakSet();
+  const hookRuntime = (rt, source) => {
+    try {
+      if (!rt || typeof rt !== 'object') return false;
+      const rtId = idOf(runtimeIds, rt, 'rt', () => { runtimeSeq += 1; return runtimeSeq; });
+      if (!hookedRuntimes.has(rt)) {
+        hookedRuntimes.add(rt);
+        // Intercept future snapshots the page fetches.
+        let getStatus = 'missing';
+        if (typeof rt.getSnapshot === 'function') {
+          if (rt.getSnapshot.__abProbeWrapped) getStatus = 'already';
+          else {
+            const origGet = rt.getSnapshot;
+            const wrappedGet = function (...args) {
+              return wrapSnapshot(origGet.apply(this, args), `getSnapshot:${rtId}`);
+            };
+            wrappedGet.__abProbeWrapped = true;
+            try {
+              rt.getSnapshot = wrappedGet;
+              getStatus = rt.getSnapshot === wrappedGet ? 'wrapped' : 'failed';
+              if (getStatus === 'wrapped') wrappedOriginals.push([rt, 'getSnapshot', origGet, wrappedGet]);
+            } catch { getStatus = 'failed'; }
+          }
+        }
+        // Intercept snapshots delivered via subscribe callbacks.
+        let subStatus = 'missing';
+        if (typeof rt.subscribe === 'function') {
+          if (rt.subscribe.__abProbeWrapped) subStatus = 'already';
+          else {
+            const origSub = rt.subscribe;
+            const wrappedSub = function (...args) {
+              return origSub.apply(this, args.map((a) => (typeof a === 'function'
+                ? function (...cbArgs) {
+                  return a.apply(this, cbArgs.map((x) => (
+                    x && typeof x === 'object' && typeof x.sendRequest === 'function'
+                      ? wrapSnapshot(x, `subscribe:${rtId}`) : x)));
+                }
+                : a)));
+            };
+            wrappedSub.__abProbeWrapped = true;
+            try {
+              rt.subscribe = wrappedSub;
+              subStatus = rt.subscribe === wrappedSub ? 'wrapped' : 'failed';
+              if (subStatus === 'wrapped') wrappedOriginals.push([rt, 'subscribe', origSub, wrappedSub]);
+            } catch { subStatus = 'failed'; }
+          }
+        }
+        report(`[store] gateway hooks installed ${rtId} via=${source || 'poll'} getSnapshot=${getStatus} subscribe=${subStatus}`);
+      }
+      // Wrap the current snapshot in place (also catches snapshot
+      // replacement under the same runtime, e.g. after reconnect):
+      // if the page already holds this same object, its property
+      // calls go through the wrappers.
+      if (typeof rt.getSnapshot === 'function') {
+        const snap = rt.getSnapshot();
+        if (snap && typeof snap === 'object') {
+          const before = snapshotIds.has(snap);
+          wrapSnapshot(snap, `current:${rtId}`);
+          currentHook = `${rtId} ${snapshotIds.get(snap) || 'snap#?'}`;
+          if (!before) { /* wrapSnapshot already reported the new snap */ }
+        }
+      } else if (typeof rt.sendRequest === 'function') {
+        // Runtime IS the snapshot-shaped object.
+        wrapSnapshot(rt, `runtime-snapshot:${rtId}`);
+        currentHook = `${rtId} ${snapshotIds.get(rt) || 'snap#?'}`;
+      }
+      return true;
+    } catch { return false; }
+  };
+  // Trap activeRuntime on a runtime-state object: replacement is
+  // hooked the instant it is assigned, before page code reads it.
+  const trappedStates = new WeakSet();
+  const trapActiveRuntime = (g, source) => {
+    try {
+      if (!g || typeof g !== 'object' || trappedStates.has(g)) return;
+      trappedStates.add(g);
+      let current = g.activeRuntime;
+      Object.defineProperty(g, 'activeRuntime', {
+        configurable: true,
+        enumerable: true,
+        get: () => current,
+        set: (next) => {
+          const prev = current;
+          current = next;
+          if (next && next !== prev) {
+            report('[store] runtime replaced via=activeRuntime-set');
+            hookRuntime(next, 'activeRuntime-set');
+          }
+        },
+      });
+      if (current) hookRuntime(current, source || 'state');
+    } catch {
+      report('[store] diag activeRuntime trap failed (poll fallback)');
+      try { if (g && g.activeRuntime) hookRuntime(g.activeRuntime, 'state-notrap'); } catch { /* ignore */ }
+    }
+  };
   const installGatewayHooks = () => {
     try {
       const g = window.__hatchEarlyGatewayRuntimeState;
-      const rt = g && g.activeRuntime;
-      if (!rt || typeof rt !== 'object') return false;
-      if (rt === hookedRuntime) {
-        // Same runtime: snapshot object may have been replaced.
-        if (Date.now() - lastHookCheckAt < 5000) return true;
-        lastHookCheckAt = Date.now();
-        if (typeof rt.getSnapshot === 'function') wrapSnapshot(rt.getSnapshot());
-        return true;
+      if (g && typeof g === 'object') {
+        trapActiveRuntime(g, 'poll');
+        return hookRuntime(g.activeRuntime, 'poll');
       }
-      lastHookCheckAt = Date.now();
-      hookedRuntime = rt;
-      // Intercept future snapshots the page fetches.
-      if (typeof rt.getSnapshot === 'function' && !rt.getSnapshot.__abProbeWrapped) {
-        const origGet = rt.getSnapshot;
-        const wrappedGet = function (...args) { return wrapSnapshot(origGet.apply(this, args)); };
-        wrappedGet.__abProbeWrapped = true;
-        try {
-          rt.getSnapshot = wrappedGet;
-          wrappedOriginals.push([rt, 'getSnapshot', origGet, wrappedGet]);
-        } catch { /* ignore */ }
-      }
-      // Intercept snapshots delivered via subscribe callbacks.
-      if (typeof rt.subscribe === 'function' && !rt.subscribe.__abProbeWrapped) {
-        const origSub = rt.subscribe;
-        const wrappedSub = function (...args) {
-          return origSub.apply(this, args.map((a) => (typeof a === 'function'
-            ? function (...cbArgs) {
-              return a.apply(this, cbArgs.map((x) => (
-                x && typeof x === 'object' && typeof x.sendRequest === 'function'
-                  ? wrapSnapshot(x) : x)));
-            }
-            : a)));
-        };
-        wrappedSub.__abProbeWrapped = true;
-        try {
-          rt.subscribe = wrappedSub;
-          wrappedOriginals.push([rt, 'subscribe', origSub, wrappedSub]);
-        } catch { /* ignore */ }
-      }
-      // Wrap the current snapshot in place: if the page already
-      // holds this same object, its calls go through the wrappers.
-      if (typeof rt.getSnapshot === 'function') wrapSnapshot(rt.getSnapshot());
-      report('[store] gateway hooks installed (sendRequest/onEvent/onClientInvoke)');
-      return true;
+      return false;
     } catch { return false; }
+  };
+  // Candidate-global scan: a second runtime/snapshot published under
+  // another hatch/gateway global would bypass the early-state hooks.
+  const scannedGlobals = new Map(); // key -> object identity last seen
+  const scanRuntimeGlobals = () => {
+    try {
+      for (const k of Object.getOwnPropertyNames(window)) {
+        if (!/hatch|gateway/i.test(k)) continue;
+        let v;
+        try { v = window[k]; } catch { continue; }
+        if (!v || typeof v !== 'object' || scannedGlobals.get(k) === v) continue;
+        scannedGlobals.set(k, v);
+        try {
+          if (typeof v.sendRequest === 'function') wrapSnapshot(v, `global:${k}`);
+          if (v.activeRuntime && typeof v.activeRuntime === 'object') trapActiveRuntime(v, `global:${k}`);
+          if (typeof v.getSnapshot === 'function') hookRuntime(v, `global:${k}`);
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  };
+  const hookDiag = () => {
+    const last = lastSendRequest
+      ? `${lastSendRequest.name}@${Math.max(0, Date.now() - lastSendRequest.at)}ms-ago` : 'none';
+    const counts = [...sendCounts.entries()].slice(0, 12)
+      .map(([k, n]) => `${k}:${n}`).join(' ');
+    return `hooks=${currentHook} lastSendRequest=${last} sendCounts={${counts}}`;
   };
 
   let storeSubscribed = false;
@@ -564,6 +735,31 @@
       storeUnsub = store.subscribe((next, prev) => {
         try {
           if (!next || !prev) return;
+          // Phase 6 send-signal / send-miss: a user send flips
+          // composer.pendingSend (null -> payload) and/or
+          // chat.isExpectingBotResponse, whatever entry it took.
+          // Report the signal at once (pendingSend skeleton is the
+          // send payload shape); if no chat.* sendRequest was seen
+          // around it, the send bypassed every wrapper — say so.
+          try {
+            const prevPending = prev.composer && prev.composer.pendingSend;
+            const nextPending = next.composer && next.composer.pendingSend;
+            const prevExpect = !!(prev.chat && prev.chat.isExpectingBotResponse);
+            const nextExpect = !!(next.chat && next.chat.isExpectingBotResponse);
+            const trigger = (!prevPending && nextPending) ? 'pendingSend'
+              : (!prevExpect && nextExpect) ? 'isExpectingBotResponse' : '';
+            if (trigger) {
+              const at = Date.now();
+              reportChunked(`[store] send-signal trigger=${trigger} pendingSend=`,
+                `${skel(nextPending, 3, 'pendingSend')} ${hookDiag()}`);
+              setTimeout(() => {
+                if (state.stopped) return;
+                if (lastPrioritySendAt >= at - 2000) return;
+                reportChunked(`[store] send-miss? trigger=${trigger} no chat.* sendRequest within 2s pendingSend=`,
+                  `${skel(nextPending, 3, 'pendingSend')} ${hookDiag()}`);
+              }, 1000);
+            }
+          } catch { /* ignore */ }
           for (const k of Object.keys(next)) {
             if (next[k] !== prev[k]) pendingChanged.add(k);
           }
@@ -620,6 +816,8 @@
       } catch { /* ignore */ }
       dumpGateway();
       installGatewayHooks();
+      scanRuntimeGlobals();
+      report(`[store] diag ${hookDiag()}`);
       dumpPopulated('dump');
       return true;
     } catch { return false; }
@@ -631,21 +829,89 @@
     setTimeout(dumpStore, 8000),
     setTimeout(dumpStore, 30000),
   ];
-  // Phase 4: install gateway hooks as soon as the runtime appears
+  // Phase 6: assignment traps. This script runs at document_start,
+  // before page scripts, so trapping the globals the page publishes
+  // hooks each runtime/store/queue the instant it is assigned —
+  // before composer code can capture a bare sendRequest reference
+  // from it. Traps are configurable accessors; stop() restores
+  // plain data properties. If a trap cannot be installed the 250ms
+  // poll below is the fallback and a diag line says so.
+  const trappedGlobals = []; // [key, getCurrent]
+  const trapGlobal = (key, onAssign) => {
+    try {
+      let current = window[key];
+      Object.defineProperty(window, key, {
+        configurable: true,
+        enumerable: true,
+        get: () => current,
+        set: (next) => {
+          const prev = current;
+          current = next;
+          if (next && next !== prev) {
+            try { onAssign(next); } catch { /* ignore */ }
+          }
+        },
+      });
+      trappedGlobals.push([key, () => current]);
+      if (current) { try { onAssign(current); } catch { /* ignore */ } }
+      return true;
+    } catch {
+      report(`[store] diag trap failed ${key} (poll fallback)`);
+      return false;
+    }
+  };
+  const wrapQueryQueue = (q) => {
+    try {
+      if (!Array.isArray(q) || q.__abProbeWrapped) return;
+      for (const mut of ['push', 'unshift']) {
+        const orig = q[mut];
+        if (typeof orig !== 'function') continue;
+        const wrapped = function (...items) {
+          try {
+            for (const item of items) {
+              const name = nameOf(item);
+              reportChunked(`[store] diag query-queue ${mut} name=${name} `,
+                skel(item, isPriorityName(name) ? 3 : 1, ''));
+            }
+          } catch { /* ignore */ }
+          return orig.apply(this, items);
+        };
+        wrapped.__abProbeWrapped = true;
+        try {
+          q[mut] = wrapped;
+          wrappedOriginals.push([q, mut, orig, wrapped]);
+        } catch { /* ignore */ }
+      }
+      try { q.__abProbeWrapped = true; } catch { /* ignore */ }
+      report(`[store] diag query-queue hooked len=${q.length}`);
+    } catch { /* ignore */ }
+  };
+  trapGlobal('__hatchEarlyGatewayRuntimeState', (g) => {
+    report('[store] runtime-state assigned');
+    trapActiveRuntime(g, 'assign');
+  });
+  trapGlobal('__hatch_store__', (store) => {
+    report('[store] diag store assigned');
+    if (store && typeof store.getState === 'function') subscribeStore(store);
+  });
+  trapGlobal('__HATCH_GATEWAY_QUERY_QUEUE__', (q) => wrapQueryQueue(q));
+  // Phase 4/6: install gateway hooks as soon as the runtime appears
   // (document_start: ideally before the page's first sendRequest).
   installGatewayHooks();
+  scanRuntimeGlobals();
   let storePolls = 0;
   const storePoll = setInterval(() => {
     storePolls += 1;
     const store = window.__hatch_store__;
     if (store && typeof store.getState === 'function') subscribeStore(store);
     installGatewayHooks();
+    if (storePolls % 4 === 0) scanRuntimeGlobals();
     // Phase 4: chat was still empty in April's phase-3 log and no
     // populated sample fired; watch up to ~10min, sample as soon as
     // messageIds>0, and once a minute report slice sizes so an
     // empty chat slice is diagnosable (messages may live elsewhere).
     if (dumpPopulated('poll')) { /* keep polling: later switches re-sample */ }
-    else if (storePolls % 60 === 0) {
+    else if (storePolls % 240 === 0) {
       try {
         const st = store && typeof store.getState === 'function' ? store.getState() || {} : {};
         const sizes = Object.keys(st).map((k) => {
@@ -655,11 +921,12 @@
           return `${k}:${n}`;
         }).join(' ');
         const chat = st.chat || {};
-        reportChunked(`[store] empty-chat t=${storePolls}s messageIds=${Array.isArray(chat.messageIds) ? chat.messageIds.length : '?'} slices: `, sizes);
+        reportChunked(`[store] empty-chat t=${storePolls / 4}s messageIds=${Array.isArray(chat.messageIds) ? chat.messageIds.length : '?'} slices: `, sizes);
+        report(`[store] diag ${hookDiag()}`);
       } catch { /* ignore */ }
     }
-    if (storePolls >= 600) clearInterval(storePoll);
-  }, 1000);
+    if (storePolls >= 2400) clearInterval(storePoll);
+  }, 250);
 
   const stop = () => {
     if (state.stopped) return;
@@ -674,7 +941,14 @@
       try { if (obj[key] === wrapped) obj[key] = orig; } catch { /* ignore */ }
     }
     wrappedOriginals.length = 0;
-    hookedRuntime = null;
+    for (const [key, getCurrent] of trappedGlobals) {
+      try {
+        Object.defineProperty(window, key, {
+          configurable: true, enumerable: true, writable: true, value: getCurrent(),
+        });
+      } catch { /* ignore */ }
+    }
+    trappedGlobals.length = 0;
     window.removeEventListener('message', onMessage);
     try { if (window.WebSocket === WrappedWS) window.WebSocket = OrigWS; } catch { /* ignore */ }
     try { if (window.fetch === wrappedFetch) window.fetch = origFetch; } catch { /* ignore */ }

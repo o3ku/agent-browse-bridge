@@ -29,6 +29,11 @@ export const API_PROBE_KEY = 'apiProbeEnabled';
 
 const LEVELS = new Set(['info', 'warn', 'error']);
 const MAX_MESSAGE_CHARS = 500;
+// Phase 6 (v0.3.108): send-class probe lines + hook diagnostics are
+// evicted last — the muse refresh/reconnect flood must not push
+// April's send line out of the ring before she copies the log.
+const PRIORITY_MESSAGE = /\[store\] (sendRequest|send-miss|send-signal|gateway hooks|runtime|snapshot replaced|diag)|name=(chat\.|chats\.|session\.|sessions\.list)/;
+const isPriorityEntry = (e) => PRIORITY_MESSAGE.test(e.message);
 
 function maskOpaque(value) {
   // Keep just enough to tell two secrets apart in a bug report, never
@@ -115,10 +120,17 @@ export class LogBook {
     }
     const entry = { ts, lastTs: ts, ...clean, count: 1 };
     this.entries.push(entry);
-    if (this.entries.length > this.capacity) {
-      this.entries.splice(0, this.entries.length - this.capacity);
-    }
+    this.trim();
     return entry;
+  }
+
+  // Capacity trim: oldest non-priority first, priority (send-class
+  // probe lines) only when nothing else can go.
+  trim() {
+    while (this.entries.length > this.capacity) {
+      const i = this.entries.findIndex((e) => !isPriorityEntry(e));
+      this.entries.splice(i >= 0 ? i : 0, 1);
+    }
   }
 
   // Merge persisted entries (older) under whatever was already recorded
@@ -130,8 +142,8 @@ export class LogBook {
     const restored = stored.map(cleanEntry).filter(Boolean);
     const fresh = this.entries;
     this.entries = [...restored, ...fresh]
-      .sort((a, b) => a.lastTs - b.lastTs)
-      .slice(-this.capacity);
+      .sort((a, b) => a.lastTs - b.lastTs);
+    this.trim();
   }
 
   clear() {
