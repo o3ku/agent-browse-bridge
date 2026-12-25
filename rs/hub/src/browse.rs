@@ -183,7 +183,7 @@ pub struct Browse {
     status_cache: Arc<Mutex<Option<(Instant, Value)>>>,
     starting: Arc<AsyncMutex<()>>,
     starting_at: Arc<Mutex<Option<Instant>>>,
-    pub on_call: Option<Arc<dyn Fn(&str, u64, bool, Option<&str>) + Send + Sync>>,
+    pub on_call: Option<Arc<dyn Fn(&str, &str, u64, bool, Option<&str>) + Send + Sync>>,
     pub on_relay_up: Option<Arc<dyn Fn() + Send + Sync>>,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
     /// Dedicated-extension driver (issue #4): when set, every call is translated to the protocol's method on
@@ -200,7 +200,7 @@ impl Browse {
     }
 
     /// `trace`: called after every relay call with (tool, ms, ok, error) — the console's 调用记录 pane.
-    pub fn with_trace(relay: String, token: String, cli: Option<String>, auto_start: bool, log: Arc<dyn Fn(String) + Send + Sync>, trace: Option<Arc<dyn Fn(&str, u64, bool, Option<&str>) + Send + Sync>>) -> Self {
+    pub fn with_trace(relay: String, token: String, cli: Option<String>, auto_start: bool, log: Arc<dyn Fn(String) + Send + Sync>, trace: Option<Arc<dyn Fn(&str, &str, u64, bool, Option<&str>) + Send + Sync>>) -> Self {
         let cli = cli.or_else(|| {
             let local = dirs_home().join(".local").join("bin").join(if cfg!(windows) { "browse.exe" } else { "browse" });
             local.exists().then_some(local.to_string_lossy().into_owned()).or_else(|| std::env::var("BROWSE_CLI").ok()).or_else(|| Some("browse".into()))
@@ -285,7 +285,7 @@ impl Browse {
             Ok(p) => p,
             Err(diag) => {
                 let e = BrowseError::msg(name, format!("queued: deadline expired before {name} was sent ({diag}); page not contacted"));
-                if let Some(f) = &self.on_call { f(name, t0.elapsed().as_millis() as u64, false, Some(&e.message)); }
+                if let Some(f) = &self.on_call { f(name, &tab, t0.elapsed().as_millis() as u64, false, Some(&e.message)); }
                 return Err(anyhow!(e));
             }
         };
@@ -297,7 +297,7 @@ impl Browse {
                     self.last_ok.lock().insert(tab.clone(), Instant::now());
                 }
                 if let Some(f) = &self.on_call {
-                    f(name, t0.elapsed().as_millis() as u64, true, None);
+                    f(name, &tab, t0.elapsed().as_millis() as u64, true, None);
                 }
                 Ok(v)
             }
@@ -309,7 +309,7 @@ impl Browse {
                     match self.call_retry(name, args, timeout_ms, t0, &tab).await {
                         Ok(v) => {
                             if let Some(f) = &self.on_call {
-                                f(name, t0.elapsed().as_millis() as u64, true, None);
+                                f(name, &tab, t0.elapsed().as_millis() as u64, true, None);
                             }
                             return Ok(v);
                         }
@@ -317,7 +317,7 @@ impl Browse {
                     }
                 }
                 if let Some(f) = &self.on_call {
-                    f(name, t0.elapsed().as_millis() as u64, false, Some(&err.message));
+                    f(name, &tab, t0.elapsed().as_millis() as u64, false, Some(&err.message));
                 }
                 Err(anyhow!(err))
             }
@@ -439,6 +439,14 @@ impl Browse {
         let browser = self.tab_browser.lock().get(tab).cloned()
             .or_else(|| ext.browser_for(&self.family_for_tab(tab, &json!({}))));
         browser.is_some_and(|b| ext.browser_connected(&b))
+    }
+
+    /// Seconds since the browser owning this tab (re)connected to the hub; None without the extension driver.
+    pub fn browser_connected_secs_ago(&self, tab: &str) -> Option<u64> {
+        let ext = self.ext()?;
+        let browser = self.tab_browser.lock().get(tab).cloned()
+            .or_else(|| ext.browser_for(&self.family_for_tab(tab, &json!({}))))?;
+        ext.browser_connected_secs_ago(&browser)
     }
 
     async fn start_relay(&self) -> Result<()> {
@@ -767,8 +775,10 @@ impl Browse {
         self.tab_opts.lock().get(site).cloned()
     }
 
-    fn trace(&self, name: &str, t0: Instant, ok: bool, err: Option<&str>) {
-        if let Some(f) = &self.on_call { f(name, t0.elapsed().as_millis() as u64, ok, err); }
+    /// Trace callback: (tool, tab slug, ms, ok, err). The tab lets the console attribute an eval to a
+    /// site (2026-12-25: every trace line read `eval 3508 failed` with no way to tell hark from muse).
+    fn trace(&self, name: &str, tab: &str, t0: Instant, ok: bool, err: Option<&str>) {
+        if let Some(f) = &self.on_call { f(name, tab, t0.elapsed().as_millis() as u64, ok, err); }
     }
 
     /// Extension driver: the adapters keep speaking the relay's tool vocabulary; each call becomes the protocol's
@@ -788,7 +798,7 @@ impl Browse {
         let (method, params, mut idempotent) = match ext_request(name, &args) {
             Ok(Some(x)) => x,
             Ok(None) => return Ok(ext.status_json()),
-            Err(e) => { self.trace(name, t0, false, Some(&e.message)); return Err(anyhow!(e)); }
+            Err(e) => { self.trace(name, &tab, t0, false, Some(&e.message)); return Err(anyhow!(e)); }
         };
         // Protocol §7: an eval's idempotency is the call site's to declare. The hub's own heartbeat probe is the
         // read-only eval (touch = false); every other eval may carry side effects and is never repeated.
@@ -807,7 +817,7 @@ impl Browse {
             Ok(p) => p,
             Err(diag) => {
                 let e = BrowseError::msg(name, format!("queued: deadline expired before {method} was sent ({diag}); page not contacted"));
-                self.trace(name, t0, false, Some(&e.message));
+                self.trace(name, &tab, t0, false, Some(&e.message));
                 return Err(anyhow!(e));
             }
         };
@@ -834,7 +844,7 @@ impl Browse {
         };
         match r {
             Ok(v) => {
-                self.trace(name, t0, true, None);
+                self.trace(name, &tab, t0, true, None);
                 if !tab.is_empty() { self.stuck_since.lock().remove(&tab); self.last_ok.lock().insert(tab.clone(), Instant::now()); }
                 // `Browse::snapshot()` reads the outline as a string; the protocol wraps it as {outline}.
                 // A reply without one is a protocol violation, not an empty page: say so instead of
@@ -842,12 +852,12 @@ impl Browse {
                 if method == "snapshot" {
                     return match v.get("outline").filter(|o| o.is_string()) {
                         Some(o) => Ok(o.clone()),
-                        None => { self.trace(name, t0, false, Some("snapshot reply missing outline")); Err(anyhow!("snapshot: extension reply missing outline")) }
+                        None => { self.trace(name, &tab, t0, false, Some("snapshot reply missing outline")); Err(anyhow!("snapshot: extension reply missing outline")) }
                     };
                 }
                 Ok(v)
             }
-            Err(e) => { let be = e.to_browse(name); self.trace(name, t0, false, Some(&be.message)); Err(anyhow!(be)) }
+            Err(e) => { let be = e.to_browse(name); self.trace(name, &tab, t0, false, Some(&be.message)); Err(anyhow!(be)) }
         }
     }
 }

@@ -676,8 +676,10 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
                     json!({ site.clone(): serde_json::to_value(deps.sessions.task_list(&site, refresh).await).unwrap_or(Value::Null) })
                 };
                 let mut lines = Vec::new();
+                let mut sites_seen = 0usize;
                 if let Some(m) = lists.as_object() {
                     for (s, entry) in m {
+                        sites_seen += 1;
                         if let Some(e) = entry["error"].as_str() { lines.push(format!("{s}: ERROR {e}")); continue; }
                         for t in entry["tasks"].as_array().cloned().unwrap_or_default() {
                             lines.push(format!("{s} · {} [{}]{}", t["name"].as_str().unwrap_or(""), t["kind"].as_str().unwrap_or(""),
@@ -685,6 +687,10 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
                         }
                     }
                 }
+                // Every site failed to list: that is a tool failure (isError=true), not an empty success —
+                // a model reading `isError:false` took "ERROR ..." lines for a listing (2026-12-25 night).
+                let all_failed = sites_seen > 0 && lines.len() == sites_seen && lines.iter().all(|l| l.contains(": ERROR "));
+                if all_failed { return Err(format!("no site could list its tasks:\n{}", lines.join("\n"))); }
                 Ok((if lines.is_empty() { "(no tasks)".to_string() } else { lines.join("\n") }, Some(lists)))
             }
             "read_transcript" => {
@@ -709,6 +715,8 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
                             else if let Some(b) = a["blocked"].as_str().filter(|b| !b.is_empty()) { format!("blocked: {b}") }
                             else if let Some(w) = a["awaiting"].as_str() { format!("awaiting {w}") }
                             else if a["busy"].as_bool() == Some(true) { format!("busy: {}", a["text"].as_str().unwrap_or("")) }
+                            // known=false: the page did not answer (stale/breaker) — never dress that up as idle.
+                            else if a["known"].as_bool() == Some(false) || subset["activityStale"][site_key].as_bool() == Some(true) { "unknown (page not answering)".to_string() }
                             else { "idle".to_string() };
                         let cur = subset["current"][site_key]["name"].as_str().unwrap_or("-");
                         lines.push(format!("{site_key}: {state} · current: {cur} · lastPing: {}", subset["lastPing"][site_key]));

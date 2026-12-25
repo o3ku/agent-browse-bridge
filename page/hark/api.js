@@ -40,8 +40,10 @@
     if (!Array.isArray(raw)) return [];
     return raw.map((a) => ({
       name: a.name || a.filename || 'attachment',
-      kind: /^image\//.test(a.media_type || a.content_type || '') || a.kind === 'image' ? 'image' : 'file',
-      href: a.download_url || a.preview_url || a.url || null,
+      // Real history objects (2026-12-26 live): { id, name, mediaType, size, s3Key, path, downloadUrl } — camelCase,
+      // downloadUrl relative to hark.com. Older/probe shapes stay accepted.
+      kind: /^image\//.test(a.mediaType || a.media_type || a.content_type || '') || a.kind === 'image' ? 'image' : 'file',
+      href: a.downloadUrl || a.download_url || a.preview_url || a.url || null,
       thumb: null,
     }));
   };

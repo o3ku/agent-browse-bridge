@@ -372,7 +372,7 @@ enum PersistOp {
 pub struct ExtRegistry {
     pub log: Arc<dyn Fn(String) + Send + Sync>,
     pub bus: Option<Arc<Bus>>,
-    pub on_call: Option<Arc<dyn Fn(&str, u64, bool, Option<&str>) + Send + Sync>>,
+    pub on_call: Option<Arc<dyn Fn(&str, &str, u64, bool, Option<&str>) + Send + Sync>>,
     tokens: Mutex<Vec<ExtTokenCfg>>,
     /// Auto-provisioned site keys / driver flag (config `extension.autoTabs` / `autoDriver`): provenance
     /// so rollback and revoke remove only what pairing added, never hand-written config.
@@ -1202,6 +1202,10 @@ impl ExtRegistry {
         }
     }
     pub fn browser_connected(&self, browser: &str) -> bool { self.conn(browser).is_some() }
+    /// Seconds since this browser's connection (re)handshook — the adapters' reconnect grace window.
+    pub fn browser_connected_secs_ago(&self, browser: &str) -> Option<u64> {
+        self.conn(browser).map(|c| c.connected_at.elapsed().as_secs())
+    }
     /// Tab id currently claimed for (browser, family), if any.
     pub fn claimed_tab(&self, browser: &str, family: &str) -> Option<i64> {
         self.conn(browser).and_then(|c| c.claim_tab.lock().get(family).copied())

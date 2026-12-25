@@ -704,6 +704,9 @@ impl Sessions {
     /// Prove the page currently shows `task` (probe identity + name). On
     /// success returns the page task (its URL binds ordinal duplicates).
     async fn verify_page(&self, adapter: &Arc<dyn SiteAdapter>, task: &Task) -> Result<Task> {
+        // open_task may have just dispatched a remote sync (full navigation on hark): probing before it
+        // commits dies with "eval interrupted by navigation" (2026-12-25 night). Bounded wait.
+        adapter.settle_navigation(12_000).await;
         let p = adapter.probe().await?;
         let Some(page) = p.task else {
             bail!("[{}] 页面当前不在任何会话上，无法确认「{}」", adapter.site(), task.name);
@@ -883,6 +886,7 @@ impl Sessions {
     pub async fn read(&self, r: &TaskRef) -> Result<ReadOut> {
         let (task, adapter) = self.resolve(r).await?;
         // One page round trip for url/activity/signature (was 4-5).
+        adapter.settle_navigation(12_000).await;
         let p = adapter.probe().await?;
         // The page's own URL only — falling back to the target URL made
         // shows_task trivially true on whatever page was actually up.

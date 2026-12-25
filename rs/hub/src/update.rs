@@ -103,16 +103,25 @@ impl Updater {
 
     /// Download the latest release asset, extract the exe to `<exe>.new`, drop the marker. The supervisor applies it.
     pub async fn install(&self) -> Result<String> {
-        let url = {
+        let needs_check = {
             let s = self.state.lock();
             if let Some(p) = &s.installing { bail!("update already in progress ({p})"); }
+            // A missing `latest` (never checked, or the last check failed while GitHub was unreachable) must
+            // not read as "no newer release" (2026-12-25 night: the console's 下载并重启 answered exactly that
+            // right after a network hiccup, with a release waiting). Check first, then decide.
+            s.latest.is_none()
+        };
+        let resolved = if needs_check { self.check().await? } else { None };
+        let tag = {
+            let s = self.state.lock();
             match &s.latest {
                 Some(l) if newer(l, CURRENT) => l.clone(),
-                _ => bail!("no newer release"),
+                Some(l) => bail!("no newer release (latest {l}, running {CURRENT})"),
+                None => bail!("no newer release: could not check GitHub ({})", s.error.clone().unwrap_or_else(|| "unknown error".into())),
             }
         };
         // Re-resolve the asset url (the stored state only keeps the tag).
-        let (tag, url) = self.check().await?.ok_or_else(|| anyhow!("could not resolve release asset"))?;
+        let (tag, url) = match resolved { Some(x) => x, None => self.check().await?.ok_or_else(|| anyhow!("could not resolve release asset"))? };
         {
             let mut s = self.state.lock();
             s.installing = Some(format!("downloading {tag}"));

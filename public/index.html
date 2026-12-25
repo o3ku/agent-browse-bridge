@@ -3090,9 +3090,11 @@
     // Traces caused by a send carry its chatKey; the console's own reads/status carry none and are always shown.
     if (key && e.chatKey && e.chatKey !== key) return;
     const d = document.createElement('div'); d.className = 'trace';
-    // The hub's trace is { ts, tool, ms, ok, error }; the older Node one carried an args string.
+    // The hub's trace is { ts, tool, tab?, ms, ok, error }; the older Node one carried an args string.
+    // `tab` (hub 0.3.141+) names the site tab slug (hark-edge-dell): shown as @hark so an eval can be attributed.
     const args = typeof e.args === 'string' ? e.args : (e.ms !== undefined ? `${e.ms} ms` : '');
-    d.innerHTML = `<span class="t">${hm(e.ts)}</span><span title="${esc(e.chatKey || '')}">${esc(e.tool)}</span><span class="t args" title="${esc(args)}">${esc(args.slice(0, 110))}${e.error ? ` <span class="bad">${esc(String(e.error).slice(0, 80))}</span>` : (e.ok === false ? ' <span class="bad">failed</span>' : '')}`;
+    const tabTag = e.tab ? ` <span class="hint" title="标签页 ${esc(e.tab)}">@${esc(String(e.tab).replace(/-[a-z0-9.]+(?=-[a-z0-9.]+$)/, ''))}</span>` : '';
+    d.innerHTML = `<span class="t">${hm(e.ts)}</span><span title="${esc(e.chatKey || '')}">${esc(e.tool)}${tabTag}</span><span class="t args" title="${esc(args)}">${esc(args.slice(0, 110))}${e.error ? ` <span class="bad">${esc(String(e.error).slice(0, 80))}</span>` : (e.ok === false ? ' <span class="bad">failed</span>' : '')}`;
     traceEl.appendChild(d); while (traceEl.children.length > 300) traceEl.firstChild.remove(); stick(traceEl);
   }
   function addLog(e) { const d = document.createElement('div'); d.className = e.level; d.textContent = hm(e.ts) + ' ' + e.message; logEl.appendChild(d); while (logEl.children.length > 300) logEl.firstChild.remove(); stick(logEl); }

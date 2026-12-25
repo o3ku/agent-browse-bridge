@@ -6,7 +6,7 @@
 //! Endpoint shapes from the 2026-12-25 probe logs: conversations
 //! list/create/rename/delete, messages/history, messages/send,
 //! conversations/status, files presign -> S3 PUT -> finalize.
-use crate::adapter::{safe_file_name, AdapterContext, Base, Caps, NavSync, Probe, SiteAdapter};
+use crate::adapter::{safe_file_name, AdapterContext, Base, Caps, Lane, NavSync, Probe, SiteAdapter};
 use crate::types::*;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -46,10 +46,19 @@ pub struct HarkAdapter {
     /// 9 ms false-healthy startup): timeout streak + poll circuit
     /// breaker + debugger recovery, mirroring muse.
     health: Arc<Mutex<HarkHealth>>,
+    /// Error-page / freeze reload rate limits (crate::heal).
+    heal: Arc<crate::heal::HealState>,
+    /// Last poll op result (op, at, value): activity + signature polls both ask `status` ~2 s apart and
+    /// queued behind each other on a slow network (2026-12-25 night); a fresh result is shared.
+    poll_cache: Mutex<Option<(String, std::time::Instant, Value)>>,
 }
 #[derive(Default)]
 struct HarkHealth {
     timeout_streak: u64,
+    /// Consecutive fast (non-timeout) poll failures (2026-12-25 night, see muse::MuseHealth).
+    fast_fail_streak: u64,
+    /// Last successful page op: ends the reconnect grace (first success after the handshake).
+    last_success: Option<std::time::Instant>,
     breaker_until: Option<std::time::Instant>,
     last_recovery: Option<std::time::Instant>,
     recovery_running: bool,
@@ -57,6 +66,11 @@ struct HarkHealth {
 }
 const HARK_RECOVERY_THRESHOLD: u64 = 3;
 const HARK_RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+const HARK_RECONNECT_GRACE_SECS: u64 = 60;
+/// Poll ops that fail fast this many times in a row open the breaker (same backoff curve as timeouts).
+const HARK_FAST_FAIL_BREAKER_STREAK: u64 = 3;
+/// A poll op answered within this window is served to the other poll callers without a page round trip.
+const POLL_CACHE_MS: u64 = 2_500;
 #[derive(Clone)]
 struct HistCache {
     at: std::time::Instant,
@@ -80,6 +94,8 @@ impl HarkAdapter {
             hist_gate: tokio::sync::Mutex::new(()),
             hist_last_fetch: Mutex::new(None),
             health: Arc::new(Mutex::new(HarkHealth::default())),
+            heal: Arc::new(crate::heal::HealState::new()),
+            poll_cache: Mutex::new(None),
         })
     }
     fn base(&self) -> Base<'_> { Base { ctx: &self.ctx, family: "hark" } }
@@ -89,47 +105,122 @@ impl HarkAdapter {
 
     /// One API op through page/hark/api.js, per-op budget + segmented
     /// errors (which step, how long) instead of a 120 s eval_long.
-    async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> { self.api_ms_lane(req, budget_ms, false).await }
-    async fn api_ms_lane(&self, req: Value, budget_ms: u64, heartbeat: bool) -> Result<Value> {
+    async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> { self.api_ms_lane(req, budget_ms, Lane::User).await }
+    /// `lane` decides who is gated (see muse::api_ms_lane): Poll ops answer stale while the breaker is
+    /// open; User ops (open/read/send/verify) always reach the page with their own budget.
+    async fn api_ms_lane(&self, req: Value, budget_ms: u64, lane: Lane) -> Result<Value> {
         let op = req["op"].as_str().unwrap_or("?").to_string();
-        if is_hark_poll_op(&op) && self.breaker_open() {
+        let heartbeat = lane == Lane::Heartbeat;
+        let poll = is_hark_poll_op(&op) && lane == Lane::Poll;
+        if poll && self.breaker_open() {
             return Ok(self.stale_poll_value(&op));
         }
-        match self.api_once_lane(req.clone(), budget_ms, heartbeat).await {
-            Ok(v) => { self.note_success(&op, &v); Ok(v) }
-            Err(e) => {
-                let msg = e.to_string();
-                if !eval_timeout_error(&msg) {
-                    if page_responded(&msg) { self.note_responded(); }
-                    return Err(e);
+        if poll {
+            if let Some((cached_op, at, v)) = self.poll_cache.lock().as_ref() {
+                if cached_op == &op && at.elapsed() < std::time::Duration::from_millis(POLL_CACHE_MS) { return Ok(v.clone()); }
+            }
+        }
+        let first = self.api_once_lane(req.clone(), budget_ms, heartbeat).await;
+        let e = match first {
+            Ok(v) => {
+                self.note_success(&op, &v);
+                if poll { *self.poll_cache.lock() = Some((op.clone(), std::time::Instant::now(), v.clone())); }
+                return Ok(v);
+            }
+            Err(e) => e,
+        };
+        let msg = e.to_string();
+        // Browser error page (site unreachable): the op never reached the page's JS, so a reload + retry
+        // is safe for every op, writes included. Rate-limited to one reload per window per site.
+        if crate::heal::is_error_page(&msg) {
+            return self.heal_error_page(req, budget_ms, &op, lane).await;
+        }
+        if !eval_timeout_error(&msg) {
+            if page_responded(&msg) { self.note_responded(); }
+            // Fast failure on a poll: no hung renderer, but a probe failing twice a second is a storm.
+            if lane == Lane::Poll {
+                let (streak, breaker_ms) = self.note_fast_fail();
+                if streak >= HARK_FAST_FAIL_BREAKER_STREAK {
+                    (self.ctx.log)(format!(
+                        "op=hark_fast_fail_circuit site={} hark_op={} streak={} breaker_ms={} result=open",
+                        self.ctx.site, op, streak, breaker_ms));
+                    return Ok(self.stale_poll_value(&op));
                 }
-                let (streak, breaker_ms) = self.note_timeout();
-                (self.ctx.log)(format!(
-                    "op=hark_eval_circuit site={} hark_op={} streak={} breaker_ms={} result=open",
-                    self.ctx.site, op, streak, breaker_ms));
-                if streak >= HARK_RECOVERY_THRESHOLD {
-                    if is_hark_poll_op(&op) {
-                        self.spawn_recovery(streak, &op);
-                        return Ok(self.stale_poll_value(&op));
+            }
+            return Err(e);
+        }
+        if self.in_reconnect_grace() {
+            // See muse::api_ms_lane: the extension's post-(re)connect startup check owns the page for
+            // its first seconds; its slow evals must not open the reload ladder.
+            (self.ctx.log)(format!("op=reconnect_grace site={} hark_op={op} result=timeout_not_counted", self.ctx.site));
+            if is_hark_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
+            return Err(e);
+        }
+        let (streak, breaker_ms) = self.note_timeout();
+        (self.ctx.log)(format!(
+            "op=hark_eval_circuit site={} hark_op={} streak={} breaker_ms={} result=open",
+            self.ctx.site, op, streak, breaker_ms));
+        if streak >= HARK_RECOVERY_THRESHOLD {
+            if is_hark_poll_op(&op) && lane == Lane::Poll {
+                self.spawn_recovery(streak, &op);
+                return Ok(self.stale_poll_value(&op));
+            }
+            let recovery = run_hark_recovery(
+                self.ctx.clone(), self.health.clone(), self.heal.clone(), streak, &op).await;
+            if recovery["recovered"].as_bool() == Some(true) && !is_hark_write_op(&op) {
+                return match self.api_once_lane(req, budget_ms.max(15_000), heartbeat).await {
+                    Ok(v) => { self.note_success(&op, &v); Ok(v) }
+                    Err(re) => {
+                        let m = re.to_string();
+                        if crate::heal::is_error_page(&m) { bail!("{}", crate::heal::error_page_message(&self.ctx.site, true)); }
+                        if eval_timeout_error(&m) { self.note_timeout(); }
+                        Err(re)
                     }
-                    let recovery = run_hark_recovery(
-                        self.ctx.clone(), self.health.clone(), streak, &op).await;
-                    if recovery["recovered"].as_bool() == Some(true) && !is_hark_write_op(&op) {
-                        return match self.api_once_lane(req, budget_ms.max(15_000), heartbeat).await {
-                            Ok(v) => { self.note_success(&op, &v); Ok(v) }
-                            Err(re) => Err(re),
-                        };
-                    }
-                    if recovery["recovered"].as_bool() == Some(true) {
-                        bail!("{e}（debugger 已恢复页面，但写操作结果未知，未自动重发；先看转录确认）");
-                    }
-                    bail!("{e}（debugger 恢复未成功：{}）", recovery_error_text(&recovery));
-                }
-                if is_hark_poll_op(&op) { return Ok(self.stale_poll_value(&op)); }
-                Err(e)
+                };
+            }
+            if recovery["recovered"].as_bool() == Some(true) {
+                bail!("{e}（页面已恢复，但写操作结果未知，未自动重发；先看转录确认）");
+            }
+            bail!("{e}（页面恢复未成功：{}）", recovery_error_text(&recovery));
+        }
+        if is_hark_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
+        Err(e)
+    }
+
+    /// The claimed tab shows the browser's own error page: reload once per window, wait for the
+    /// document, retry the op once; a page that still fails to load gets a message naming the cause.
+    async fn heal_error_page(&self, req: Value, budget_ms: u64, op: &str, lane: Lane) -> Result<Value> {
+        let site = self.ctx.site.clone();
+        if self.heal.begin_error_page_reload() {
+            (self.ctx.log)(format!("{}: 页面停在浏览器错误页，reload 自愈后重试 {}", site, op));
+            if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 15_000).await {
+                (self.ctx.log)(format!("{}: 错误页 reload 自愈：{re}", site));
+            }
+            self.heal.end_error_page_reload();
+        } else if self.heal.error_page_busy() {
+            // Another op is reloading this page right now: wait for it, then retry.
+            let idle = self.heal.wait_error_page_idle(15_000).await;
+            if !idle { bail!("{}", crate::heal::error_page_message(&site, true)); }
+        } else {
+            bail!("{}", crate::heal::error_page_message(&site, false));
+        }
+        match self.api_once_lane(req, budget_ms.max(15_000), lane == Lane::Heartbeat).await {
+            Ok(v) => { self.note_success(op, &v); Ok(v) }
+            Err(re) => {
+                let m = re.to_string();
+                if crate::heal::is_error_page(&m) { bail!("{}", crate::heal::error_page_message(&site, true)); }
+                if page_responded(&m) { self.note_responded(); }
+                Err(re)
             }
         }
     }
+    /// See muse::in_reconnect_grace.
+    fn in_reconnect_grace(&self) -> bool {
+        let Some(conn) = self.ctx.browse.browser_connected_secs_ago(&self.ctx.tab_id) else { return false };
+        if conn >= HARK_RECONNECT_GRACE_SECS { return false; }
+        !self.health.lock().last_success.is_some_and(|t| t.elapsed().as_secs() < conn)
+    }
+
     fn breaker_open(&self) -> bool {
         let h = self.health.lock();
         h.recovery_running || h.breaker_until.is_some_and(|t| std::time::Instant::now() < t)
@@ -148,13 +239,30 @@ impl HarkAdapter {
     fn note_success(&self, op: &str, v: &Value) {
         let mut h = self.health.lock();
         h.timeout_streak = 0;
+        h.fast_fail_streak = 0;
+        h.last_success = Some(std::time::Instant::now());
         h.breaker_until = None;
         if op == "status" || op == "ping" { h.last_status = Some(v.clone()); }
     }
     fn note_responded(&self) {
         let mut h = self.health.lock();
         h.timeout_streak = 0;
+        h.fast_fail_streak = 0;
+        h.last_success = Some(std::time::Instant::now());
         h.breaker_until = None;
+    }
+
+    /// A poll op failed fast (the page/api answered at once, or transport refused): count it and, from
+    /// HARK_FAST_FAIL_BREAKER_STREAK on, open the breaker with the same curve as the timeout streak.
+    fn note_fast_fail(&self) -> (u64, u64) {
+        let mut h = self.health.lock();
+        h.fast_fail_streak += 1;
+        let breaker_ms = breaker_ms_for_streak(h.fast_fail_streak);
+        if h.fast_fail_streak >= HARK_FAST_FAIL_BREAKER_STREAK {
+            h.breaker_until = Some(std::time::Instant::now()
+                + std::time::Duration::from_millis(breaker_ms));
+        }
+        (h.fast_fail_streak, breaker_ms)
     }
     fn note_timeout(&self) -> (u64, u64) {
         let mut h = self.health.lock();
@@ -167,8 +275,9 @@ impl HarkAdapter {
     fn spawn_recovery(&self, streak: u64, op: &str) {
         let ctx = self.ctx.clone();
         let health = self.health.clone();
+        let heal = self.heal.clone();
         let op = op.to_string();
-        tokio::spawn(async move { run_hark_recovery(ctx, health, streak, &op).await; });
+        tokio::spawn(async move { run_hark_recovery(ctx, health, heal, streak, &op).await; });
     }
     async fn api_once_lane(&self, req: Value, budget_ms: u64, heartbeat: bool) -> Result<Value> {
         let op = req["op"].as_str().unwrap_or("?").to_string();
@@ -190,7 +299,7 @@ impl HarkAdapter {
     async fn api(&self, req: Value) -> Result<Value> { self.api_ms(req, 15_000).await }
     /// Poll ops fail fast under the breaker instead of stacking
     /// 15 s evals behind a sleeping page (April h-7/h-15/h-22).
-    async fn api_poll(&self, req: Value) -> Result<Value> { self.api_ms(req, 3_500).await }
+    async fn api_poll(&self, req: Value) -> Result<Value> { self.api_ms_lane(req, 3_500, Lane::Poll).await }
     async fn api_long(&self, req: Value) -> Result<Value> { self.api_ms(req, 120_000).await }
     /// Sync the remote page to the bound conversation in the
     /// background (April: hub switching drives the remote session).
@@ -348,14 +457,16 @@ impl SiteAdapter for HarkAdapter {
         let v = self.api_poll(json!({"op": "status"})).await?;
         if v["stale"].as_bool() == Some(true) { bail!("hark activity stale (eval circuit breaker open)"); }
         let id = self.current.lock().as_ref().map(|t| t.id.clone());
-        // Known only when the status map actually carries the bound
-        // conversation: a missing entry is unknown, not idle (a
-        // non-current ask must not complete on an absent status).
+        // /api/conversations/status is a global map that lists only conversations with activity: an idle
+        // conversation (Main chat after a reply) has NO entry. Treating the missing entry as "unknown"
+        // made every ask on hark Main chat run to timeout although the reply had landed (2026-12-25
+        // night: reply after 6 s, ask timed out after 247 s). A successful status call with a map proves
+        // the bound conversation is idle when absent; stale/failed samples still answer unknown.
         let status = id.as_ref().and_then(|i| v["statuses"][i].as_str());
         let busy = status.is_some_and(|s| !s.is_empty() && s != "idle");
         Ok(Activity {
             text: if busy { status.unwrap_or("").to_string() } else { String::new() },
-            busy, known: status.is_some() || (id.is_none() && v["statuses"].is_object()),
+            busy, known: v["statuses"].is_object(),
             blocked: None, awaiting: None,
         })
     }
@@ -370,7 +481,7 @@ impl SiteAdapter for HarkAdapter {
     /// Lightweight: one status REST call in-page (also proves the
     /// hark session is still logged in), low eval lane.
     async fn heartbeat(&self) -> Result<Value> {
-        match self.api_ms_lane(json!({"op": "ping"}), 3_500, true).await {
+        match self.api_ms_lane(json!({"op": "ping"}), 3_500, Lane::Heartbeat).await {
             Ok(v) if v["stale"].as_bool() == Some(true) =>
                 bail!("hark heartbeat stale (eval circuit breaker open)"),
             other => other,
@@ -399,14 +510,15 @@ impl SiteAdapter for HarkAdapter {
     /// open stacked four of those (~4 s, April's log).
     async fn probe(&self) -> Result<Probe> {
         let bound = self.current.lock().clone();
-        let v = self.api_poll(json!({"op": "status"})).await?;
+        // User lane (2026-12-25): open/read/verify must reach the page even while polls are breaker-gated.
+        let v = self.api_ms_lane(json!({"op": "status"}), 8_000, Lane::User).await?;
         if v["stale"].as_bool() == Some(true) { bail!("hark probe stale (eval circuit breaker open)"); }
         let id = bound.as_ref().map(|t| t.id.clone());
         let status = id.as_ref().and_then(|i| v["statuses"][i].as_str());
         let busy = status.is_some_and(|s| !s.is_empty() && s != "idle");
         Ok(Probe {
             task: bound,
-            activity: Activity { text: if busy { status.unwrap_or("").to_string() } else { String::new() }, busy, known: status.is_some() || (id.is_none() && v["statuses"].is_object()), blocked: None, awaiting: None },
+            activity: Activity { text: if busy { status.unwrap_or("").to_string() } else { String::new() }, busy, known: v["statuses"].is_object(), blocked: None, awaiting: None },
             signature: status_signature(id.as_deref(), status.unwrap_or(""), &v["unread"]),
         })
     }
@@ -501,8 +613,16 @@ impl SiteAdapter for HarkAdapter {
     }
 
     async fn signature(&self) -> Result<String> {
-        Ok(self.probe().await?.signature)
+        // Poll lane: the SWR snapshot must not bypass the breaker (probe() itself is user lane).
+        let v = self.api_ms_lane(json!({"op": "status"}), 3_500, Lane::Poll).await?;
+        let id = self.current.lock().as_ref().map(|t| t.id.clone());
+        let status = id.as_ref().and_then(|i| v["statuses"][i].as_str()).unwrap_or("");
+        Ok(status_signature(id.as_deref(), status, &v["unread"]))
     }
+
+    /// The remote sync is a full navigation on hark (project ↔ chat): a probe issued before it commits
+    /// is killed by the navigation. Let it land first (bounded).
+    async fn settle_navigation(&self, timeout_ms: u64) -> bool { self.nav.settle(timeout_ms).await }
 
     async fn read_transcript(&self) -> Result<Transcript> {
         let id = self.current_id()?;
@@ -672,7 +792,7 @@ fn command_outcome(v: &Value, method: &str) -> &'static str {
 /// brief lifecycle/focus attach, status-ping probe, reload under
 /// attach only if needed, detach. Publishes recovered/recovery_failed
 /// so Sessions/console refresh availability (never faked).
-async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>,
+async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, heal: Arc<crate::heal::HealState>,
     trigger_count: u64, op: &str) -> Value {
     {
         let mut h = health.lock();
@@ -692,14 +812,47 @@ async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>,
     let t0 = std::time::Instant::now();
     let probe = ctx.pages.render_with("hark/api",
         &[("req", json!({"op": "ping"}).to_string())]).unwrap_or_default();
-    let result = ctx.browse.recover_runtime(
-        &ctx.tab_id, "eval_timeout_streak", trigger_count, &probe, &probe).await;
-    let v = match result {
-        Ok(v) => v,
-        Err(e) => json!({"recovered": false, "stage": "request", "attach": "failed",
-            "commands": [], "probes": [], "reload": false, "detach": "not_needed",
-            "error": {"code": crate::browse::error_code(&e).unwrap_or_else(|| "internal".into()),
-                      "message": e.to_string()}}),
+    // Stage 1 (2026-12-25 night): a conventional reload — chrome.tabs.reload needs no debugger, revives
+    // a frozen/throttled page, and is the only step an extension older than 0.4.37 can do for hark.
+    let mut v: Value;
+    if heal.claim_freeze_reload() {
+        (ctx.log)(format!("op=page_reload site={} hark_op={} trigger_count={} result=start", ctx.site, op, trigger_count));
+        let reloaded = crate::heal::reload_and_wait(&ctx.browse, &ctx.tab_id, 15_000).await;
+        let probed = match &reloaded {
+            Ok(()) => ctx.browse.eval_timeout(&ctx.tab_id, &probe, 10_000).await.ok(),
+            Err(_) => None,
+        };
+        let ok = probed.is_some_and(|p| {
+            let s = p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string());
+            let val: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+            val.is_object() && val.get("error").is_none()
+        });
+        v = json!({"recovered": ok, "stage": "reload", "attach": "not_needed", "commands": [], "probes": [{"ok": ok}],
+            "reload": true, "detach": "not_needed", "tab": {},
+            "error": if ok { Value::Null } else { json!({"code": "reload_not_enough", "message": format!("reload 后探针仍失败：{}", reloaded.err().map(|e| e.to_string()).unwrap_or_else(|| "ping 未返回".into()))}) }});
+        (ctx.log)(format!("op=page_reload site={} hark_op={} trigger_count={} result={} ms={}{}",
+            ctx.site, op, trigger_count, if ok { "recovered" } else { "failed" }, t0.elapsed().as_millis(),
+            if ok { String::new() } else { format!(" err={}", recovery_error_text(&v)) }));
+    } else {
+        v = Value::Null;
+    }
+    if v["recovered"].as_bool() != Some(true) {
+        let result = ctx.browse.recover_runtime(
+            &ctx.tab_id, "eval_timeout_streak", trigger_count, &probe, &probe).await;
+        v = match result {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e.to_string();
+                // Extension older than 0.4.37 has no hark recover_runtime: say so, and that the
+                // conventional reload was already tried (protocol v3 revision, 2026-12-25).
+                let message = if crate::heal::is_unknown_method(&msg) {
+                    format!("{msg}；本次已先尝试常规 reload（{}）", if v.is_null() { "窗口内已做过，未重复" } else { "未恢复" })
+                } else { msg.clone() };
+                json!({"recovered": false, "stage": "request", "attach": "failed",
+                    "commands": [], "probes": [], "reload": !v.is_null(), "detach": "not_needed",
+                    "error": {"code": crate::browse::error_code(&e).unwrap_or_else(|| "internal".into()), "message": message}})
+            }
+        };
     };
     let recovered = v["recovered"].as_bool() == Some(true);
     {

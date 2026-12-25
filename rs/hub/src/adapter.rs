@@ -56,6 +56,28 @@ pub struct NavSync {
     /// (generation, target url): clearing is by generation, so a
     /// stale finish/manual-cancel can never wipe a newer target.
     pending: parking_lot::Mutex<Option<(u64, String)>>,
+    /// When the last hub-issued navigation landed on its target (muse: a fresh page whose gateway
+    /// runtime may need the debugger ladder rather than another reload).
+    last_landed: parking_lot::Mutex<Option<std::time::Instant>>,
+}
+impl NavSync {
+    /// A hub navigation is registered and not yet finished/cancelled.
+    pub fn pending(&self) -> bool { self.pending.lock().is_some() }
+    /// A hub navigation just landed on its target.
+    pub fn note_landed(&self) { *self.last_landed.lock() = Some(std::time::Instant::now()); }
+    /// True when a hub navigation landed within `ms`.
+    pub fn landed_within(&self, ms: u64) -> bool {
+        self.last_landed.lock().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(ms))
+    }
+    /// Wait (bounded) until no hub navigation is pending; true when settled, false on timeout.
+    pub async fn settle(&self, timeout_ms: u64) -> bool {
+        let t0 = std::time::Instant::now();
+        while self.pending() {
+            if t0.elapsed() >= std::time::Duration::from_millis(timeout_ms) { return false; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        true
+    }
 }
 
 impl NavSync {
@@ -121,6 +143,12 @@ impl NavSync {
 /// or a manual navigation in between must not be overwritten by
 /// this queued sync (issue #13 item 3).
 pub fn spawn_remote_sync(ctx: &AdapterContext, nav: Arc<NavSync>, url: String) {
+    spawn_remote_sync_on_landed(ctx, nav, url, None)
+}
+
+/// `on_landed` runs once the remote page shows the target (muse: boot the gateway runtime, which a full
+/// navigation leaves uncreated until the debugger ladder runs — 2026-12-26).
+pub fn spawn_remote_sync_on_landed(ctx: &AdapterContext, nav: Arc<NavSync>, url: String, on_landed: Option<Box<dyn Fn() + Send + Sync>>) {
     let (seq, delay_ms) = nav.begin(&url);
     let browse = ctx.browse.clone();
     let tab = ctx.tab_id.clone();
@@ -172,6 +200,8 @@ pub fn spawn_remote_sync(ctx: &AdapterContext, nav: Arc<NavSync>, url: String) {
             if !nav.is_current(seq) { return; }
             last = page_url(browse.clone(), tab.clone()).await;
             if remote_matches(&last, want.as_deref()) {
+                nav.note_landed();
+                if let Some(f) = &on_landed { f(); }
                 log(format!("op=remote_sync site={site} id={} ms={} result=ok via={via}", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
                 nav.finish(seq);
                 return;
@@ -197,6 +227,19 @@ pub fn remote_matches(page_url: &str, want: Option<&str>) -> bool {
 #[cfg(test)]
 mod remote_sync_tests {
     use super::{manual_cancels, nav_delay_ms, remote_matches, NavSync};
+    #[tokio::test]
+    async fn nav_sync_settle_waits_for_a_pending_navigation() {
+        // 2026-12-25 night: hark open of Main chat probed while the remote sync's full navigation was
+        // still in flight -> "eval interrupted by navigation". settle() is the bounded wait verify_page/read do first.
+        let nav = NavSync::new();
+        assert!(nav.settle(200).await, "nothing pending settles at once");
+        let (seq, _) = nav.begin("https://hark.com/chat");
+        assert!(nav.pending());
+        assert!(!nav.settle(300).await, "a pending navigation holds settle until the bound");
+        nav.finish(seq);
+        assert!(!nav.pending());
+        assert!(nav.settle(1_000).await);
+    }
     #[test]
     fn remote_sync_verifies_current_id() {
         // April: hark remote never switched project; verification must
@@ -270,6 +313,13 @@ mod remote_sync_tests {
         assert!(!nav.is_current(s3));
     }
 }
+
+/// Which caller a page-api op rides for (muse/hark `api_ms_lane`). The poll circuit breaker and the
+/// fast-fail backoff gate only `Poll`: a user-initiated open/read/send must still reach the page (with
+/// its own budget) while polls answer stale, instead of the console refusing the click with
+/// "probe stale (eval circuit breaker open)" for as long as the breaker stays open (2026-12-25 night).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane { User, Poll, Heartbeat }
 
 /// One round trip of what the console polls (see SiteAdapter::probe).
 #[derive(Debug, Clone, Default)]
@@ -355,6 +405,10 @@ pub trait SiteAdapter: Send + Sync {
     /// boundary — has appeared. `boundary: None` reads the baseline.
     async fn read_state(&self, user_text: &str, boundary: Option<&AskBoundary>, sent_id: Option<&str>) -> Result<PageState>;
     async fn signature(&self) -> Result<String>;
+    /// Wait for a hub-issued remote page sync (open's navigate) to commit before probing the page: a probe
+    /// that races the full navigation dies with "eval interrupted by navigation" (2026-12-25 night, hark
+    /// open of Main chat while the page was still on a project). Default: nothing to wait for.
+    async fn settle_navigation(&self, _timeout_ms: u64) -> bool { true }
 
     /// Everything a poll of the showing task needs, in ONE page round trip: current URL/thread name, the activity
     /// chip, the transcript signature. Adapters with expensive round trips override this; the default composes

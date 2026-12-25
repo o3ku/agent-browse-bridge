@@ -8,6 +8,7 @@ mod browse;
 mod config;
 mod ext;
 mod hark;
+mod heal;
 mod hub;
 mod mcp;
 mod muse;
@@ -127,8 +128,11 @@ async fn run() -> Result<()> {
     // Event bus first: the relay client reports every call to it (the console's 调用记录 pane).
     let bus = Arc::new(hub::Bus::default());
     let bus_t = bus.clone();
-    let trace: Arc<dyn Fn(&str, u64, bool, Option<&str>) + Send + Sync> = Arc::new(move |tool: &str, ms: u64, ok: bool, err: Option<&str>| {
-        bus_t.trace(serde_json::json!({ "ts": hub::Bus::now(), "tool": tool, "ms": ms, "ok": ok, "error": err }));
+    // (tool, tab slug, ms, ok, err): the tab slug names the site an eval ran on (hark-edge-dell, ...).
+    let trace: Arc<dyn Fn(&str, &str, u64, bool, Option<&str>) + Send + Sync> = Arc::new(move |tool: &str, tab: &str, ms: u64, ok: bool, err: Option<&str>| {
+        let mut e = serde_json::json!({ "ts": hub::Bus::now(), "tool": tool, "ms": ms, "ok": ok, "error": err });
+        if !tab.is_empty() { e["tab"] = Value::String(tab.to_string()); }
+        bus_t.trace(e);
     });
     // Page driver: Browse relay + extension in the daily browser. The CDP driver (hub speaking CDP to a
     // dedicated Edge profile over --remote-debugging-port) was removed in v0.3.65: an unauthenticated

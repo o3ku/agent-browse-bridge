@@ -7,7 +7,7 @@
 //! Methods not yet observed (rename/archive/unarchive/stop/upload/
 //! attachment download/approval decide) error explicitly and their caps
 //! are off, rather than guessing params at a real account.
-use crate::adapter::{AdapterContext, Base, Caps, NavSync, SiteAdapter};
+use crate::adapter::{AdapterContext, Base, Caps, Lane, NavSync, SiteAdapter};
 use crate::browse::tab_hung;
 use crate::types::*;
 use crate::adapter::Probe;
@@ -39,14 +39,23 @@ pub struct MuseAdapter {
     /// breaker + reload/debugger recovery cooldowns (April 2026-12-25:
     /// dozens of stacked muse eval timeouts on a frozen renderer).
     health: Arc<Mutex<MuseHealth>>,
+    /// Error-page / freeze reload rate limits (crate::heal).
+    heal: Arc<crate::heal::HealState>,
 }
 
 #[derive(Default)]
 struct MuseHealth {
     timeout_streak: u64,
+    /// Consecutive fast (non-timeout) poll failures: a dead tab answered "error page" twice a second
+    /// without ever tripping the timeout breaker (2026-12-25 night).
+    fast_fail_streak: u64,
+    /// Last successful page op: ends the reconnect grace (first success after the handshake).
+    last_success: Option<std::time::Instant>,
     breaker_until: Option<std::time::Instant>,
     last_runtime_reload: Option<std::time::Instant>,
     last_debugger_recovery: Option<std::time::Instant>,
+    /// Last post-landing boot recovery (own short cooldown: every full navigation of muse needs it).
+    last_landing_recovery: Option<std::time::Instant>,
     recovery_running: bool,
     last_activity: Option<Value>,
     last_probe: Option<Value>,
@@ -54,10 +63,15 @@ struct MuseHealth {
 
 const EVAL_TIMEOUT_RECOVERY_THRESHOLD: u64 = 3;
 const RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+/// A hub navigation just landed and the runtime never came up: the debugger boot may repeat this often.
+const LANDING_RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+const RECONNECT_GRACE_SECS: u64 = 60;
+/// Poll ops that fail fast this many times in a row open the breaker (same backoff curve as timeouts).
+const FAST_FAIL_BREAKER_STREAK: u64 = 3;
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(200), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(200), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
@@ -81,10 +95,15 @@ impl MuseAdapter {
     /// A write is retried only when runtime-not-found proves it never
     /// reached the gateway; after an eval timeout its outcome is
     /// unknown and it is never resent.
-    async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> { self.api_ms_lane(req, budget_ms, false).await }
-    async fn api_ms_lane(&self, req: Value, budget_ms: u64, heartbeat: bool) -> Result<Value> {
+    async fn api_ms(&self, req: Value, budget_ms: u64) -> Result<Value> { self.api_ms_lane(req, budget_ms, Lane::User).await }
+    /// `lane` decides who is gated: Poll ops answer `stale_poll_value` while the breaker is open (timeout
+    /// streak or fast-fail streak); User ops (open/read/send/verify) always reach the page with their own
+    /// budget — a click must never be refused with "circuit breaker open" (2026-12-25 night).
+    async fn api_ms_lane(&self, req: Value, budget_ms: u64, lane: Lane) -> Result<Value> {
         let op = req["op"].as_str().unwrap_or("?").to_string();
-        if is_poll_op(&op) && self.breaker_open() {
+        let heartbeat = lane == Lane::Heartbeat;
+        let poll = is_poll_op(&op) && lane == Lane::Poll;
+        if poll && self.breaker_open() {
             return Ok(self.stale_poll_value(&op));
         }
         let first = self.api_once_lane(req.clone(), budget_ms, heartbeat).await;
@@ -93,34 +112,98 @@ impl MuseAdapter {
             Err(e) => e,
         };
         let msg = e.to_string();
+        // Browser error page (site unreachable): the op never reached the page's JS, so a reload + retry
+        // is safe for every op, writes included. Rate-limited to one reload per window per site.
+        if crate::heal::is_error_page(&msg) {
+            return self.heal_error_page(req, budget_ms, &op, lane).await;
+        }
+        // Gateway realtime link down ("Too many requests queued before Noise connected"): nothing reaches the
+        // gateway until the page reloads (2026-12-26). One reload per window, then a single retry for read
+        // ops (a queued write may still drain later — never resend it).
+        if msg.contains("before Noise connected") && self.claim_runtime_reload() {
+            (self.ctx.log)(format!("{}: muse gateway 未连接（Noise），reload 页面自愈后重试 {}", self.ctx.site, op));
+            if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
+                (self.ctx.log)(format!("{}: gateway reload 失败：{re}", self.ctx.site));
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                if !is_write_op(&op) {
+                    return match self.api_once_lane(req, budget_ms.max(15_000), heartbeat).await {
+                        Ok(v) => { self.note_success(&op, &v); Ok(v) }
+                        Err(re) => {
+                            let m = re.to_string();
+                            if crate::heal::is_error_page(&m) { bail!("{}", crate::heal::error_page_message(&self.ctx.site, true)); }
+                            if page_responded(&m) { self.note_responded(); }
+                            Err(re)
+                        }
+                    };
+                }
+            }
+        }
         if eval_timeout_error(&msg) {
+            if self.in_reconnect_grace() {
+                // Right after the extension (re)connected, its own startup check re-injects observers and
+                // probes the runtime (10+ s of evals on this page); a timeout here is that work, not a
+                // frozen page — counting it would reload the page under the extension (2026-12-26 00:20).
+                (self.ctx.log)(format!("op=reconnect_grace site={} muse_op={op} result=timeout_not_counted", self.ctx.site));
+                if is_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
+                return Err(e);
+            }
             let (streak, breaker_ms) = self.note_timeout();
             (self.ctx.log)(format!(
                 "op=muse_eval_circuit site={} muse_op={} streak={} breaker_ms={} result=open",
                 self.ctx.site, op, streak, breaker_ms));
             if streak >= EVAL_TIMEOUT_RECOVERY_THRESHOLD {
-                if is_poll_op(&op) {
+                if is_poll_op(&op) && lane == Lane::Poll {
                     self.spawn_debugger_recovery("eval_timeout_streak", streak, &op);
                     return Ok(self.stale_poll_value(&op));
                 }
                 let recovery = run_debugger_recovery(
-                    self.ctx.clone(), self.health.clone(),
-                    "eval_timeout_streak", streak, &op).await;
+                    self.ctx.clone(), self.health.clone(), self.heal.clone(),
+                    "eval_timeout_streak", streak, &op, false).await;
                 if recovery["recovered"].as_bool() == Some(true) && !is_write_op(&op) {
                     return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                 }
                 if recovery["recovered"].as_bool() == Some(true) {
-                    bail!("{e}（debugger 已恢复页面，但写操作结果未知，未自动重发；先看转录确认）");
+                    bail!("{e}（页面已恢复，但写操作结果未知，未自动重发；先看转录确认）");
                 }
-                bail!("{e}（debugger 恢复未成功：{}）", recovery_error_text(&recovery));
+                bail!("{e}（页面恢复未成功：{}）", recovery_error_text(&recovery));
             }
-            if is_poll_op(&op) {
+            if is_poll_op(&op) && lane == Lane::Poll {
                 return Ok(self.stale_poll_value(&op));
             }
             return Err(e);
         }
         if page_responded(&msg) {
             self.note_responded();
+        }
+        // Fast failure on a poll (page/api answered with an error at once): no hung renderer, but a
+        // probe that fails twice a second is still a storm — count it and back off like the timeouts.
+        if lane == Lane::Poll {
+            let (streak, breaker_ms) = self.note_fast_fail();
+            if streak >= FAST_FAIL_BREAKER_STREAK {
+                (self.ctx.log)(format!(
+                    "op=muse_fast_fail_circuit site={} muse_op={} streak={} breaker_ms={} result=open",
+                    self.ctx.site, op, streak, breaker_ms));
+                return Ok(self.stale_poll_value(&op));
+            }
+        }
+        if runtime_never_created(&msg) && self.nav.landed_within(45_000) {
+            // The page is already fresh (a hub navigation just landed): another reload changes nothing
+            // about the early state, it only spends ~20 s and the reload window (2026-12-26: muse open →
+            // never-created → reload → still never-created → debugger, 90 s with cooldowns). Straight to
+            // the debugger ladder (it skips its own reload stage for this reason). A skipped attempt
+            // (cooldown) falls through to the conventional reload below.
+            let recovery = run_debugger_recovery(self.ctx.clone(), self.health.clone(), self.heal.clone(),
+                "runtime_never_created_after_reload", 1, &op, true).await;
+            if recovery["recovered"].as_bool() == Some(true) {
+                return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
+            }
+            if recovery["recovered"].as_bool() != Some(true) {
+                // Skipped (a boot is already running or just ran): reloading a page that just landed
+                // would only tear down that boot — say what is happening instead.
+                let why = if recovery["skipped"].as_bool() == Some(true) { "页面刚切换，gateway 正在恢复，稍候重试".to_string() } else { recovery_error_text(&recovery) };
+                bail!("{e}（{why}）");
+            }
         }
         if runtime_never_created(&msg) && self.claim_runtime_reload() {
             // Page loaded long ago but gateway runtime never created
@@ -132,8 +215,8 @@ impl MuseAdapter {
             (self.ctx.log)(format!("{}: gateway runtime 未创建，reload 页面自愈后重试", self.ctx.site));
             if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
                 let recovery = run_debugger_recovery(
-                    self.ctx.clone(), self.health.clone(),
-                    "runtime_never_created_after_reload", 1, &op).await;
+                    self.ctx.clone(), self.health.clone(), self.heal.clone(),
+                    "runtime_never_created_after_reload", 1, &op, false).await;
                 if recovery["recovered"].as_bool() == Some(true) {
                     return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                 }
@@ -144,13 +227,16 @@ impl MuseAdapter {
                 Ok(v) => { self.note_success(&op, &v); Ok(v) }
                 Err(retry_e) => {
                     let retry_msg = retry_e.to_string();
+                    if crate::heal::is_error_page(&retry_msg) {
+                        bail!("{}", crate::heal::error_page_message(&self.ctx.site, true));
+                    }
                     if runtime_not_found(&retry_msg) {
                         // Still no runtime after conventional reload:
                         // last-resort debugger recovery. The write
                         // provably never reached the gateway.
                         let recovery = run_debugger_recovery(
-                            self.ctx.clone(), self.health.clone(),
-                            "runtime_never_created_after_reload", 1, &op).await;
+                            self.ctx.clone(), self.health.clone(), self.heal.clone(),
+                            "runtime_never_created_after_reload", 1, &op, false).await;
                         if recovery["recovered"].as_bool() == Some(true) {
                             return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                         }
@@ -163,15 +249,15 @@ impl MuseAdapter {
                             "op=muse_eval_circuit site={} muse_op={} streak={} breaker_ms={} result=open",
                             self.ctx.site, op, streak, breaker_ms));
                         let recovery = run_debugger_recovery(
-                            self.ctx.clone(), self.health.clone(),
-                            "runtime_never_created_after_reload", streak, &op).await;
+                            self.ctx.clone(), self.health.clone(), self.heal.clone(),
+                            "runtime_never_created_after_reload", streak, &op, false).await;
                         if recovery["recovered"].as_bool() == Some(true) && !is_write_op(&op) {
                             return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                         }
                         if recovery["recovered"].as_bool() == Some(true) {
-                            bail!("{retry_e}（debugger 已恢复页面，但写操作结果未知，未自动重发；先看转录确认）");
+                            bail!("{retry_e}（页面已恢复，但写操作结果未知，未自动重发；先看转录确认）");
                         }
-                        bail!("{retry_e}（debugger 恢复未成功：{}）",
+                        bail!("{retry_e}（页面恢复未成功：{}）",
                             recovery_error_text(&recovery));
                     }
                     if page_responded(&retry_msg) { self.note_responded(); }
@@ -183,14 +269,57 @@ impl MuseAdapter {
         }
     }
 
+    /// The claimed tab shows the browser's own error page: reload once per ERROR_PAGE_RELOAD_EVERY,
+    /// wait for the document, retry the op once; a page that still fails to load gets a message that
+    /// names the cause instead of the raw scripting error.
+    async fn heal_error_page(&self, req: Value, budget_ms: u64, op: &str, lane: Lane) -> Result<Value> {
+        let site = self.ctx.site.clone();
+        if self.heal.begin_error_page_reload() {
+            (self.ctx.log)(format!("{}: 页面停在浏览器错误页，reload 自愈后重试 {}", site, op));
+            if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 15_000).await {
+                (self.ctx.log)(format!("{}: 错误页 reload 自愈：{re}", site));
+            }
+            self.heal.end_error_page_reload();
+        } else if self.heal.error_page_busy() {
+            // Another op is reloading this page right now (2026-12-25 night: a second reload 36 s in
+            // reset the first one's load): wait for it, then retry.
+            let idle = self.heal.wait_error_page_idle(15_000).await;
+            if !idle { bail!("{}", crate::heal::error_page_message(&site, true)); }
+        } else {
+            bail!("{}", crate::heal::error_page_message(&site, false));
+        }
+        match self.api_once_lane(req, budget_ms.max(15_000), lane == Lane::Heartbeat).await {
+            Ok(v) => { self.note_success(op, &v); Ok(v) }
+            Err(re) => {
+                let m = re.to_string();
+                if crate::heal::is_error_page(&m) { bail!("{}", crate::heal::error_page_message(&site, true)); }
+                if page_responded(&m) { self.note_responded(); }
+                Err(re)
+            }
+        }
+    }
+
     async fn retry_after_recovery_lane(&self, req: Value, budget_ms: u64, op: &str, heartbeat: bool) -> Result<Value> {
         match self.api_once_lane(req, budget_ms.max(15_000), heartbeat).await {
             Ok(v) => { self.note_success(op, &v); Ok(v) }
             Err(e) => {
-                if eval_timeout_error(&e.to_string()) { self.note_timeout(); }
+                let m = e.to_string();
+                if crate::heal::is_error_page(&m) { bail!("{}", crate::heal::error_page_message(&self.ctx.site, true)); }
+                if eval_timeout_error(&m) { self.note_timeout(); }
                 Err(e)
             }
         }
+    }
+
+    /// Within RECONNECT_GRACE_SECS of the browser (re)handshaking: eval timeouts are the extension's
+    /// startup check, not a frozen page (2026-12-26 00:20, hub restart → list timeouts → reload ladder
+    /// tore down a page the extension was just bringing up).
+    fn in_reconnect_grace(&self) -> bool {
+        let Some(conn) = self.ctx.browse.browser_connected_secs_ago(&self.ctx.tab_id) else { return false };
+        if conn >= RECONNECT_GRACE_SECS { return false; }
+        // Ends with the first successful page op after the (re)connect: muse needs 30-40 s after a hub
+        // restart (extension startup check + rehydration) before a timeout means anything (2026-12-26).
+        !self.health.lock().last_success.is_some_and(|t| t.elapsed().as_secs() < conn)
     }
 
     fn breaker_open(&self) -> bool {
@@ -221,6 +350,8 @@ impl MuseAdapter {
     fn note_success(&self, op: &str, v: &Value) {
         let mut h = self.health.lock();
         h.timeout_streak = 0;
+        h.fast_fail_streak = 0;
+        h.last_success = Some(std::time::Instant::now());
         h.breaker_until = None;
         if op == "activity" { h.last_activity = Some(v.clone()); }
         if op == "probe" { h.last_probe = Some(v.clone()); }
@@ -229,7 +360,22 @@ impl MuseAdapter {
     fn note_responded(&self) {
         let mut h = self.health.lock();
         h.timeout_streak = 0;
+        h.fast_fail_streak = 0;
+        h.last_success = Some(std::time::Instant::now());
         h.breaker_until = None;
+    }
+
+    /// A poll op failed fast (the page/api answered, or transport refused): count it and, from
+    /// FAST_FAIL_BREAKER_STREAK on, open the breaker with the same curve as the timeout streak.
+    fn note_fast_fail(&self) -> (u64, u64) {
+        let mut h = self.health.lock();
+        h.fast_fail_streak += 1;
+        let breaker_ms = breaker_ms_for_streak(h.fast_fail_streak);
+        if h.fast_fail_streak >= FAST_FAIL_BREAKER_STREAK {
+            h.breaker_until = Some(std::time::Instant::now()
+                + std::time::Duration::from_millis(breaker_ms));
+        }
+        (h.fast_fail_streak, breaker_ms)
     }
 
     fn note_timeout(&self) -> (u64, u64) {
@@ -244,9 +390,10 @@ impl MuseAdapter {
     fn spawn_debugger_recovery(&self, reason: &'static str, trigger_count: u64, op: &str) {
         let ctx = self.ctx.clone();
         let health = self.health.clone();
+        let heal = self.heal.clone();
         let op = op.to_string();
         tokio::spawn(async move {
-            run_debugger_recovery(ctx, health, reason, trigger_count, &op).await;
+            run_debugger_recovery(ctx, health, heal, reason, trigger_count, &op, false).await;
         });
     }
 
@@ -286,9 +433,8 @@ impl MuseAdapter {
     /// Poll ops: budget under the session activity probe's 4 s outer
     /// cap, so a hung renderer is counted here (streak + breaker)
     /// instead of the outer future being dropped unseen.
-    async fn api_poll(&self, req: Value) -> Result<Value> { self.api_ms(req, 3_500).await }
+    async fn api_poll(&self, req: Value) -> Result<Value> { self.api_ms_lane(req, 3_500, Lane::Poll).await }
     fn bound(&self) -> Option<Task> { self.current.lock().clone() }
-    /// Activity/probe request scoped to the BOUND session (PR #14 /
     /// issue #13 #7): side thread by sessionId, Main explicitly by
     /// `main:true` (its real session_id is page-side; without the
     /// marker api.js would report the page's side chat as Main's).
@@ -317,7 +463,27 @@ impl MuseAdapter {
     /// checked so rapid switching only navigates to the final target.
     /// Failure only logs: addressing never depends on the page landing.
     fn sync_page_async(&self, url: String) {
-        crate::adapter::spawn_remote_sync(&self.ctx, self.nav.clone(), url);
+        // After the page lands: give the app ~1.5 s to create its gateway runtime; if it did not (the
+        // recurring never-created state of a background tab after a full load, 2026-12-26), run the
+        // debugger boot right away so the next user op does not have to fail first.
+        let ctx = self.ctx.clone(); let health = self.health.clone(); let heal = self.heal.clone();
+        let on_landed: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+            let ctx = ctx.clone(); let health = health.clone(); let heal = heal.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 3_000}).to_string())]).unwrap_or_default();
+                match ctx.browse.eval_timeout(&ctx.tab_id, &probe, 8_000).await {
+                    Ok(v) => {
+                        let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                        if !s.contains("never-created") && !s.contains("\"error\"") { return; }
+                    }
+                    Err(_) => {}
+                }
+                let r = run_debugger_recovery(ctx, health, heal, "runtime_never_created_after_reload", 1, "landing", true).await;
+                let _ = r;
+            });
+        });
+        crate::adapter::spawn_remote_sync_on_landed(&self.ctx, self.nav.clone(), url, Some(on_landed));
     }
     fn activity_from(v: &Value) -> Activity {
         Activity {
@@ -434,13 +600,23 @@ impl SiteAdapter for MuseAdapter {
     /// timeouts count toward the streak and spawn debugger recovery
     /// at 3 instead of stacking evals.
     async fn heartbeat(&self) -> Result<Value> {
-        let v = self.api_ms_lane(json!({"op": "ping", "waitMs": 2_000}), 3_500, true).await?;
+        let v = self.api_ms_lane(json!({"op": "ping", "waitMs": 2_000}), 3_500, Lane::Heartbeat).await?;
         if v["stale"].as_bool() == Some(true) {
             bail!("muse heartbeat stale (eval circuit breaker open)");
         }
         if v["connected"].as_bool() == Some(false) {
-            bail!("muse gateway disconnected (connectionState={})",
-                v["connectionState"].as_str().unwrap_or("?"));
+            let state = v["connectionState"].as_str().unwrap_or("?").to_string();
+            // A gateway parked in error/disconnected (not the transient "connecting") never comes back by
+            // itself: 2026-12-26 00:07, ten minutes after a page reload every op still answered "Too many
+            // requests queued before Noise connected". One conventional reload per window, like
+            // runtime-never-created; the next heartbeat re-checks.
+            if state != "connecting" && self.claim_runtime_reload() {
+                (self.ctx.log)(format!("{}: muse gateway connectionState={}，reload 页面自愈", self.ctx.site, state));
+                if let Err(e) = self.ctx.browse.reload(&self.ctx.tab_id).await {
+                    (self.ctx.log)(format!("{}: gateway reload 失败：{e}", self.ctx.site));
+                }
+            }
+            bail!("muse gateway disconnected (connectionState={state})");
         }
         Ok(v)
     }
@@ -562,7 +738,8 @@ impl SiteAdapter for MuseAdapter {
     /// shows. The remote page's own session is current_task()'s job
     /// (sidebar ring), kept separate so neither hijacks the other.
     async fn probe(&self) -> Result<Probe> {
-        let v = self.api_poll(self.scoped_req("probe")).await?;
+        // User lane (2026-12-25): open/read/verify must reach the page even while polls are breaker-gated.
+        let v = self.api_ms_lane(self.scoped_req("probe"), 8_000, Lane::User).await?;
         let task = match self.bound() {
             Some(t) => Some(t),
             None => {
@@ -587,6 +764,8 @@ impl SiteAdapter for MuseAdapter {
         let v = self.api_poll(self.scoped_req("probe")).await?;
         Ok(v["sig"].as_str().unwrap_or("").to_string())
     }
+
+    async fn settle_navigation(&self, timeout_ms: u64) -> bool { self.nav.settle(timeout_ms).await }
 
     async fn read_transcript(&self) -> Result<Transcript> {
         let (messages, has_more) = self.history_messages().await?;
@@ -821,24 +1000,31 @@ fn command_outcome(v: &Value, method: &str) -> &'static str {
 /// One debugger recovery attempt, single-flight + 60 s cooldown per
 /// adapter. Always returns a structured result (never Err) so callers
 /// can fold it into the original error without losing it.
-async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>,
-    reason: &str, trigger_count: u64, op: &str) -> Value {
+async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>,
+    reason: &str, trigger_count: u64, op: &str, landing: bool) -> Value {
     {
         let mut h = health.lock();
         let now = std::time::Instant::now();
+        // Post-landing boots have their own short gate: every full navigation of muse leaves the runtime
+        // uncreated until the debugger ladder runs (2026-12-26), so the 60 s general cooldown must not
+        // strand the user after a switch.
+        let on_cooldown = if landing {
+            h.last_landing_recovery.is_some_and(|t| now.duration_since(t) < LANDING_RECOVERY_COOLDOWN)
+        } else {
+            h.last_debugger_recovery.is_some_and(|t| now.duration_since(t) < RECOVERY_COOLDOWN)
+        };
         if h.recovery_running {
             (ctx.log)(format!("op=debugger_recovery site={} muse_op={} reason={} trigger_count={} result=skipped stage=already_running", ctx.site, op, reason, trigger_count));
             return json!({"recovered": false, "skipped": true, "stage": "already_running",
                 "error": {"code": "recovery_running", "message": "debugger recovery already running"}});
         }
-        if h.last_debugger_recovery
-            .is_some_and(|t| now.duration_since(t) < RECOVERY_COOLDOWN) {
+        if on_cooldown {
             (ctx.log)(format!("op=debugger_recovery site={} muse_op={} reason={} trigger_count={} result=skipped stage=cooldown", ctx.site, op, reason, trigger_count));
             return json!({"recovered": false, "skipped": true, "stage": "cooldown",
                 "error": {"code": "recovery_cooldown", "message": "debugger recovery cooldown"}});
         }
         h.recovery_running = true;
-        h.last_debugger_recovery = Some(now);
+        if landing { h.last_landing_recovery = Some(now); } else { h.last_debugger_recovery = Some(now); }
         // Polls answer stale while recovery runs instead of stacking
         // evals behind the attach/reload.
         h.breaker_until = Some(now + std::time::Duration::from_secs(45));
@@ -849,16 +1035,48 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
             &[("req", json!({"op": "ping", "waitMs": wait_ms}).to_string())])
             .unwrap_or_default()
     };
-    let result = ctx.browse.recover_runtime(
-        &ctx.tab_id, reason, trigger_count, &probe(4_000), &probe(8_000)).await;
-    let v = match result {
-        Ok(v) => v,
-        Err(e) => json!({"recovered": false, "stage": "request",
-            "attach": "failed", "commands": [], "probes": [], "reload": false,
-            "detach": "not_needed",
-            "error": {"code": crate::browse::error_code(&e).unwrap_or_else(|| "internal".into()),
-                      "message": e.to_string()}}),
-    };
+    // Stage 1 (2026-12-25 night): a conventional reload — chrome.tabs.reload needs no debugger and
+    // revives a frozen/throttled tab — before the attach ladder. Skipped when the caller just reloaded
+    // (runtime_never_created_after_reload) or when another freeze reload ran within the window.
+    let mut v: Value;
+    if reason != "runtime_never_created_after_reload" && heal.claim_freeze_reload() {
+        (ctx.log)(format!("op=page_reload site={} muse_op={} reason={} result=start", ctx.site, op, reason));
+        let reloaded = crate::heal::reload_and_wait(&ctx.browse, &ctx.tab_id, 15_000).await;
+        let probed = match &reloaded {
+            Ok(()) => ctx.browse.eval_timeout(&ctx.tab_id, &probe(8_000), 12_000).await.ok(),
+            Err(_) => None,
+        };
+        let ok = probed.is_some_and(|p| {
+            let s = p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string());
+            let val: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+            val.is_object() && val.get("error").is_none()
+        });
+        v = json!({"recovered": ok, "stage": "reload", "attach": "not_needed", "commands": [], "probes": [{"ok": ok}],
+            "reload": true, "detach": "not_needed", "tab": {},
+            "error": if ok { Value::Null } else { json!({"code": "reload_not_enough", "message": format!("reload 后探针仍失败：{}", reloaded.err().map(|e| e.to_string()).unwrap_or_else(|| "ping 未返回".into()))}) }});
+        if ok { (ctx.log)(format!("op=page_reload site={} muse_op={} reason={} result=recovered ms={}", ctx.site, op, reason, t0.elapsed().as_millis())); }
+        else { (ctx.log)(format!("op=page_reload site={} muse_op={} reason={} result=failed ms={} err={}", ctx.site, op, reason, t0.elapsed().as_millis(), recovery_error_text(&v))); }
+    } else {
+        v = Value::Null;
+    }
+    if v["recovered"].as_bool() != Some(true) {
+        let result = ctx.browse.recover_runtime(
+            &ctx.tab_id, reason, trigger_count, &probe(4_000), &probe(8_000)).await;
+        v = match result {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e.to_string();
+                let message = if crate::heal::is_unknown_method(&msg) {
+                    // Older extension: say what to do, and that the conventional reload was already tried.
+                    format!("{msg}；本次已先尝试常规 reload（{}）", if v.is_null() { "窗口内已做过，未重复" } else { "未恢复" })
+                } else { msg.clone() };
+                json!({"recovered": false, "stage": "request",
+                    "attach": "failed", "commands": [], "probes": [], "reload": !v.is_null(),
+                    "detach": "not_needed",
+                    "error": {"code": crate::browse::error_code(&e).unwrap_or_else(|| "internal".into()), "message": message}})
+            }
+        };
+    }
     let recovered = v["recovered"].as_bool() == Some(true);
     {
         let mut h = health.lock();
@@ -866,10 +1084,10 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         if recovered {
             h.timeout_streak = 0;
             h.breaker_until = None;
-        } else if let Some(last) = h.last_debugger_recovery {
+        } else if let Some(last) = if landing { h.last_landing_recovery } else { h.last_debugger_recovery } {
             // Stay in breaker until the cooldown ends: no eval storm
             // against a page recovery just failed to revive.
-            h.breaker_until = Some(last + RECOVERY_COOLDOWN);
+            h.breaker_until = Some(last + if landing { LANDING_RECOVERY_COOLDOWN } else { RECOVERY_COOLDOWN });
         }
     }
     // State propagation (April 2026-12-25 22:04): recovery cleared
