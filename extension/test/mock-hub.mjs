@@ -4036,18 +4036,27 @@ await test('discarded claim tab: eval reload-wakes, payload reports sleep state'
   await tabs.claim({ site: 'muse', tabId: 41 });
   const tab = await adapter.getTab(41);
   assert.equal(tab.autoDiscardable, false, 'claim sets autoDiscardable=false');
+  assert.equal(tab.pinned, true, 'claim pins tab (Vivaldi ignores autoDiscardable)');
   // Browser hibernated it anyway (Vivaldi may ignore the flag).
   tab.discarded = true; tab.frozen = true;
   const payload = await tabs.tabsPayload();
   assert.equal(payload[0].discarded, true);
   assert.equal(payload[0].frozen, true);
   assert.equal(payload[0].autoDiscardable, false);
+  let evalCalls = 0;
+  const origExec = adapter.executeScript.bind(adapter);
+  adapter.executeScript = async (id, expr) => {
+    evalCalls += 1;
+    if (evalCalls === 1) throw new Error('eval interrupted by navigation (target closed)');
+    return origExec(id, expr);
+  };
   let reloaded = false;
   const origReload = adapter.reloadTab.bind(adapter);
   adapter.reloadTab = async (id) => { reloaded = true; tab.discarded = false; await origReload(id); };
   const out = await tabs.eval({ site: 'muse', expression: '1' }, {});
   assert.equal(reloaded, true, 'eval reload-wakes discarded tab first');
   assert.ok(out.value);
+  assert.equal(evalCalls, 2, 'interrupted eval after discarded-wake retried once');
   assert.ok(logs.some((m) => m.includes('已休眠')), logs.join(';'));
 });
 

@@ -493,6 +493,7 @@ export class TabManager {
       await this.adapter.removeTab(tabId).catch(() => {});
     } else {
       await this.setAutoDiscardable(tabId, true);
+      await this.adapter.updateTab(tabId, { pinned: false }).catch(() => {});
     }
     if (emitClosed) {
       this.sendEvent('tab', { site, tabId, change: 'closed', url: lastUrl });
@@ -639,6 +640,7 @@ export class TabManager {
     await this.saveClaims();
     await this.mark(tabId, site, tab.url);
     await this.setAutoDiscardable(tabId, false);
+    await this.adapter.updateTab(tabId, { pinned: true }).catch(() => {});
     this.observerInBackground(this.ensureObserver(tabId, tab.url));
     this.scheduleTabs();
     return { site, tabId };
@@ -691,6 +693,7 @@ export class TabManager {
     await this.saveClaims();
     await this.mark(tab.id, site, url);
     await this.setAutoDiscardable(tab.id, false);
+    await this.adapter.updateTab(tab.id, { pinned: true }).catch(() => {});
     // No immediate inject: a fresh tab is still on about:blank, so it
     // would only log a failure; onDocumentCommitted injects once the
     // real document lands.
@@ -804,6 +807,11 @@ export class TabManager {
       await this.loadState();
       const homes = { muse: 'https://muse.ai/', hark: 'https://hark.com/chat' };
       const tabs = await this.adapter.listTabs();
+      // Re-pin claim tabs (user may have unpinned; pre-pin claims too).
+      for (const tabId of this.claims.values()) {
+        const t = tabs.find((x) => x.id === tabId);
+        if (t && !t.pinned) await this.adapter.updateTab(tabId, { pinned: true }).catch(() => {});
+      }
       for (const [site, url] of Object.entries(homes)) {
         if (tabs.some((t) => siteForUrl(t.url) === site)) continue;
         const last = this.ensureCooldown?.get(site) || 0;
@@ -826,10 +834,21 @@ export class TabManager {
     if (typeof expression !== 'string' || !expression) {
       throw new ExtError('invalid_params', 'eval requires expression');
     }
-    const tab = await this.wakeIfDiscarded(site, await this.requireClaimedTab(site));
+    const claimed = await this.requireClaimedTab(site);
+    const wasDiscarded = !!claimed.discarded;
+    const tab = await this.wakeIfDiscarded(site, claimed);
     let outcome;
     try {
-      outcome = await this.raceEval(tab.id, this.adapter.executeScript(tab.id, expression), context);
+      try {
+        outcome = await this.raceEval(tab.id, this.adapter.executeScript(tab.id, expression), context);
+      } catch (e) {
+        // Discarded-wake race: the reload navigation interrupts the
+        // first eval before it runs in the new document. Retry once
+        // instead of surfacing 'eval interrupted' (April 2026-12-25).
+        if (!wasDiscarded || !/interrupted by navigation/i.test(e?.message || '')) throw e;
+        await new Promise((r) => setTimeout(r, 800));
+        outcome = await this.raceEval(tab.id, this.adapter.executeScript(tab.id, expression), context);
+      }
     } catch (e) {
       if (e?.via) this.evalVia[site] = e.via;
       const classified = classifyEvalFailure(e);

@@ -1524,6 +1524,35 @@ impl ExtRegistry {
 
     fn register(&self, conn: &Arc<Conn>) {
         self.conns.lock().insert(conn.browser_id.to_string(), conn.clone());
+        // Self-heal missing sites (April 2026-12-25, dell.vivaldi): a node
+        // paired while `driver:` was explicit (or before auto-provisioning,
+        // or whose tabs keys were lost) connected with no sites and only a
+        // warning. Backfill muse/hark now — persist Paired respects an
+        // explicit non-extension driver (adds nothing, warning stays).
+        {
+            let browser = conn.browser_id.to_string();
+            let bound = self.tokens.lock().iter().any(|t| t.browser.as_deref() == Some(browser.as_str()));
+            let have: Vec<String> = self.sites.lock().iter().filter(|s| s.browser == browser).map(|s| s.family.clone()).collect();
+            if bound && !(have.iter().any(|f| f == "muse") && have.iter().any(|f| f == "hark")) {
+                match self.persist_op(PersistOp::Paired(browser.clone())) {
+                    Ok(prov) if !prov.added_tabs.is_empty() => {
+                        let mut sites = self.sites.lock();
+                        for key in &prov.added_tabs {
+                            let family = types::family_of(key).to_string();
+                            if !sites.iter().any(|s| s.browser == browser && s.family == family) {
+                                sites.push(SiteBinding { site: key.clone(), family, browser: browser.clone() });
+                            }
+                        }
+                        sites.sort_by(|a, b| a.site.cmp(&b.site));
+                        drop(sites);
+                        (self.log)(format!("ext: 节点 {browser} 缺失站点已自动补建：{}", prov.added_tabs.join(", ")));
+                        self.fire_sites_changed();
+                    }
+                    Ok(_) => {}
+                    Err(e) => (self.log)(format!("ext: 节点 {browser} 站点补建失败：{e}")),
+                }
+            }
+        }
         let fams: Vec<String> = self.sites.lock().iter().filter(|s| s.browser == *conn.browser_id).map(|s| s.family.clone()).collect();
         if let Some(bus) = &self.bus {
             if fams.is_empty() { bus.log("warn", format!("ext: 浏览器 {} 已连接但没有站点使用它（config.yaml 的 tabs 没有解析到这个标签）", conn.browser_id)); }
@@ -2863,6 +2892,26 @@ mod ws_tests {
         let e = reg.call("edge-x", "muse", "click", json!({ "selector": "#send" }), past).await.err().unwrap();
         assert_eq!(e.code, "timeout"); assert!(!e.sent);
         assert!(tokio::time::timeout(Duration::from_millis(200), ext.ws.next()).await.is_err(), "no frame was written");
+    }
+
+    #[tokio::test]
+    async fn hello_backfills_missing_sites_for_bound_node() {
+        // dell.vivaldi (April 2026-12-25): paired while driver was
+        // explicit / tabs lost -> connected with no sites + warning.
+        // Register must backfill muse/hark and welcome must carry them.
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        write_cfg(&reg, "driver: extension\n");
+        let tok = reg.create_token("dell.vivaldi").unwrap();
+        reg.tokens.lock().iter_mut().find(|t| t.id == tok.id).unwrap().browser = Some("dell.vivaldi".into());
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, _) = Ext::connect(addr, "dell.vivaldi", &tok.key, Some(ORIGIN)).await.unwrap();
+        ext.hello(&tok.key, json!(1)).await;
+        let welcome = ext.recv().await;
+        assert_eq!(welcome["ok"], true, "{welcome}");
+        let sites = welcome["result"]["sites"].as_array().unwrap().clone();
+        assert!(sites.iter().any(|s| s == "muse") && sites.iter().any(|s| s == "hark"), "welcome sites backfilled: {sites:?}");
+        let yaml = cfg_yaml(&reg);
+        assert!(yaml.contains("muse@dell.vivaldi") && yaml.contains("hark@dell.vivaldi"), "{yaml}");
     }
 
     #[tokio::test]
