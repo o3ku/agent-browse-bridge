@@ -387,6 +387,22 @@
     callCounts.set(sig, n);
     return n <= 3 || n % 20 === 0 ? n : 0;
   };
+  // Phase 5: result skeletons for the read/write methods the adapter
+  // depends on are never rate-limited (April's phase-4 paste lost the
+  // sessions.list / chat.history results to the cap + paste truncation),
+  // and go one level deeper. Still structure only.
+  const PRIORITY_RESULT = /^(sessions\.list|chat\.history|chat\.stream|chat\.subscribe|session\.|chats\.|navigation\.subscribe)/;
+  const reportResult = (key, name, v) => {
+    if (PRIORITY_RESULT.test(name)) {
+      const sig = `${key}-result:${name}`;
+      const n = (callCounts.get(sig) || 0) + 1;
+      callCounts.set(sig, n);
+      reportChunked(`[store] ${key} result#${n} name=${name} `, skel(v, 5, ''));
+      return;
+    }
+    const m = shouldReportCall(`${key}-result:${name}`);
+    if (m) reportChunked(`[store] ${key} result#${m} name=${name} `, skel(v, 4, ''));
+  };
   // Method/event name may be arg0 string, arg0.method, arg0.request.method,
   // arg0.type/name/event. Short enum only; anything else is a length.
   const nameOf = (a) => {
@@ -449,7 +465,9 @@
         }
         try {
           const sig = `${key}:${name}:${paramsKeysOf(args)}:${args.map((a) => typeof a).join(',')}`;
-          const n = shouldReportCall(sig);
+          const n = PRIORITY_RESULT.test(name)
+            ? (() => { const c = (callCounts.get(sig) || 0) + 1; callCounts.set(sig, c); return c; })()
+            : shouldReportCall(sig);
           if (n) {
             reportChunked(`[store] ${key}#${n} name=${name} paramsKeys=[${paramsKeysOf(args)}] `,
               `${argsShape(args)} ret=${skel(result, 2, '')}`);
@@ -458,8 +476,7 @@
             result.then(
               (v) => {
                 try {
-                  const m = shouldReportCall(`${key}-result:${name}`);
-                  if (m) reportChunked(`[store] ${key} result#${m} name=${name} `, skel(v, 4, ''));
+                  reportResult(key, name, v);
                   setTimeout(() => dumpPopulated('sendRequest'), 300);
                 } catch { /* ignore */ }
               },

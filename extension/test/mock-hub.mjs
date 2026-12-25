@@ -3573,6 +3573,11 @@ await test('muse locate+store probe: ws stacks, store structure, changed keys, n
   assert.ok(p4.some((l) => l.includes('name=session.create') && l.includes('paramsKeys=[title]')), p4.join(' | '));
   assert.ok(p4.some((l) => l.includes('onEvent#1 name=chat.event')), p4.join(' | '));
   assert.ok(p4.some((l) => l.includes('onEvent cb#1 name=chat.event')), p4.join(' | '));
+  // Phase 5: priority result skeletons are never rate-limited.
+  for (let i = 0; i < 5; i += 1) await snap.sendRequest('sessions.list', { include_peer_sidechats: true });
+  await new Promise((r) => setTimeout(r, 50));
+  const pri = lines().filter((l) => l.includes('sendRequest result#') && l.includes('name=sessions.list'));
+  assert.ok(pri.length >= 5, `priority results uncapped, got ${pri.length}: ${pri.join(' | ')}`);
   assert.ok(!lines().join(' ').includes('SECRET-BODY'), 'no bodies in phase-4 lines');
   assert.ok(!lines().join(' ').includes('SECRET-TITLE'), 'no titles in phase-4 lines');
   assert.ok(!lines().join(' ').includes(MSG_ID), 'no uuid ids in phase-4 lines');
@@ -3611,6 +3616,60 @@ await test('hark api script: list/send/history shapes via fake fetch, errors sur
   assert.equal(hist.cursor.id, 'm1');
   const err = await run({ op: 'rename', id: 'c1', title: 't' }, () => ({ status: 401, json: { error: 'unauthorized' } }));
   assert.ok(err.error.includes('401') && err.error.includes('unauthorized'), err.error);
+});
+
+
+await test('muse api script: borrowed-connection list/history/activity, send unconfirmed errors', async () => {
+  const code = readFileSync(new URL('../../page/muse/api.js', import.meta.url), 'utf8');
+  const calls = [];
+  const events = {};
+  const run = async (req, handler) => {
+    const win = {
+      __hatchEarlyGatewayRuntimeState: {
+        activeTargetKey: 'tk-1',
+        activeRuntime: {
+          getSnapshot: () => ({
+            isConnected: true, connectionState: 'connected',
+            sendRequest: async (name, params, opts) => { calls.push([name, params, opts]); return handler(name, params); },
+            onEvent: (name, fn) => { events[name] = fn; },
+          }),
+        },
+      },
+      __hatch_store__: {
+        getState: () => ({
+          chat: { isStreaming: true, isExpectingBotResponse: false, messageIds: ['m1'], threadTitlesBySession: { s1: 'Deploy' } },
+          activity: { agentActivityText: 'working', snapshotPendingApprovalsById: { a1: {} }, currentChatSessionId: 's1' },
+          composer: { pendingSend: null },
+        }),
+      },
+    };
+    const sandbox = { window: win, location: { href: 'https://muse.ai/thread/s1' } };
+    const out = await vm.runInNewContext(code.replace('{{=req}}', JSON.stringify(req)), sandbox);
+    return { res: JSON.parse(out), win };
+  };
+  const list = await run({ op: 'list' }, () => ({ sessions: [
+    { id: 's1', title: 'Deploy' }, { session_id: 's2', name: 'Fix Word' }, { id: 's3', title: 'Old', archived: true },
+  ] }));
+  assert.equal(list.res.sessions.length, 3);
+  assert.equal(list.res.sessions[1].title, 'Fix Word');
+  assert.equal(calls[0][1].include_peer_sidechats, true);
+  assert.equal(calls[0][2].expectedGatewayTargetKey, 'tk-1');
+  const hist = await run({ op: 'history', sessionId: 's1', limit: 50 }, () => ({ messages: [
+    { message_id: 'm1', role: 'user', display_text: 'hi', occurred_at_ms: 1700000000000 },
+    { id: 'm2', role: 'assistant', fallback_text: 'hello', kind: 'delta.presentation', data: { images: [{ label: 'a.png' }] } },
+  ], has_more: true }));
+  assert.equal(hist.res.messages[0].text, 'hi');
+  assert.equal(hist.res.messages[1].attachments[0].name, 'a.png');
+  assert.equal(hist.res.hasMore, true);
+  assert.equal(calls[1][1].session_id, 's1');
+  const act = await run({ op: 'activity' }, () => ({}));
+  assert.equal(act.res.busy, true);
+  assert.equal(act.res.awaiting, 'approval');
+  assert.equal(typeof events['delta.presentation'], 'function', 'event tap subscribed');
+  const send = await run({ op: 'send' }, () => ({}));
+  assert.ok(send.res.error.includes('not yet confirmed'), send.res.error);
+  const bad = await run({ op: 'list' }, () => ({ unexpected: 1 }));
+  assert.ok(bad.res.error.includes('shape unrecognised') && bad.res.error.includes('unexpected'), bad.res.error);
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

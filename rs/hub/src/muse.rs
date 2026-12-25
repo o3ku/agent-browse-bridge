@@ -1,20 +1,26 @@
-//! muse.ai adapter — mirrors src/adapters/muse.ts. Page scripts come from page/muse/*.js and page/_shared/*.js.
-use crate::adapter::{download_via_page, AdapterContext, clean_text, parse_display_time, Base, Caps, SiteAdapter};
+//! muse.ai adapter. Read path (list/history/activity/probe/signature/
+//! read_state) borrows the page's own gateway connection via
+//! page/muse/api.js (sendRequest sessions.list/chat.history + store
+//! activity + onEvent tap; 2026-12-25 probe phase 4). Write path
+//! (send/create/rename/archive/delete/decide/stop/upload) stays DOM:
+//! the send method was not observed in April's logs (chat.stream is
+//! BotArk-documented, unmeasured here) and guessing params at a real
+//! account is worse than the working composer path. Read failures
+//! surface as errors — no DOM fallback for reads (April: one scheme
+//! to the extreme). Remaining page/muse/*.js are write/menu scripts.
+use crate::adapter::{download_via_page, AdapterContext, Base, Caps, SiteAdapter};
 use crate::browse::{ref_of, ref_of_re, tab_hung};
-use crate::browse::wait_composer;
 use crate::types::*;
 use crate::adapter::Probe;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use regex::Regex;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 const HOME: &str = "https://muse.ai/";
-const PROBE: &str = "document.readyState + '|' + !!document.querySelector('[role=\"textbox\"], textarea, [contenteditable=\"true\"]')";
 
 pub struct MuseAdapter {
     pruned: std::sync::atomic::AtomicBool,
@@ -22,68 +28,14 @@ pub struct MuseAdapter {
     thread_urls: Mutex<HashMap<String, String>>,
     ordinals: Mutex<HashMap<String, (String, usize)>>,
     baseline: Mutex<String>,
-    /// Head message ids (hash_id form) where load_older already proved there is no older history,
-    /// so read_transcript's estimate does not resurrect "load more" for that thread. Capped, oldest dropped.
-    older_exhausted: Mutex<Vec<String>>,
-}
-
-#[derive(Deserialize, Default)]
-struct ListRows {
-    #[serde(default)] url: String,
-    #[serde(default)] rows: Vec<Row>,
-    #[serde(default)] empty: bool,
-    #[serde(default)] filtered: bool,
-}
-#[derive(Deserialize, Default)]
-struct Row {
-    #[serde(default)] title: String,
-    #[serde(default)] active: bool,
-    #[serde(default)] href: String,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct ActivityRaw {
-    text: String,
-    busy: bool,
-    blocked: String,
-    awaiting: String,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct StateRaw {
-    url: String,
-    len: usize,
-    #[serde(rename = "sawUser")] saw_user: bool,
-    #[serde(rename = "after")] after: String,
-    stop: bool,
-    typing: bool,
-    statuses: Vec<String>,
-    approval: Option<Value>,
-    #[serde(default)] sig: String,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct RawMsg {
-    role: String,
-    text: String,
-    #[serde(default)]
-    mid: String,
-    html: String,
-    time: String,
-    attachments: Vec<Value>,
-    approval: Option<Value>,
-    #[serde(default)] kind: String,
-    #[serde(default)] title: String,
-    #[serde(default)] reactions: Vec<String>,
-    #[serde(default, rename = "replyTo")] reply_to: Option<String>,
+    /// chat.history limit; load_older raises it (no cursor observed yet).
+    history_limit: Mutex<usize>,
+    last_history_count: Mutex<usize>,
 }
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), thread_urls: Mutex::new(HashMap::new()), ordinals: Mutex::new(HashMap::new()), baseline: Mutex::new(String::new()), older_exhausted: Mutex::new(Vec::new()) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), thread_urls: Mutex::new(HashMap::new()), ordinals: Mutex::new(HashMap::new()), baseline: Mutex::new(String::new()), history_limit: Mutex::new(200), last_history_count: Mutex::new(0) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
@@ -92,6 +44,72 @@ impl MuseAdapter {
         crate::browse::TabOpts { id: self.ctx.tab_id.clone(), url: HOME.into(), browser: self.ctx.browser.clone(), keep_visible: true, keep_open: true, group: Some(self.ctx.group.clone()) }
     }
     fn choices(&self) -> Result<Arc<String>> { self.base().page_raw("_shared/_choices") }
+
+    /// One borrowed-connection op through page/muse/api.js.
+    async fn api(&self, req: Value) -> Result<Value> {
+        let js = self.base().page("api", &[("req", req.to_string())])?;
+        let raw = self.ctx.browse.eval_long(&self.ctx.tab_id, &js).await?;
+        let v: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
+        if let Some(e) = v.get("error").and_then(|e| e.as_str()) { bail!("{e}"); }
+        if v.is_null() { bail!("muse api: empty response"); }
+        Ok(v)
+    }
+    async fn api_quick(&self, req: Value) -> Result<Value> {
+        let js = self.base().page("api", &[("req", req.to_string())])?;
+        let raw = self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?;
+        let v: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
+        if let Some(e) = v.get("error").and_then(|e| e.as_str()) { bail!("{e}"); }
+        if v.is_null() { bail!("muse api: empty response"); }
+        Ok(v)
+    }
+    fn activity_from(v: &Value) -> Activity {
+        Activity {
+            text: v["text"].as_str().unwrap_or("").to_string(),
+            busy: v["busy"].as_bool().unwrap_or(false),
+            blocked: None,
+            awaiting: match v["awaiting"].as_str() {
+                Some(a @ ("choice" | "approval")) => Some(a.to_string()),
+                _ => None,
+            },
+        }
+    }
+    /// Session id chat.history should address: thread id from the page
+    /// URL, None for Main (the page's own main call omits session_id).
+    async fn history_session_id(&self) -> Option<String> {
+        url_identity(&self.base().url().await.unwrap_or_default())
+    }
+    async fn history_messages(&self) -> Result<(Vec<TranscriptMessage>, bool)> {
+        let mut req = json!({"op": "history", "limit": *self.history_limit.lock()});
+        if let Some(id) = self.history_session_id().await { req["sessionId"] = json!(id); }
+        let v = self.api(req).await?;
+        let msgs: Vec<TranscriptMessage> = v["messages"].as_array().cloned().unwrap_or_default().into_iter().map(|m| {
+            let ts = m["ts"].as_i64().filter(|t| *t > 0);
+            let (date, time) = match ts {
+                Some(t) => {
+                    let dt = chrono::TimeZone::timestamp_millis_opt(&chrono::Local, t).unwrap();
+                    (fmt_date(dt), fmt_clock(dt))
+                }
+                None => (String::new(), String::new()),
+            };
+            let attachments = m["attachments"].as_array().cloned().unwrap_or_default().into_iter()
+                .filter_map(|a| serde_json::from_value::<Attachment>(a).ok()).collect::<Vec<_>>();
+            let text = direct_links(m["text"].as_str().unwrap_or(""));
+            let mid = m["id"].as_str().unwrap_or("");
+            let id = if mid.is_empty() {
+                hash_id(&format!("{}|{}|{}", m["role"].as_str().unwrap_or(""), text, attachments.len()))
+            } else { hash_id(mid) };
+            TranscriptMessage {
+                id,
+                role: m["role"].as_str().unwrap_or("assistant").to_string(),
+                text, html: String::new(), time, date, ts, attachments,
+                approval: None,
+                kind: clean_kind(m["kind"].as_str().unwrap_or("")),
+                title: String::new(), reactions: Vec::new(), reply_to: None,
+            }
+        }).collect();
+        *self.last_history_count.lock() = msgs.len();
+        Ok((msgs, v["hasMore"].as_bool().unwrap_or(false)))
+    }
 
     async fn wait_composer(&self) -> Result<()> {
         // Eval poll instead of a full snapshot every 250 ms (the accessibility tree is the expensive call).
@@ -108,14 +126,14 @@ impl MuseAdapter {
     }
 
     async fn current_thread_name(&self) -> Result<Option<String>> {
-        // Hot path (status poll + open verify): eval only, never snapshot.
-        // The old snapshot fallback (30 s budget) ran on every poll while
-        // the sidebar was collapsed, occupied the extension site queue
-        // long after the hub gave up, and stalled switches 20-25 s.
-        let js = r#"(() => { const r = document.querySelector('[data-testid="hatch-thread-row"][aria-current="page"], [data-testid="hatch-thread-row"][current="page"], [data-testid="hatch-thread-row"][aria-selected="true"]'); if (r) { const t = r.querySelector('[title]'); const a = t ? (t.getAttribute('title') || '').trim() : ''; const v = a || (r.textContent || '').replace(/\s+/g, ' ').trim(); if (v) return v; } const h = document.querySelector('h1, h2'); return h ? (h.textContent || '').trim() : ''; })()"#;
-        let row = self.ctx.browse.eval_quick(&self.ctx.tab_id, js).await.unwrap_or(Value::Null);
-        let row = row.as_str().unwrap_or("").trim().to_string();
-        Ok(if row.is_empty() { None } else { Some(row) })
+        // Identity from URL, name from sessions.list (id -> title).
+        let url = self.base().url().await.unwrap_or_default();
+        let Some(id) = url_identity(&url) else { return Ok(None) };
+        let v = self.api_quick(json!({"op": "probe"})).await?;
+        let title = v["titles"][&id].as_str().unwrap_or("").trim().to_string();
+        if !title.is_empty() { return Ok(Some(title)); }
+        let tasks = self.list_tasks().await?;
+        Ok(tasks.into_iter().find(|t| t.id == id).map(|t| t.name))
     }
 
     async fn last_user_id(&self) -> String {
@@ -295,65 +313,6 @@ impl MuseAdapter {
         Ok(())
     }
 
-    async fn read_state_js(&self, user_text: &str) -> Result<StateRaw> {
-        let choices = self.choices()?;
-        let base = self.baseline.lock().clone();
-        let js = format!(
-            r#"(() => {{
-      {CHOICES}
-      const kids = messageRows();
-      // Incremental: textOf() walks every text node of a row, so only materialize rows we actually inspect —
-      // user rows scanning backwards from the tail (stopping at the match) plus the reply rows after it.
-      // A long transcript used to pay a full text extraction of every message on every tracker poll.
-      const parts = new Array(kids.length);
-      const part = (i) => {{ if (parts[i] === undefined) {{ const k = kids[i]; const t = textOf(k); const cards = k.getAttribute('data-message-role') === 'user' ? [...k.querySelectorAll('button[aria-label][class*="hatch-chat-groupable-bubble"]')] : []; const labels = cards.map((x) => x.getAttribute('aria-label') || '').filter(Boolean).join(' '); parts[i] = labels ? t + ' ' + labels : t; }} return parts[i]; }};
-      const tokens = {USER}.replace(/\s+/g, ' ').trim().split(' ');
-      const isUser = (k) => k.getAttribute('data-message-role') === 'user' || /(^|\s)You:/.test(k.textContent || '');
-      let start = 0;
-      const base = {BASE};
-      if (base) {{ const bi = kids.findIndex((k) => k.getAttribute('data-message-id') === base); start = bi >= 0 ? bi + 1 : 0; }}
-      let sawUser = false;
-      let after = '';
-      // len = matched user row + reply segment only (was: whole transcript). wait_reply only compares it for
-      // stability across polls, and the tail segment is exactly what grows while the reply streams.
-      let len = 0;
-      for (let i = kids.length - 1; i >= start; i--) {{
-        if (!isUser(kids[i])) continue;
-        let pos = 0;
-        let end = tokens.every((t) => !t) ? 0 : -1;
-        for (const tk of tokens) {{
-          if (!tk) continue;
-          const at = part(i).indexOf(tk, pos);
-          if (at < 0) {{ end = -1; break; }}
-          pos = at + tk.length;
-          end = pos;
-        }}
-        if (end < 0) continue;
-        sawUser = true;
-        const rest = [];
-        len = part(i).length;
-        for (let j = i + 1; j < kids.length && !isUser(kids[j]); j++) {{ rest.push(part(j)); len += part(j).length; }}
-        after = rest.filter((x) => x && x.trim()).join(' ');
-        break;
-      }}
-      // Same value signature() returns, computed here so send confirmation needs one eval, not two.
-      const sig = (() => {{ if (!document.querySelector('[role=log]')) return ''; const h = (str) => {{ let x = 2166136261; for (let i = 0; i < str.length; i++) {{ x ^= str.charCodeAt(i); x = Math.imul(x, 16777619) >>> 0; }} return x.toString(36); }}; const tail = kids.slice(-3).map((r) => (r.textContent || '').replace(/\s+/g, ' ').trim()).join(String.fromCharCode(1)); const last = kids[kids.length - 1]; return kids.length + '|' + h(tail) + '|' + (last ? (last.getAttribute('data-message-id') || '') : ''); }})();
-      const stop = [...document.querySelectorAll('button')].some(b => /^(stop|cancel|stop generating|stop response|stop streaming)\b/i.test((b.getAttribute('aria-label') || b.textContent || '').trim()));
-      const typing = !!document.querySelector('[data-testid="hatch-chat-typing-indicator"]');
-      const stEls = [...document.querySelectorAll('[role=status]')].filter((s) => s.getAttribute('data-hatch-connection-status-announcer') !== 'true');
-      const statuses = stEls.map(s => (s.textContent || '').trim()).filter(t => t && !/^loading (side chats|options|attachment|formatted message)/i.test(t));
-      const loadingOptions = stEls.some((s) => /^loading options/i.test((s.textContent || '').trim()));
-      const approval = stop || typing || loadingOptions ? null : openChoice();
-      return JSON.stringify({{ url: location.href, len, sawUser, after, stop, typing, statuses, approval, sig }});
-    }})()"#,
-            CHOICES = choices,
-            USER = json!(user_text),
-            BASE = json!(base),
-        );
-        let raw = self.ctx.browse.eval(&self.ctx.tab_id, &js).await?;
-        let s = raw.as_str().map(|s| s.to_string()).unwrap_or_else(|| raw.to_string());
-        Ok(serde_json::from_str(&s)?)
-    }
 }
 
 #[async_trait]
@@ -364,60 +323,40 @@ impl SiteAdapter for MuseAdapter {
 
     async fn ensure_ready(&self) -> Result<()> {
         let opts = self.tab_opts();
-        // One tab per (browser, site): the first ensure_tab of this process also closes the leftovers this hub no
-        // longer addresses (old ids from a config change, a browser restart, a 0x0 reopen). User tabs are untouched.
         if !self.pruned.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let n = self.ctx.browse.prune_duplicates(&self.ctx.tab_id, self.ctx.browser.as_deref(), "muse.ai", &self.ctx.group).await.unwrap_or(0);
             if n > 0 { (self.ctx.log)(format!("{}: closed {n} duplicate tab(s) in {}", self.ctx.site, self.ctx.browser.as_deref().unwrap_or("the browser"))); }
         }
-        // Wake probe: a tab used before but now unresponsive (discarded/frozen by the browser, renderer hung)
-        // would otherwise burn the whole 45 s + reload + 30 s chain below. One 8 s ping up front; on failure
-        // reopen the tab immediately and go straight to the shorter composer wait. A never-used tab skips the
-        // probe (ensure_tab creates it fresh).
-        let mut reopened = false;
-        // Skip the wake ping when the tab answered seconds ago (the common
-        // chat-switch case: pre-read probe just succeeded on this tab).
         if self.ctx.browse.last_call(&self.ctx.tab_id).is_some() && !self.ctx.browse.recently_ok(&self.ctx.tab_id, 20) {
             if let Err(e) = self.ctx.browse.ping(&self.ctx.tab_id).await {
-                // not_connected/not_claimed is driver state, not a hung tab:
-                // reopening would churn tabs and mask the cause. Only a
-                // genuinely hung page reopens.
                 if crate::browse::wake_probe_should_reopen(&e) {
                     (self.ctx.log)(format!("{}: wake probe failed ({e}), reopening tab", self.ctx.site));
                     self.ctx.browse.reopen(opts.clone()).await?;
-                    reopened = true;
                 }
             }
         }
         self.ctx.browse.ensure_tab(opts.clone()).await?;
-        if !self.ctx.browse.recently_ok(&self.ctx.tab_id, 20) { Self::require_layout(&self, &self.ctx, opts.clone()).await?; }
-        if !wait_composer(&self.ctx.browse, &self.ctx.tab_id, PROBE, if reopened { 30_000 } else { 45_000 }).await {
-            // A thread that is archived (or otherwise read-only) renders without a composer, and a reload cannot
-            // fix that: go back to Main chat so the next action has a usable page.
-            if self.base().url().await?.contains("/thread/") {
-                self.ctx.browse.navigate(&self.ctx.tab_id, HOME).await?;
-                self.wait_composer().await?;
-                return Ok(());
-            }
-            let r: Result<()> = async {
-                self.ctx.browse.reload(&self.ctx.tab_id).await?;
-                if !wait_composer(&self.ctx.browse, &self.ctx.tab_id, PROBE, 30_000).await { bail!("muse: composer not found after reload"); }
-                Ok(())
-            }.await;
-            if let Err(e) = r {
-                if !tab_hung(&e) { return Err(e); }
-                self.ctx.browse.reopen(opts).await?;
-                wait_composer(&self.ctx.browse, &self.ctx.tab_id, PROBE, 30_000).await;
+        // Readiness = gateway snapshot reachable (borrowed connection),
+        // not composer DOM. Composer waits live in the write paths.
+        let ready = self.base().wait_for(|| async {
+            Ok(self.api_quick(json!({"op": "ping"})).await.is_ok())
+        }, 20_000, true).await?;
+        if !ready {
+            // One reload, then surface the ping error verbatim.
+            self.ctx.browse.reload(&self.ctx.tab_id).await?;
+            let ready = self.base().wait_for(|| async {
+                Ok(self.api_quick(json!({"op": "ping"})).await.is_ok())
+            }, 20_000, true).await?;
+            if !ready {
+                self.api(json!({"op": "ping"})).await?;
             }
         }
         Ok(())
     }
 
     async fn activity(&self) -> Result<Activity> {
-        let js = self.base().page("activity", &[("CHOICES", (*self.choices()?).clone())])?;
-        let raw = self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?;
-        let a: ActivityRaw = serde_json::from_value(raw)?;
-        Ok(Activity { text: a.text, busy: a.busy, blocked: if a.blocked.is_empty() { None } else { Some(a.blocked) }, awaiting: if a.awaiting == "choice" || a.awaiting == "approval" { Some(a.awaiting) } else { None } })
+        let v = self.api_quick(json!({"op": "activity"})).await?;
+        Ok(Self::activity_from(&v))
     }
 
     async fn recover(&self) -> Result<()> {
@@ -441,84 +380,23 @@ impl SiteAdapter for MuseAdapter {
     }
 
     async fn list_tasks(&self) -> Result<Vec<Task>> {
-        // Listing also works on a read-only thread. Its missing composer must not trigger a reload or navigation.
+        // Borrowed connection: sessions.list carries real ids, so the
+        // sidebar-row scraping (collapsed panel, duplicate names,
+        // ordinal labels) is gone. Main stays synthetic-first.
         self.ctx.browse.ensure_tab(self.tab_opts()).await?;
-        let js = self.base().page("list_tasks", &[])?;
-        let read_rows = |raw: Value| -> Result<ListRows> {
-            Ok(serde_json::from_value(raw.clone()).or_else(|_| serde_json::from_str(raw.as_str().unwrap_or("{}")))?)
-        };
-        let mut d = read_rows(self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?)?;
-        if d.rows.is_empty() && !d.empty {
-            // No rows readable (collapsed sidebar / panel not rendered):
-            // only then pay panel_outline's snapshot + expand dance. The
-            // old order snapshotted on every list, stalling switches that
-            // refreshed the list behind a 20-25 s accessibility read.
-            self.panel_outline().await?;
-            d = read_rows(self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?)?;
-        }
-        if d.filtered { bail!("Muse 侧栏正在搜索，请清空站点的搜索框后刷新"); }
-        if !d.empty && !d.rows.iter().any(|r| !r.title.is_empty() && r.title != "Main chat") { bail!("Muse 侧栏尚未加载完成，请稍后刷新"); }
-        let names: Vec<String> = d.rows.iter().map(|r| r.title.clone()).collect();
+        let v = self.api(json!({"op": "list"})).await?;
         let mut tasks = vec![Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) }];
-        // Two side chats may share a name: later rows get an ordinal label ("Name #N"), never the row's time caption.
-        let mut ordinals = HashMap::new();
-        let mut used = std::collections::HashSet::new();
-        let literal: std::collections::HashSet<&String> = names.iter().filter(|n| !n.is_empty() && n.as_str() != "Main chat").collect();
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        let mut entries: Vec<(String, usize, Task)> = Vec::new();
-        for (row_i, n) in names.iter().enumerate() {
-            if n.is_empty() || n == "Main chat" { continue; }
-            let idx = *seen.entry(n.clone()).or_insert(0);
-            seen.insert(n.clone(), idx + 1);
-            let (mut name, mut ordinal) = (n.clone(), false);
-            if idx > 0 {
-                let mut k = idx + 1;
-                while used.contains(&format!("{n} #{k}")) || literal.contains(&format!("{n} #{k}")) { k += 1; }
-                name = format!("{n} #{k}");
-                ordinal = true;
-            }
-            if used.contains(&name) { continue; }
-            used.insert(name.clone());
-            if ordinal { ordinals.insert(name.clone(), (n.clone(), idx)); }
-            // Row href (same DOM as the list) wins: open then navigates by
-            // identity and never needs the panel re-expanded. Fall back to
-            // previously verified thread_urls only when the row has no link.
-            let mut href = d.rows.get(row_i).map(|r| r.href.clone()).filter(|h| url_identity(h).is_some());
-            // The active row IS the page's current thread: bind its URL so
-            // the list (and console focus sync) learns this chat's id even
-            // when rows expose no href/attribute identity at all.
-            if href.is_none() && d.rows.get(row_i).is_some_and(|r| r.active) && url_identity(&d.url).is_some() {
-                href = Some(d.url.clone());
-            }
-            if let Some(h) = &href { self.thread_urls.lock().insert(name.clone(), h.clone()); }
-            // (one lock acquisition: parking_lot mutexes are not re-entrant)
-            let url = href.or_else(|| { let tu = self.thread_urls.lock(); tu.get(&name).cloned().or_else(|| if idx == 0 { tu.get(n).cloned() } else { None }) });
-            let id = url.as_deref().and_then(url_identity).unwrap_or_else(|| name.clone());
-            let t = Task { id, name: name.clone(), kind: TaskKind::Side, url };
-            tasks.push(t.clone());
-            entries.push((n.clone(), idx, t));
-        }
-        *self.ordinals.lock() = ordinals;
-        // Reconcile duplicate names with the URL of the row the page marks as active.
-        let mut groups: HashMap<String, Vec<(String, usize, Task)>> = HashMap::new();
-        for e in entries { groups.entry(e.0.clone()).or_default().push(e); }
-        for (base, mut group) in groups {
-            if group.len() < 2 { continue; }
-            let mut pool: Vec<String> = Vec::new();
-            for (_, _, t) in &group { if let Some(u) = self.thread_urls.lock().get(&t.name) { if !pool.contains(&u) { pool.push(u.clone()); } } }
-            let active_idx = d.rows.iter().filter(|r| r.title == base).position(|r| r.active);
-            let Some(ai) = active_idx else { continue };
-            if !d.url.contains("/thread/") { continue; }
-            let Some(pos) = group.iter().position(|e| e.1 == ai) else { continue };
-            group[pos].2.url = Some(d.url.clone());
-            // The other duplicates' URLs are NOT guessed from the pool: an
-            // arbitrary assignment is exactly how A ends up carrying B's URL.
-            // They open by ordinal row click, which verifies the landing.
-            let _ = pool;
-            for i in 0..group.len() { if i != pos { group[i].2.url = None; } }
-            for (_, _, t) in &group { self.thread_urls.lock().remove(&t.name); }
-            for (_, _, t) in &group { if let Some(u) = &t.url { self.thread_urls.lock().insert(t.name.clone(), u.clone()); } }
-            for t in tasks.iter_mut() { if let Some(g) = group.iter().find(|(_, _, gt)| gt.name == t.name) { t.url = g.2.url.clone(); } }
+        let mut seen = std::collections::HashSet::new();
+        for sess in v["sessions"].as_array().cloned().unwrap_or_default() {
+            let Some(id) = sess["id"].as_str().filter(|i| !i.is_empty()) else { continue };
+            if sess["archived"].as_bool() == Some(true) { continue; }
+            let title = sess["title"].as_str().unwrap_or("").trim().to_string();
+            if title == "Main chat" { continue; }
+            if !seen.insert(id.to_string()) { continue; }
+            let url = format!("https://muse.ai/thread/{id}");
+            let name = if title.is_empty() { id.to_string() } else { title };
+            self.thread_urls.lock().insert(name.clone(), url.clone());
+            tasks.push(Task { id: id.to_string(), name, kind: TaskKind::Side, url: Some(url) });
         }
         Ok(tasks)
     }
@@ -696,88 +574,70 @@ impl SiteAdapter for MuseAdapter {
     }
 
     async fn read_state(&self, user_text: &str) -> Result<PageState> {
-        let r = self.read_state_js(user_text).await?;
-        let approval = r.approval.and_then(|v| serde_json::from_value::<ApprovalRequest>(v).ok()).filter(|a| !a.message_id.is_empty());
+        let (msgs, _) = self.history_messages().await?;
+        let needle = user_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut saw_user = false;
+        let mut after = String::new();
+        let mut len = 0usize;
+        for (i, m) in msgs.iter().enumerate() {
+            if m.role == "user" && !needle.is_empty()
+                && m.text.split_whitespace().collect::<Vec<_>>().join(" ").contains(&needle) {
+                saw_user = true;
+                let rest: Vec<&str> = msgs[i + 1..].iter().take_while(|r| r.role != "user").map(|r| r.text.as_str()).collect();
+                len = m.text.len() + rest.iter().map(|t| t.len()).sum::<usize>();
+                after = rest.join(" ");
+            }
+        }
+        let act = self.activity().await.unwrap_or_default();
+        let sig = msgs.last().map(|m| format!("{}|{}|{}", msgs.len(), m.id, m.text.len())).unwrap_or_default();
         Ok(PageState {
-            url: r.url,
-            saw_user: r.saw_user,
-            after_user: direct_links(r.after.split_whitespace().collect::<Vec<_>>().join(" ").trim()),
-            len: r.len + usize::from(r.stop) + r.statuses.len(),
-            busy: r.stop || r.typing || !r.statuses.is_empty(),
-            approval,
-            sig: r.sig,
+            url: self.base().url().await.unwrap_or_default(),
+            saw_user,
+            after_user: direct_links(after.trim()),
+            len,
+            busy: act.busy,
+            approval: None,
+            sig,
         })
     }
 
-    /// One eval instead of five (url, thread name, activity, signature — see page/muse/probe.js).
+    /// Borrowed-connection probe: URL identity + store activity + sig.
     async fn probe(&self) -> Result<Probe> {
-        let js = self.base().page("probe", &[("CHOICES", (*self.choices()?).clone())])?;
-        let raw = self.ctx.browse.eval_quick(&self.ctx.tab_id, &js).await?;
-        let parsed: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
-        let url = parsed["url"].as_str().unwrap_or("").to_string();
-        let a: ActivityRaw = serde_json::from_value(parsed["activity"].clone())?;
-        let task = if url.contains("/thread/") {
-            let name = parsed["thread"].as_str().unwrap_or("").trim().to_string();
-            // No reverse-map fallback: a stale thread_urls entry would label
-            // B's page as A. Empty name = unknown; identity decides.
-            if !name.is_empty() { self.thread_urls.lock().insert(name.clone(), url.clone()); }
-            let name = if name.is_empty() { url.clone() } else { name };
-            let id = url_identity(&url).unwrap_or_else(|| name.clone());
+        let v = self.api_quick(json!({"op": "probe"})).await?;
+        let url = v["url"].as_str().unwrap_or("").to_string();
+        let task = if let Some(id) = url_identity(&url) {
+            let title = v["titles"][&id].as_str().unwrap_or("").trim().to_string();
+            let name = if title.is_empty() { url.clone() } else { title };
+            if name != url { self.thread_urls.lock().insert(name.clone(), url.clone()); }
             Some(Task { id, name, kind: TaskKind::Side, url: Some(url) })
-        } else if url == HOME { Some(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) }) } else { None };
-        Ok(Probe { task, activity: Activity { text: a.text, busy: a.busy, blocked: if a.blocked.is_empty() { None } else { Some(a.blocked) }, awaiting: if a.awaiting == "choice" || a.awaiting == "approval" { Some(a.awaiting) } else { None } }, signature: parsed["sig"].as_str().unwrap_or("").to_string() })
+        } else if crate::util::url_host(&url).as_deref() == Some("muse.ai") {
+            Some(Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) })
+        } else { None };
+        Ok(Probe {
+            task,
+            activity: Self::activity_from(&v["activity"]),
+            signature: v["sig"].as_str().unwrap_or("").to_string(),
+        })
     }
 
     async fn signature(&self) -> Result<String> {
-        Ok(self.ctx.browse.eval(&self.ctx.tab_id, r#"(() => { const log = document.querySelector('[role=log]'); if (!log) return ''; const all = [...log.children]; const hasRoles = all.some((k) => k.getAttribute('data-message-role') === 'user' || k.getAttribute('data-message-role') === 'assistant'); const rows = all.filter((k) => { if (/text-center/.test(k.className || '')) return false; const tid = k.getAttribute('data-testid') || ''; if (tid === 'hatch-chat-typing-indicator' || tid === 'chat-pagination-spinner-slot') return false; const r = k.getAttribute('data-message-role'); return hasRoles ? (r === 'user' || r === 'assistant') : true; }); const h = (str) => { let x = 2166136261; for (let i = 0; i < str.length; i++) { x ^= str.charCodeAt(i); x = Math.imul(x, 16777619) >>> 0; } return x.toString(36); }; const tail = rows.slice(-3).map((r) => (r.textContent || '').replace(/\s+/g, ' ').trim()).join(String.fromCharCode(1)); const last = rows[rows.length - 1]; return rows.length + '|' + h(tail) + '|' + (last ? (last.getAttribute('data-message-id') || '') : ''); })()"#).await.map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_default())
+        let v = self.api_quick(json!({"op": "probe"})).await?;
+        Ok(v["sig"].as_str().unwrap_or("").to_string())
     }
 
     async fn read_transcript(&self) -> Result<Transcript> {
-        let js = self.base().page("read_transcript", &[("CHOICES", (*self.choices()?).clone()), ("RICH", (*self.base().page_raw("_shared/_rich")?).clone())])?;
-        let raw = self.ctx.browse.eval(&self.ctx.tab_id, &js).await?;
-        let parsed: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
-        let msgs: Vec<RawMsg> = parsed.get("messages").cloned().map(|m| serde_json::from_value(m).unwrap_or_default()).unwrap_or_default();
-        let messages = msgs.into_iter().map(|m| {
-            let attachments = m.attachments.iter().map(|a| {
-                let mut at: Attachment = serde_json::from_value(a.clone()).unwrap_or(Attachment { name: String::new(), kind: "file".into(), href: None, thumb: None });
-                at.name = direct_links(&at.name);
-                at.href = at.href.map(|h| direct_links(&h));
-                at
-            }).collect::<Vec<_>>();
-            let text = direct_links(&m.text);
-            let html = direct_links(&m.html);
-            let (date, time, ts) = parse_display_time(&m.time);
-            // muse's data-message-id when the page gave one (stable across re-reads, hubs and renderings); the
-            // content hash only for layouts without it.
-            let id = if m.mid.is_empty() { hash_id(&format!("{}|{}|{}|{}|{}", m.role, date, time, text, attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(","))) } else { hash_id(&m.mid) };
-            let approval = m.approval.and_then(|v| serde_json::from_value::<ApprovalRequest>(v).ok());
-            let kind = clean_kind(&m.kind);
-            let title = if kind.is_empty() { String::new() } else { direct_links(m.title.trim()) };
-            TranscriptMessage { id, role: m.role, text, html, time, date, ts, attachments, approval, kind, title, reactions: clean_reactions(m.reactions), reply_to: clean_reply_to(m.reply_to) }
-        }).collect::<Vec<_>>();
-        // Estimate, not a constant: row count + scroller geometry from the page script, unless load_older
-        // already proved this head row has nothing older behind it.
-        let metric = |k: &str| parsed.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let exhausted = messages.first().map(|m| self.older_exhausted.lock().contains(&m.id)).unwrap_or(false);
-        let has_more_older = !exhausted && estimate_has_more_older(messages.len(), metric("scrollTop"), metric("scrollHeight"), metric("clientHeight"));
-        Ok(Transcript { messages, has_more_older })
+        let (messages, has_more) = self.history_messages().await?;
+        // chat.history limit is the only paging knob observed so far;
+        // a full page back means older may exist.
+        let full = messages.len() >= *self.history_limit.lock();
+        Ok(Transcript { messages, has_more_older: has_more || full })
     }
 
     async fn load_older(&self) -> Result<bool> {
-        let before = self.signature().await.unwrap_or_default();
-        // Head row's native id, to remember exhaustion against (read_transcript compares hash_id of it).
-        let head = self.ctx.browse.eval(&self.ctx.tab_id, r#"(() => { const log = document.querySelector('[role=log]'); if (!log) return ''; const r = [...log.children].find((k) => k.getAttribute('data-message-role') === 'user' || k.getAttribute('data-message-role') === 'assistant'); return r ? (r.getAttribute('data-message-id') || '') : ''; })()"#).await.map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_default();
-        self.ctx.browse.eval(&self.ctx.tab_id, r#"(() => { const log = document.querySelector('[role=log]'); if (!log) return 'none'; let s = log; while (s && s !== document.body) { const oy = getComputedStyle(s).overflowY; if ((oy === 'auto' || oy === 'scroll') && s.scrollHeight > s.clientHeight) break; s = s.parentElement; } s = s && s !== document.body ? s : log; s.scrollTop = 0; s.dispatchEvent(new Event('scroll', { bubbles: true })); return 'ok'; })()"#).await?;
-        // Poll (250 ms, cap 2.5 s) for the row set to change instead of always sleeping the full 2.5 s;
-        // no change by the cap = no older history (or it loads slower than the cap, same as before).
-        let changed = self.base().wait_for(|| async { Ok(self.signature().await.unwrap_or_default() != before) }, 2_500, true).await.unwrap_or(false);
-        if !changed && !head.is_empty() {
-            let mut ex = self.older_exhausted.lock();
-            let hid = hash_id(&head);
-            if !ex.contains(&hid) { ex.push(hid); }
-            while ex.len() > 32 { ex.remove(0); }
-        }
-        Ok(changed)
+        let before = *self.last_history_count.lock();
+        *self.history_limit.lock() = (*self.history_limit.lock() * 2).min(2000);
+        let (msgs, _) = self.history_messages().await?;
+        Ok(msgs.len() > before)
     }
 
     async fn shows_task(&self, task: &Task) -> Result<bool> {
@@ -875,9 +735,9 @@ impl SiteAdapter for MuseAdapter {
         bail!("muse: 点了「{label}」但页面没有反应（输入框：{}）", if filled.is_empty() { "空".to_string() } else { format!("「{}」未发出", &filled[..filled.char_indices().nth(40).map(|(i, _)| i).unwrap_or(filled.len())]) })
     }
 
-    async fn last_messages(&self, n: usize) -> Result<Vec<String>> {
-        let tail = self.ctx.browse.eval(&self.ctx.tab_id, &format!(r#"(() => {{ const l = document.querySelector('[role=log]'); return (l ? l.textContent : '').replace(/\s+/g, ' ').slice(-{}); }})()"#, n * 400)).await?;
-        Ok(vec![direct_links(&clean_text(tail.as_str().unwrap_or("")))])
+    async fn last_messages(&self, _n: usize) -> Result<Vec<String>> {
+        let tx = self.read_transcript().await?;
+        Ok(vec![tx.messages.iter().rev().take(3).map(|m| m.text.clone()).collect::<Vec<_>>().join("\n")])
     }
 
     fn caps(&self) -> Caps { Caps { create: true, stop: true, rename: true, archive: true, unarchive: true, del: true } }
