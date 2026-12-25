@@ -152,14 +152,7 @@ async fn run() -> Result<()> {
         (log)(format!("driver: extension（/api/ext，期望 Origin chrome-extension://{}）", ext::EXPECTED_EXT_ID));
     }
     let browse = Arc::new(browse);
-    {
-        // Prunes deferred while a browser was offline补跑 when it registers.
-        let b = browse.clone();
-        *ext.on_register.lock() = Some(Arc::new(move |browser: String| {
-            let b = b.clone();
-            tokio::spawn(async move { b.run_deferred_prunes(&browser).await; });
-        }));
-    }
+    // (ext.on_register / on_page_event / on_page_navigated are wired below, once `sessions` exists.)
 
     // Adapters: one per `tabs` entry in config.yaml (hark, muse, site@browser …).
     // Adapter diagnostics go to the hub log AND the console's log pane (they used to be file-only, which made a
@@ -220,6 +213,23 @@ async fn run() -> Result<()> {
         });
     }
     let sessions = session::Sessions::with_prevent_sleep(hub.clone(), cfg.prevent_sleep.unwrap_or(true));
+    // Extension → hub hooks (issue #13 #3/#4/#7). Page events are consumed HERE once (snapshot
+    // invalidation) and only forwarded to the consoles afterwards, so MCP/HTTP callers see fresh
+    // state with no SSE client connected. A node re-registering lifts its offline back-off at once.
+    {
+        let (b, s, ext2, hub2) = (browse.clone(), sessions.clone(), ext.clone(), hub.clone());
+        *ext.on_register.lock() = Some(Arc::new(move |browser: String| {
+            // Prunes deferred while a browser was offline 补跑 when it registers.
+            let b = b.clone();
+            let browser2 = browser.clone();
+            tokio::spawn(async move { b.run_deferred_prunes(&browser2).await; });
+            let sites = ext2.sites().into_iter().filter(|sb| sb.browser == browser).map(|sb| sb.site);
+            s.node_back_online(sites);
+        }));
+        let s2 = sessions.clone();
+        *ext.on_page_event.lock() = Some(Arc::new(move |site: &str, _kind: &str| s2.invalidate_activity(site)));
+        *ext.on_page_navigated.lock() = Some(Arc::new(move |site: &str, url: &str| { if let Ok(a) = hub2.adapter(site) { a.note_page_navigated(url); } }));
+    }
     // Heartbeat: every N minutes probe each site and reopen a hung tab (src/index.ts heartbeat).
     {
         let hub = hub.clone(); let bus = bus.clone(); let minutes = cfg.heartbeat_minutes.unwrap_or(10).max(1);

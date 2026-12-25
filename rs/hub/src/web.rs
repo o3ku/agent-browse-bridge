@@ -860,6 +860,9 @@ async fn status(deps: Arc<WebDeps>) -> Value {
     let current: Value = serde_json::to_value(&current).unwrap_or_else(|_| json!({}));
     let auth_required: Value = serde_json::to_value(deps.hub.auth_required()).unwrap_or_else(|_| json!({}));
     let last_ping: Value = serde_json::to_value(deps.hub.last_ping()).unwrap_or_else(|_| json!({}));
+    // Issue #13 #3: when each site's activity / page-current snapshot was last fetched (epoch ms), so
+    // the console can show "last valid update" next to a slow node's stale value instead of guessing.
+    let (activity_at, current_at) = deps.sessions.snapshot_times();
     let tabs = relay.get("tabList").cloned().filter(|t| t.is_array())
         .or_else(|| relay.get("tabs").cloned().filter(|t| t.is_array()))
         .unwrap_or_else(|| json!([]));
@@ -877,6 +880,8 @@ async fn status(deps: Arc<WebDeps>) -> Value {
         "activity": activity,
         "authRequired": auth_required,
         "lastPing": last_ping,
+        "activityAt": activity_at,
+        "currentAt": current_at,
         "heartbeatSeconds": deps.cfg.heartbeat_seconds.unwrap_or(60),
         "blocked": blocked,
         "caps": caps,
@@ -905,9 +910,9 @@ fn sse(deps: Arc<WebDeps>) -> Response<Boxed> {
         loop {
             tokio::select! {
                 Ok((kind, e)) = sub.recv() => {
-                    // Page moved: status caches must not keep showing the old
-                    // current task/activity when the console re-reads status.
-                    if kind == "page" { if let Some(site) = e.get("site").and_then(|x| x.as_str()) { deps.sessions.invalidate_activity(site); } }
+                    // Page moved: the hub already invalidated that site's snapshots when the event
+                    // arrived (ext.rs fire_page_event → Sessions::invalidate_activity, issue #13 #4);
+                    // SSE clients only forward it to their console.
                     let ev = match kind { "log" => "log", "trace" => "trace", "inbound" => "inbound", "page" => "page", _ => "reply" };
                     if tx.send(frame(ev, &e)).await.is_err() { return; }
                 }

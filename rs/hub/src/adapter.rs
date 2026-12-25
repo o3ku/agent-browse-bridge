@@ -19,52 +19,103 @@ pub struct AdapterContext {
 }
 
 
-/// Remote page sync with verification (April: hark remote page never
-/// switched project despite the async navigate claim — failure was
-/// only a soft log). Navigate, then poll the page URL until its
-/// identity matches the target (conversation/thread id, or Main =
-/// no id); log one structured op line either way so a non-switch is
-/// visible in diagnostics, never silent. Skips navigation entirely
-/// when the page already shows the target (a needless reload reboots
-/// the app and breaks in-flight borrowed-connection calls).
-pub fn spawn_remote_sync(ctx: &AdapterContext, nav_seq: Arc<std::sync::atomic::AtomicU64>, url: String) {
-    let seq = nav_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let browse = ctx.browse.clone();
-    let tab = ctx.tab_id.clone();
-    let log = ctx.log.clone();
-    let site = ctx.site.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        if nav_seq.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
-        let t0 = std::time::Instant::now();
-        let want = url_identity(&url);
-        let page_url = |browse: Arc<Browse>, tab: String| async move {
-            browse.eval_timeout(&tab, "location.href", 8_000).await
-                .ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
-        };
-        let before = page_url(browse.clone(), tab.clone()).await;
-        if remote_matches(&before, want.as_deref()) {
-            log(format!("op=remote_sync site={site} id={} ms={} result=ok via=already", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
-            return;
-        }
-        let nav = browse.navigate(&tab, &url).await;
-        if let Err(e) = &nav {
-            log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"navigate {url} 失败: {e}\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
-            return;
-        }
-        let via = nav.ok().and_then(|v| v["via"].as_str().map(String::from)).unwrap_or_default();
-        let mut last = String::new();
-        for _ in 0..12 {
-            if nav_seq.load(std::sync::atomic::Ordering::SeqCst) != seq { return; }
-            last = page_url(browse.clone(), tab.clone()).await;
-            if remote_matches(&last, want.as_deref()) {
-                log(format!("op=remote_sync site={site} id={} ms={} result=ok via={via}", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+/// Hub-driven remote page sync for one adapter (issue #13 #7, "Hub 主导的双向同步").
+///
+/// April: hark's remote page never switched project despite the async navigate claim — failure was
+/// only a soft log — so the landing is verified by polling the page URL until its identity matches
+/// the target (conversation/thread id, or Main = no id) and one structured op line is logged either
+/// way, never silent. Navigation is skipped entirely when the page already shows the target (a
+/// needless reload reboots the app and breaks in-flight borrowed-connection calls).
+///
+/// Timing: a single click is issued after a short delay, a burst keeps the long one. The open's own
+/// history read is id-addressed and queues on the per-tab chain first; a navigation issued right away
+/// would reboot the page under that read (muse: seconds, v0.3.109). Generation checks make a burst of
+/// switches land only the final target.
+///
+/// Manual wins (双端验收): a navigation or tab focus that did not come from the hub (`note_navigated`,
+/// fed by the extension's `tab` event) bumps the generation, so a hub navigation still pending for
+/// this site never pulls the page back afterwards.
+#[derive(Default)]
+pub struct RemoteSync {
+    seq: std::sync::atomic::AtomicU64,
+    /// (generation, target url) of the sync still to be issued or in flight.
+    pending: parking_lot::Mutex<Option<(u64, String)>>,
+    last_spawn: parking_lot::Mutex<Option<std::time::Instant>>,
+}
+
+impl RemoteSync {
+    pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
+
+    /// Current generation (tests): every spawn and every manual navigation bumps it.
+    pub fn generation(&self) -> u64 { self.seq.load(std::sync::atomic::Ordering::SeqCst) }
+
+    /// Push `url` to the site's tab in the background.
+    pub fn spawn(self: &Arc<Self>, ctx: &AdapterContext, url: String) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let seq = self.seq.fetch_add(1, SeqCst) + 1;
+        let rapid = self.last_spawn.lock().map(|t| t.elapsed() < std::time::Duration::from_millis(1500)).unwrap_or(false);
+        *self.last_spawn.lock() = Some(std::time::Instant::now());
+        *self.pending.lock() = Some((seq, url.clone()));
+        let browse = ctx.browse.clone();
+        let tab = ctx.tab_id.clone();
+        let log = ctx.log.clone();
+        let site = ctx.site.clone();
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(if rapid { 600 } else { 250 })).await;
+            if this.seq.load(SeqCst) != seq { return; }
+            let t0 = std::time::Instant::now();
+            let want = url_identity(&url);
+            let page_url = |browse: Arc<Browse>, tab: String| async move {
+                browse.eval_timeout(&tab, "location.href", 8_000).await
+                    .ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+            };
+            let before = page_url(browse.clone(), tab.clone()).await;
+            if remote_matches(&before, want.as_deref()) {
+                log(format!("op=remote_sync site={site} id={} ms={} result=ok via=already", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+                this.clear_pending(seq);
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"远端页面未切到 {url}，仍在 {last}（via={via}）\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
-    });
+            let nav = browse.navigate(&tab, &url).await;
+            if let Err(e) = &nav {
+                log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"navigate {url} 失败: {e}\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+                this.clear_pending(seq);
+                return;
+            }
+            let via = nav.ok().and_then(|v| v["via"].as_str().map(String::from)).unwrap_or_default();
+            let mut last = String::new();
+            for _ in 0..12 {
+                if this.seq.load(SeqCst) != seq { return; } // superseded by a newer switch, or cancelled by a manual navigation
+                last = page_url(browse.clone(), tab.clone()).await;
+                if remote_matches(&last, want.as_deref()) {
+                    log(format!("op=remote_sync site={site} id={} ms={} result=ok via={via}", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+                    this.clear_pending(seq);
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"远端页面未切到 {url}，仍在 {last}（via={via}）\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+            this.clear_pending(seq);
+        });
+    }
+
+    fn clear_pending(&self, seq: u64) {
+        let mut p = self.pending.lock();
+        if p.as_ref().is_some_and(|(s, _)| *s == seq) { *p = None; }
+    }
+
+    /// The claim tab navigated, or the user focused another tab of the site. Our own navigation
+    /// landing (identity equals the pending target) leaves the generation alone; anything else
+    /// cancels a pending hub navigation. Returns whether one was cancelled.
+    pub fn note_navigated(&self, url: &str) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let pending = self.pending.lock().clone();
+        let Some((_, target)) = pending else { return false };
+        if remote_matches(url, url_identity(&target).as_deref()) { return false; }
+        self.seq.fetch_add(1, SeqCst);
+        *self.pending.lock() = None;
+        true
+    }
 }
 
 /// Page URL shows the wanted conversation: id equality, or Main
@@ -80,7 +131,7 @@ pub fn remote_matches(page_url: &str, want: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod remote_sync_tests {
-    use super::remote_matches;
+    use super::*;
     #[test]
     fn remote_sync_verifies_current_id() {
         // April: hark remote never switched project; verification must
@@ -94,6 +145,42 @@ mod remote_sync_tests {
         assert!(remote_matches(&format!("https://muse.ai/thread/{id}"), Some(id)));
         assert!(!remote_matches("", Some(id)));
         assert!(!remote_matches("https://example.com/chat", None));
+    }
+
+    // ---- issue #13 #7: a manual navigation cancels a pending hub navigation (双端验收) ----
+    fn sync_ctx() -> AdapterContext {
+        AdapterContext {
+            // Unreachable relay: a sync that is NOT cancelled fails fast and only logs.
+            browse: Arc::new(crate::browse::Browse::new("http://127.0.0.1:1".into(), String::new(), None, false, Arc::new(|_| {}))),
+            pages: crate::pages::Pages::load(&std::env::temp_dir()).unwrap(),
+            group: "g".into(), browser: None, site: "muse".into(), tab_id: "muse".into(),
+            log: Arc::new(|_| {}),
+        }
+    }
+    #[tokio::test]
+    async fn manual_navigation_cancels_pending_hub_navigation() {
+        let sync = RemoteSync::new();
+        assert!(!sync.note_navigated("https://muse.ai/thread/other"), "nothing pending: nothing to cancel");
+        let g0 = sync.generation();
+        sync.spawn(&sync_ctx(), "https://muse.ai/thread/bbb".into());
+        assert_eq!(sync.generation(), g0 + 1, "spawn bumps the generation and records the target");
+        // Our own landing (identity == pending target) is not a manual navigation.
+        assert!(!sync.note_navigated("https://muse.ai/thread/bbb"), "own landing keeps the generation");
+        assert_eq!(sync.generation(), g0 + 1);
+        // 双端验收: the user switches to C while the hub request for B is still pending -> cancelled,
+        // the pending navigation can never pull the page back to B.
+        assert!(sync.note_navigated("https://muse.ai/thread/ccc"));
+        assert_eq!(sync.generation(), g0 + 2);
+        assert!(!sync.note_navigated("https://muse.ai/thread/ddd"), "pending cleared: a second manual switch has nothing to cancel");
+        // Main as target: leaving it for a thread is a manual navigation too.
+        sync.spawn(&sync_ctx(), "https://muse.ai/".into());
+        assert!(sync.note_navigated("https://muse.ai/thread/x"), "leaving Main is a manual navigation");
+        // Rapid re-spawn: the newer generation wins; the older task exits at its first check.
+        let g1 = sync.generation();
+        sync.spawn(&sync_ctx(), "https://muse.ai/thread/e1".into());
+        sync.spawn(&sync_ctx(), "https://muse.ai/thread/e2".into());
+        assert_eq!(sync.generation(), g1 + 2);
+        assert!(sync.note_navigated("https://muse.ai/thread/other"), "latest pending target is cancelled");
     }
 }
 
@@ -137,6 +224,20 @@ pub trait SiteAdapter: Send + Sync {
     async fn list_tasks(&self) -> Result<Vec<Task>>;
     /// Navigate the tab to the task (URL when known, else through the site's own navigation).
     async fn open_task(&self, task: &Task) -> Result<()>;
+    /// Open with explicit page-follow semantics (issue #13 #7). `follow = true` — the user opened the
+    /// session in the Hub — also pushes the remote page to it. `follow = false` — api/MCP ask, send,
+    /// decide, attachment ops, which are id-addressed and need no page presence — never moves the
+    /// user's tab (only for adapters with `tracks_non_current_sessions`, see there). Default: open
+    /// regardless of `follow`.
+    async fn open_task_following(&self, task: &Task, follow: bool) -> Result<()> { let _ = follow; self.open_task(task).await }
+    /// Whether ask/send/decide for a session the page is NOT showing can be tracked reliably without
+    /// navigating (per-session busy / completion signals, issue #13 #7/#8: "未实测确认非当前会话的
+    /// 读取、事件和完成判定可靠前，不强行开放"). Only such adapters skip navigation for background
+    /// writes; the others keep following the page, as before.
+    fn tracks_non_current_sessions(&self) -> bool { false }
+    /// The claim tab navigated, or the user focused another tab of this site (issue #13 #7): an
+    /// adapter with a hub-driven navigation still pending cancels it. Returns whether one was cancelled.
+    fn note_page_navigated(&self, _url: &str) -> bool { false }
     /// Send as the user. Returns the sent message's id in history-id
     /// space when the site reports one (ask round delimitation);
     /// `None` when unreported — the pre-send boundary still applies.

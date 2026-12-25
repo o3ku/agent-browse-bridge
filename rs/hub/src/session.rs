@@ -61,17 +61,23 @@ pub struct Sessions {
     /// flight: re-selecting A while an older B switch holds the lock
     /// would return showing=A, then B lands last (issue #12 review).
     open_inflight: Mutex<HashMap<SiteId, usize>>,
+    /// Per-site activity snapshot: (fetched_at, value). Issue #13 #3: a page event marks ONE site's
+    /// entry stale (served at once, re-probed in the background), never the whole map — one node
+    /// changing must not make every other node re-probe (measured 508 ms with one slow node before).
     activity_cache: Mutex<HashMap<SiteId, (Instant, Activity)>>,
-    /// Sites whose browser is offline: skip activity/current probes until
-    /// this instant (60 s), instead of a wait_connected burn per status poll.
+    /// Sites whose browser is offline: skip activity/current probes until this instant (60 s), instead
+    /// of a wait_connected burn per status poll. Cleared the moment the node re-registers.
     offline_until: Mutex<HashMap<SiteId, Instant>>,
-    /// Whole-map current-task cache (5 s): status polls every 2 s, the showing task changes only on open/create.
-    current_cache: Mutex<Option<(Instant, HashMap<SiteId, Option<Task>>)>>,
-    /// Single-flight guards for status probes: polls every 2 s must not
-    /// pile page evals onto the per-tab chain while one probe is still
-    /// running (that queue is what a chat switch waits behind).
+    /// Per-site page-current snapshot (fetched_at, value); same discipline as activity_cache.
+    current_cache: Mutex<HashMap<SiteId, (Instant, Option<Task>)>>,
+    /// Single-flight guards for the COLD probe path (a site with no value yet is probed on the caller's
+    /// path, bounded): polls every 2 s must not pile page evals onto the per-tab chain while one probe
+    /// is still running (that queue is what a chat switch waits behind).
     current_busy: Arc<tokio::sync::Mutex<()>>,
     activities_busy: Arc<tokio::sync::Mutex<()>>,
+    /// Background refreshes in flight (stale-while-revalidate), one per site and kind at most.
+    current_refreshing: Mutex<std::collections::HashSet<SiteId>>,
+    activities_refreshing: Mutex<std::collections::HashSet<SiteId>>,
     prevent_sleep: bool,
 }
 
@@ -79,7 +85,7 @@ impl Sessions {
     pub fn new(hub: Arc<Hub>) -> Arc<Self> { Self::with_prevent_sleep(hub, true) }
 
     pub fn with_prevent_sleep(hub: Arc<Hub>, prevent_sleep: bool) -> Arc<Self> {
-        Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), open_inflight: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(None), current_busy: Arc::new(tokio::sync::Mutex::new(())), activities_busy: Arc::new(tokio::sync::Mutex::new(())), prevent_sleep })
+        Arc::new(Sessions { hub, task_cache: Mutex::new(HashMap::new()), listing: Mutex::new(HashMap::new()), sig: Mutex::new(HashMap::new()), open_seq: Mutex::new(HashMap::new()), open_inflight: Mutex::new(HashMap::new()), activity_cache: Mutex::new(HashMap::new()), offline_until: Mutex::new(HashMap::new()), current_cache: Mutex::new(HashMap::new()), current_busy: Arc::new(tokio::sync::Mutex::new(())), activities_busy: Arc::new(tokio::sync::Mutex::new(())), current_refreshing: Mutex::new(std::collections::HashSet::new()), activities_refreshing: Mutex::new(std::collections::HashSet::new()), prevent_sleep })
     }
 
     /// Tasks of one site; served from cache for 60 s unless `refresh`. Concurrent refreshes share one page read.
@@ -121,100 +127,193 @@ impl Sessions {
         pairs.into_iter().collect()
     }
 
-    /// What each site instance is doing right now, read-only page evals cached 1.5 s (the console polls status every 2 s).
-    pub async fn activities(&self) -> HashMap<SiteId, Activity> {
-        let Ok(_probe_guard) = self.activities_busy.clone().try_lock_owned() else {
-            return self.activity_cache.lock().iter().map(|(k, (_, v))| (k.clone(), v.clone())).collect();
-        };
-        let mut out = HashMap::new();
-        let sites = self.hub.sites();
-        let mut futs = Vec::new();
-        for site in sites {
-            if self.offline_until.lock().get(&site).is_some_and(|t| Instant::now() < *t) {
-                out.insert(site.clone(), self.activity_cache.lock().get(&site).map(|(_, x)| x.clone()).unwrap_or_default());
-                continue;
-            }
-            if let Some((at, act)) = self.activity_cache.lock().get(&site) { if at.elapsed() < Duration::from_millis(1500) { out.insert(site, act.clone()); continue; } }
-            let a = self.hub.adapter(&site).ok();
-            futs.push((site, a));
-        }
-        // Sites are independent tabs: probe them concurrently (per-tab relay calls still serialize in browse).
-        let set: Vec<(SiteId, Activity)> = futures::future::join_all(futs.into_iter().map(|(site, a)| async move {
-            let act = match a { Some(a) => match tokio::time::timeout(Duration::from_secs(4), a.activity()).await {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => {
-                    if crate::browse::error_code(&e).as_deref() == Some("not_connected") {
-                        self.offline_until.lock().insert(site.clone(), Instant::now() + Duration::from_secs(60));
-                    }
-                    self.activity_cache.lock().get(&site).map(|(_, x)| x.clone()).unwrap_or_default()
-                }
-                _ => self.activity_cache.lock().get(&site).map(|(_, x)| x.clone()).unwrap_or_default()
-            }, None => Activity::default() };
-            (site, act)
-        })).await;
-        for (site, mut act) in set {
-            if let Some(b) = &act.blocked { act.blocked = Some(dedupe_blocked(b)); }
-            self.activity_cache.lock().insert(site.clone(), (Instant::now(), act.clone()));
-            out.insert(site, act);
-        }
+    /// Fresh window for status snapshots (the console polls status every 2 s).
+    const SNAPSHOT_FRESH: Duration = Duration::from_millis(1500);
+
+    /// What each site instance is doing right now (issue #13 #3, per-site snapshot): fresh entries are
+    /// returned as is; a stale entry is returned at once and re-probed in the background; only a site
+    /// with no value yet is probed on the caller's path (bounded 4 s). A slow node therefore never
+    /// delays the answer for the others once it has answered once.
+    pub async fn activities(self: &Arc<Self>) -> HashMap<SiteId, Activity> {
+        let (mut out, cold, stale) = self.activity_snapshot();
+        if !stale.is_empty() { self.refresh_activities(stale); }
+        if cold.is_empty() { return out; }
+        let Ok(_probe_guard) = self.activities_busy.clone().try_lock_owned() else { return out; };
+        let probed = self.probe_activities(&cold).await;
+        let now = Instant::now();
+        for (site, act) in probed { self.activity_cache.lock().insert(site.clone(), (now, act.clone())); out.insert(site, act); }
         out
     }
 
-    /// A page-change event arrived for this site: drop cached activity and
-    /// current-task so the next status read mirrors the remote page at once
-    /// (sidebar page-current mark), instead of up to 5 s later.
-    pub fn invalidate_activity(&self, site: &str) {
-        self.activity_cache.lock().remove(site);
-        *self.current_cache.lock() = None;
+    /// (served values, sites with no value yet, sites whose value is stale)
+    fn activity_snapshot(&self) -> (HashMap<SiteId, Activity>, Vec<SiteId>, Vec<SiteId>) {
+        let now = Instant::now();
+        let cache = self.activity_cache.lock();
+        let offline = self.offline_until.lock();
+        let mut out = HashMap::new();
+        let mut cold = Vec::new();
+        let mut stale = Vec::new();
+        for site in self.hub.sites() {
+            let is_offline = offline.get(&site).is_some_and(|t| now < *t);
+            match cache.get(&site) {
+                Some((at, act)) => { out.insert(site.clone(), act.clone()); if !is_offline && now.duration_since(*at) >= Self::SNAPSHOT_FRESH { stale.push(site); } }
+                None if is_offline => { out.insert(site.clone(), Activity::default()); }
+                None => cold.push(site),
+            }
+        }
+        (out, cold, stale)
     }
 
-    pub async fn blocked(&self) -> HashMap<SiteId, String> {
+    /// Probe `sites` concurrently (independent tabs). A failure keeps the last good value, or the
+    /// default when there is none; `not_connected` backs the site off for 60 s.
+    async fn probe_activities(self: &Arc<Self>, sites: &[SiteId]) -> Vec<(SiteId, Activity)> {
+        futures::future::join_all(sites.iter().cloned().map(|site| async move {
+            let a = self.hub.adapter(&site).ok();
+            let cached = || self.activity_cache.lock().get(&site).map(|(_, x)| x.clone()).unwrap_or_default();
+            let act = match a {
+                Some(a) => match tokio::time::timeout(Duration::from_secs(4), a.activity()).await {
+                    Ok(Ok(mut v)) => { if let Some(b) = &v.blocked { v.blocked = Some(dedupe_blocked(b)); } v }
+                    Ok(Err(e)) => {
+                        if crate::browse::error_code(&e).as_deref() == Some("not_connected") {
+                            self.offline_until.lock().insert(site.clone(), Instant::now() + Duration::from_secs(60));
+                        }
+                        cached()
+                    }
+                    Err(_) => cached(),
+                },
+                None => Activity::default(),
+            };
+            (site, act)
+        })).await
+    }
+
+    /// Stale-while-revalidate: at most one background refresh per site; the caller already got the
+    /// last good value, so a slow probe lands on the next poll instead of on this response.
+    fn refresh_activities(self: &Arc<Self>, due: Vec<SiteId>) {
+        let due: Vec<SiteId> = { let mut r = self.activities_refreshing.lock(); due.into_iter().filter(|s| r.insert(s.clone())).collect() };
+        if due.is_empty() { return; }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let probed = me.probe_activities(&due).await;
+            let now = Instant::now();
+            for (site, act) in probed { me.activity_cache.lock().insert(site, (now, act)); }
+            me.activities_refreshing.lock().retain(|s| !due.contains(s));
+        });
+    }
+
+    /// A page-change event arrived for this site (issue #13 #3/#4): mark THIS site's activity and
+    /// page-current snapshots stale — served at once, re-probed in the background — instead of
+    /// dropping the whole map and re-probing every node.
+    pub fn invalidate_activity(&self, site: &str) {
+        let old = Instant::now() - Duration::from_secs(3600);
+        if let Some((at, _)) = self.activity_cache.lock().get_mut(site) { *at = old; }
+        if let Some((at, _)) = self.current_cache.lock().get_mut(site) { *at = old; }
+    }
+
+    /// The node behind `sites` re-registered (issue #13 #3): lift its offline back-off at once and
+    /// ask for a fresh snapshot (the stale value is served until the background probe lands).
+    pub fn node_back_online(&self, sites: impl IntoIterator<Item = SiteId>) {
+        let mut off = self.offline_until.lock();
+        let sites: Vec<SiteId> = sites.into_iter().collect();
+        for s in &sites { off.remove(s); }
+        drop(off);
+        for s in sites { self.invalidate_activity(&s); }
+    }
+
+    /// When each snapshot was last fetched (epoch ms): the console's "last valid update" column.
+    pub fn snapshot_times(&self) -> (HashMap<SiteId, i64>, HashMap<SiteId, i64>) {
+        let act = self.activity_cache.lock().iter().map(|(k, (at, _))| (k.clone(), epoch_ms(*at))).collect();
+        let cur = self.current_cache.lock().iter().map(|(k, (at, _))| (k.clone(), epoch_ms(*at))).collect();
+        (act, cur)
+    }
+
+    pub async fn blocked(self: &Arc<Self>) -> HashMap<SiteId, String> {
         self.activities().await.into_iter().map(|(k, v)| (k, v.blocked.unwrap_or_default())).collect()
     }
 
-    pub async fn current(&self) -> HashMap<SiteId, Option<Task>> {
-        if let Some((at, m)) = self.current_cache.lock().as_ref() {
-            if at.elapsed() < Duration::from_millis(1500) { return m.clone(); }
-        }
-        let Ok(_probe_guard) = self.current_busy.clone().try_lock_owned() else {
-            return self.current_cache.lock().as_ref().map(|(_, m)| m.clone()).unwrap_or_default();
-        };
-        // Sites in parallel: each leg is a page eval on its own tab.
-        let pairs: Vec<(SiteId, Option<Task>)> = futures::future::join_all(self.hub.sites().into_iter().map(|site| async move {
-            if self.offline_until.lock().get(&site).is_some_and(|t| Instant::now() < *t) {
-                return (site, None);
+    /// The task each site's page currently shows (issue #13 #3, per-site snapshot, same discipline as
+    /// activities()): cold sites are probed here (bounded 6 s, single-flight); stale ones are served
+    /// from the last good value and refreshed in the background.
+    pub async fn current(self: &Arc<Self>) -> HashMap<SiteId, Option<Task>> {
+        let (mut out, cold, stale) = self.current_snapshot();
+        if !stale.is_empty() { self.refresh_current(stale); }
+        if cold.is_empty() { return out; }
+        let Ok(_probe_guard) = self.current_busy.clone().try_lock_owned() else { return out; };
+        let mut probed = self.probe_current(&cold).await;
+        self.enrich_current(&mut probed);
+        let now = Instant::now();
+        for (site, t) in probed { self.current_cache.lock().insert(site.clone(), (now, t.clone())); out.insert(site, t); }
+        out
+    }
+
+    fn current_snapshot(&self) -> (HashMap<SiteId, Option<Task>>, Vec<SiteId>, Vec<SiteId>) {
+        let now = Instant::now();
+        let cache = self.current_cache.lock();
+        let offline = self.offline_until.lock();
+        let mut out = HashMap::new();
+        let mut cold = Vec::new();
+        let mut stale = Vec::new();
+        for site in self.hub.sites() {
+            let is_offline = offline.get(&site).is_some_and(|t| now < *t);
+            match cache.get(&site) {
+                Some((at, t)) => { out.insert(site.clone(), t.clone()); if !is_offline && now.duration_since(*at) >= Self::SNAPSHOT_FRESH { stale.push(site); } }
+                None if is_offline => { out.insert(site.clone(), None); }
+                None => cold.push(site),
             }
-            // hark maps a project uuid to its name only after a listing (a cheap DOM read, no navigation).
+        }
+        (out, cold, stale)
+    }
+
+    /// Probe `sites` concurrently: each leg is a page eval on its own tab.
+    async fn probe_current(self: &Arc<Self>, sites: &[SiteId]) -> HashMap<SiteId, Option<Task>> {
+        let pairs: Vec<(SiteId, Option<Task>)> = futures::future::join_all(sites.iter().cloned().map(|site| async move {
+            // hark maps a project uuid to its name only after a listing (a cheap API read, no navigation).
             if family_of(&site) == "hark" { let _ = tokio::time::timeout(Duration::from_secs(3), self.tasks(&site, false)).await; }
             let a = self.hub.adapter(&site).ok();
             let t = match a { Some(a) => tokio::time::timeout(Duration::from_secs(6), a.current_task()).await.ok().and_then(|r| r.ok()).flatten(), None => None };
             (site, t)
         })).await;
-        // Enrich the page-current task from the last listing by identity:
-        // with the sidebar collapsed (or an older extension) the page name
-        // is unreadable and arrives as the raw URL, which matched nothing
-        // in the sidebar even though the id was the listed chat's.
-        let mut out: HashMap<SiteId, Option<Task>> = pairs.into_iter().collect();
-        {
-            let cache = self.task_cache.lock();
-            for (site, cur) in out.iter_mut() {
-                let Some(cur) = cur else { continue };
-                let Some(cid) = task_identity(cur) else { continue };
-                if let Some((_, tasks)) = cache.get(site) {
-                    if let Some(known) = tasks.iter().find(|t| task_identity(t).as_deref() == Some(cid.as_str())) {
-                        cur.id = cid;
-                        if name_is_unknown(&cur.name) && !name_is_unknown(&known.name) { cur.name = known.name.clone(); }
-                        if cur.url.is_none() { cur.url = known.url.clone(); }
-                    }
+        pairs.into_iter().collect()
+    }
+
+    fn refresh_current(self: &Arc<Self>, due: Vec<SiteId>) {
+        let due: Vec<SiteId> = { let mut r = self.current_refreshing.lock(); due.into_iter().filter(|s| r.insert(s.clone())).collect() };
+        if due.is_empty() { return; }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut probed = me.probe_current(&due).await;
+            me.enrich_current(&mut probed);
+            let now = Instant::now();
+            for (site, t) in probed { me.current_cache.lock().insert(site, (now, t)); }
+            me.current_refreshing.lock().retain(|s| !due.contains(s));
+        });
+    }
+
+    /// Enrich the page-current task from the last listing by identity:
+    /// with the sidebar collapsed (or an older extension) the page name
+    /// is unreadable and arrives as the raw URL, which matched nothing
+    /// in the sidebar even though the id was the listed chat's.
+    fn enrich_current(&self, out: &mut HashMap<SiteId, Option<Task>>) {
+        let cache = self.task_cache.lock();
+        for (site, cur) in out.iter_mut() {
+            let Some(cur) = cur else { continue };
+            let Some(cid) = task_identity(cur) else { continue };
+            if let Some((_, tasks)) = cache.get(site) {
+                if let Some(known) = tasks.iter().find(|t| task_identity(t).as_deref() == Some(cid.as_str())) {
+                    cur.id = cid;
+                    if name_is_unknown(&cur.name) && !name_is_unknown(&known.name) { cur.name = known.name.clone(); }
+                    if cur.url.is_none() { cur.url = known.url.clone(); }
                 }
             }
         }
-        *self.current_cache.lock() = Some((Instant::now(), out.clone()));
-        out
     }
 
-    fn drop_current_cache(&self) { *self.current_cache.lock() = None; }
-
+    /// The page moved (open/create): every page-current entry goes stale, i.e. is re-probed in the
+    /// background while the last value keeps being served.
+    fn drop_current_cache(&self) {
+        let old = Instant::now() - Duration::from_secs(3600);
+        for (_, (at, _)) in self.current_cache.lock().iter_mut() { *at = old; }
+    }
     async fn resolve(&self, r: &TaskRef) -> Result<(Task, Arc<dyn SiteAdapter>)> {
         let adapter = self.hub.adapter(&r.site)?;
         // Id is the primary key: construct the canonical URL and navigate
@@ -444,10 +543,8 @@ impl Sessions {
         let sig = p.signature;
         let cached_sig = self.sig.lock().get(&key).cloned();
         if !r.full.unwrap_or(false) && !sig.is_empty() && cached_sig.as_deref() == Some(sig.as_str()) && !activity.busy {
-            eprintln!("read unchanged {key}: sig={sig:?}");
             return Ok(ReadOut { messages: vec![], has_more_older: true, task, url, showing: true, activity: Some(activity), unchanged: Some(true), superseded: None });
         }
-        eprintln!("read CHANGED {key}: sig={sig:?} cached={cached_sig:?} busy={}", activity.busy);
         let t = adapter.read_transcript().await?;
         // Re-verify after the read: the page may have switched mid-read
         // (user click in the browser, a superseding open). Discard rather
@@ -504,7 +601,9 @@ impl Sessions {
         let awaiting2 = awaiting.clone();
         let (reply, timed_out) = self.hub.with_site(&r.site, |a| async move {
             a.ensure_ready().await?;
-            a.open_task(&task).await?;
+            // Issue #13 #7: a background ask never moves the user's page unless the adapter needs the
+            // page present to track this session (muse, until non-current tracking is verified).
+            a.open_task_following(&task, !a.tracks_non_current_sessions()).await?;
             self.verify_page(&a, &task).await?;
             if !files2.is_empty() { a.upload_files(&task, &files2).await?; }
             // Boundary first, send second: without the pre-send history
@@ -550,7 +649,7 @@ impl Sessions {
             let (task, _) = self.resolve(r).await?;
             self.hub.with_site(&r.site, |a| async move {
                 a.ensure_ready().await?;
-                a.open_task(&task).await?;
+                a.open_task_following(&task, !a.tracks_non_current_sessions()).await?;
                 self.verify_page(&a, &task).await?;
                 if !files.is_empty() { a.upload_files(&task, &files).await?; }
                 a.send(text).await.map(|_| ())
@@ -658,6 +757,16 @@ impl Sessions {
 
 /// Signature cache key: site + thread/project identity + name. Name alone
 /// let B's signature answer "unchanged" for A after a cross-task read.
+/// Instant -> epoch ms against a process-wide anchor (snapshot age columns in /api/status).
+fn epoch_ms(at: Instant) -> i64 {
+    static ANCHOR: once_cell::sync::Lazy<(Instant, std::time::SystemTime)> = once_cell::sync::Lazy::new(|| (Instant::now(), std::time::SystemTime::now()));
+    let (base, wall) = *ANCHOR;
+    let wall_ms = wall.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    if at <= base { wall_ms - base.duration_since(at).as_millis() as i64 } else { wall_ms + at.duration_since(base).as_millis() as i64 }
+}
+
+/// Signature cache key: site + thread/project identity + name. Name alone
+/// let B's signature answer "unchanged" for A after a cross-task read.
 fn sig_key(site: &str, task: &Task) -> String {
     let id = task.url.as_deref().and_then(url_identity).unwrap_or_default();
     format!("{site}|{id}|{}", task.name)
@@ -729,6 +838,10 @@ mod stress_tests {
         older_msgs: Vec<TranscriptMessage>,
         older_has_more: bool,
         load_older_calls: usize,
+        // status-probe scripting (issue #13 #3/#17): per-site probe latency and counters
+        current_delay_ms: u64,
+        current_calls: usize,
+        activity_calls: usize,
     }
     struct Fake {
         site: SiteId,
@@ -775,9 +888,16 @@ mod stress_tests {
         async fn ensure_ready(&self) -> Result<()> {
             if self.st.lock().offline { bail!("not_connected: extension offline"); } Ok(())
         }
-        async fn activity(&self) -> Result<Activity> { Ok(Activity::default()) }
+        async fn activity(&self) -> Result<Activity> {
+            let (offline, delay) = { let mut st = self.st.lock(); st.activity_calls += 1; (st.offline, st.current_delay_ms) };
+            if delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
+            if offline { bail!("not_connected: extension offline"); }
+            Ok(Activity::default())
+        }
         async fn recover(&self) -> Result<()> { Ok(()) }
         async fn current_task(&self) -> Result<Option<Task>> {
+            let delay = { let mut st = self.st.lock(); st.current_calls += 1; st.current_delay_ms };
+            if delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
             let st = self.st.lock();
             if st.offline { bail!("not_connected: extension offline"); }
             Ok(st.current.clone().map(|mut t| {
@@ -1146,5 +1266,107 @@ mod stress_tests {
         let err = s.create("muse@node", "new chat please").await.unwrap_err().to_string();
         assert!(err.contains("已关闭") && err.contains("Main"), "{err}");
         assert!(fake.st.lock().sent.is_empty());
+    }
+
+    // ---- issue #13 #3/#17: per-site status snapshots; one node's change re-probes only that node ----
+    // The issue's isolated measurement on v0.3.126: `current()` over 10 nodes took 508 ms whenever a
+    // 500 ms node was among them, and ONE normal node's page event re-probed ALL nodes (the whole
+    // cache was dropped). Now: per-site entries, stale-while-revalidate, background refresh.
+    fn make_nodes(n: usize, slow: Option<usize>) -> (Arc<Sessions>, Vec<Arc<Fake>>) {
+        let bus = Arc::new(Bus::default());
+        let mut adapters: HashMap<SiteId, Arc<dyn SiteAdapter>> = HashMap::new();
+        let mut fakes = Vec::new();
+        for i in 0..n {
+            let site = format!("muse@node{i}");
+            let fake = Arc::new(Fake { site: site.clone(), st: Mutex::new(FakeState {
+                tasks: vec![task(&format!("id{i}"), &format!("Chat {i}"))],
+                current: Some(task(&format!("id{i}"), &format!("Chat {i}"))),
+                current_delay_ms: if Some(i) == slow { 500 } else { 20 },
+                ..Default::default() }) });
+            adapters.insert(site, fake.clone() as Arc<dyn SiteAdapter>);
+            fakes.push(fake);
+        }
+        let hub = Hub::new(adapters, TrackerOptions::default(), bus);
+        (Sessions::with_prevent_sleep(hub, false), fakes)
+    }
+    fn calls(fakes: &[Arc<Fake>], f: fn(&FakeState) -> usize) -> Vec<usize> {
+        fakes.iter().map(|fk| f(&fk.st.lock())).collect()
+    }
+
+    #[tokio::test]
+    async fn status_one_node_change_reprobes_only_that_node() {
+        for n in [1usize, 5, 10] {
+            let (s, fakes) = make_nodes(n, None);
+            let cur = s.current().await;
+            assert_eq!(cur.len(), n);
+            assert_eq!(calls(&fakes, |st| st.current_calls), vec![1; n], "cold read probes every node once (n={n})");
+            let act = s.activities().await;
+            assert_eq!(act.len(), n);
+            assert_eq!(calls(&fakes, |st| st.activity_calls), vec![1; n], "cold activity (n={n})");
+            // Warm: served from the per-site snapshots, no probe at all.
+            let _ = s.current().await;
+            let _ = s.activities().await;
+            assert_eq!(calls(&fakes, |st| st.current_calls), vec![1; n], "warm read probes nothing (n={n})");
+            assert_eq!(calls(&fakes, |st| st.activity_calls), vec![1; n]);
+            // One node's page event: that node's LAST value is served at once, only that node is
+            // re-probed, in the background (单节点变化引起无关站点额外探测 = 0).
+            s.invalidate_activity("muse@node0");
+            let t0 = Instant::now();
+            let cur = s.current().await;
+            assert!(t0.elapsed() < Duration::from_millis(100), "stale value served without waiting (n={n})");
+            assert_eq!(cur["muse@node0"].as_ref().unwrap().name, "Chat 0", "last good value served (n={n})");
+            let _ = s.activities().await;
+            tokio::time::sleep(Duration::from_millis(150)).await; // background probes (20 ms) land
+            let mut expected = vec![1; n];
+            expected[0] = 2;
+            assert_eq!(calls(&fakes, |st| st.current_calls), expected, "only node0 re-probed (n={n})");
+            assert_eq!(calls(&fakes, |st| st.activity_calls), expected, "only node0 re-probed for activity (n={n})");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_slow_node_does_not_delay_other_nodes_once_warm() {
+        let (s, fakes) = make_nodes(10, Some(9));
+        // Cold: the slow node's first answer is awaited (bounded), as before.
+        let t0 = Instant::now();
+        let cur = s.current().await;
+        assert_eq!(cur.len(), 10);
+        assert!(t0.elapsed() >= Duration::from_millis(500), "cold read waited for the slow node");
+        // Warm-stale (slow node's page event, or its 1.5 s window expiring): answered from the last
+        // good value at once; the slow probe lands in the background for the next poll.
+        s.invalidate_activity("muse@node9");
+        let t0 = Instant::now();
+        let cur = s.current().await;
+        assert_eq!(cur["muse@node9"].as_ref().unwrap().name, "Chat 9");
+        assert!(t0.elapsed() < Duration::from_millis(150), "warm read must not wait for the 500 ms node: {:?}", t0.elapsed());
+        // A second reader while the slow refresh is in flight is served at once as well (no stacked probe).
+        let t0 = Instant::now();
+        let _ = s.current().await;
+        assert!(t0.elapsed() < Duration::from_millis(150));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(fakes[9].st.lock().current_calls, 2, "exactly one background refresh for the slow node");
+        assert_eq!(calls(&fakes, |st| st.current_calls)[0], 1, "normal nodes untouched");
+        // Snapshot times are exposed for the console's "last valid update" column.
+        let (activity_at, current_at) = s.snapshot_times();
+        assert_eq!(current_at.len(), 10);
+        assert!(activity_at.is_empty(), "activities never probed on this instance");
+    }
+
+    #[tokio::test]
+    async fn node_back_online_lifts_offline_backoff_and_resumes_probing() {
+        let (s, fakes) = make_nodes(3, None);
+        fakes[2].st.lock().offline = true;
+        let act = s.activities().await;
+        assert_eq!(act.len(), 3);
+        assert_eq!(fakes[2].st.lock().activity_calls, 1, "offline node probed once, then backed off");
+        let _ = s.activities().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fakes[2].st.lock().activity_calls, 1, "back-off: no re-probe within 60 s");
+        // The node re-registers: back-off lifted at once, the next read probes it again.
+        fakes[2].st.lock().offline = false;
+        s.node_back_online(["muse@node2".to_string()]);
+        let _ = s.activities().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(fakes[2].st.lock().activity_calls, 2, "re-registered node is probed again");
     }
 }

@@ -29,8 +29,9 @@ pub struct MuseAdapter {
     /// missing when verify ran, and the retry burned the console's
     /// 25 s). The remote page is synced to it asynchronously instead.
     current: Mutex<Option<Task>>,
-    /// Latest async page-sync generation; a newer open cancels older.
-    nav_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Hub-driven page sync (issue #13 #7): generation-checked background navigation that a manual
+    /// navigation cancels; a newer open supersedes an older one.
+    sync: Arc<crate::adapter::RemoteSync>,
     /// chat.history limit; load_older raises it (no cursor observed yet).
     history_limit: Mutex<usize>,
     last_history_count: Mutex<usize>,
@@ -41,7 +42,7 @@ pub struct MuseAdapter {
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)), history_limit: Mutex::new(200), last_history_count: Mutex::new(0), last_runtime_reload: Mutex::new(None) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), sync: crate::adapter::RemoteSync::new(), history_limit: Mutex::new(200), last_history_count: Mutex::new(0), last_runtime_reload: Mutex::new(None) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
@@ -96,6 +97,19 @@ impl MuseAdapter {
     async fn api_write(&self, req: Value) -> Result<Value> { self.api_ms(req, 30_000).await }
     async fn api_quick(&self, req: Value) -> Result<Value> { self.api_ms(req, 8_000).await }
     fn bound(&self) -> Option<Task> { self.current.lock().clone() }
+    /// Session id of the bound task when it is a real thread (Main's synthetic id does not count).
+    fn bound_session_id(&self) -> Option<String> {
+        let t = self.bound()?;
+        if t.kind == TaskKind::Main { return None; }
+        task_identity(&t)
+    }
+    /// `probe` request scoped to the bound thread (see activity()): the page-global activity the
+    /// page reports is only this session's when the page is showing it.
+    fn probe_req(&self) -> Value {
+        let mut req = json!({"op": "probe"});
+        if let Some(id) = self.bound_session_id() { req["sessionId"] = json!(id); }
+        req
+    }
     /// Session id history/send address: the bound task when open_task
     /// ran (Main -> None, api.js resolves the primary session), else
     /// whatever thread the page itself shows.
@@ -106,12 +120,11 @@ impl MuseAdapter {
         }
     }
     /// Sync the remote page to `url` in the background (April: hub
-    /// switching drives the remote session). Delayed so the open's own
-    /// history read queues on the per-tab chain first, and generation-
-    /// checked so rapid switching only navigates to the final target.
+    /// Sync the remote page to `url` in the background (issue #13 #7: only when the user opened the
+    /// session; timing, verification and manual-navigation cancellation live in RemoteSync).
     /// Failure only logs: addressing never depends on the page landing.
     fn sync_page_async(&self, url: String) {
-        crate::adapter::spawn_remote_sync(&self.ctx, self.nav_seq.clone(), url);
+        self.sync.spawn(&self.ctx, url);
     }
     fn activity_from(v: &Value) -> Activity {
         Activity {
@@ -193,9 +206,14 @@ impl SiteAdapter for MuseAdapter {
     }
 
     async fn activity(&self) -> Result<Activity> {
-        let v = self.api_quick(json!({"op": "activity"})).await?;
+        let mut req = json!({"op": "activity"});
+        // Issue #13 #7: the store's isStreaming/pendingSend describe the PAGE's current chat; for a
+        // bound thread the page is not showing, api.js derives busy from that session's own signals.
+        if let Some(id) = self.bound_session_id() { req["sessionId"] = json!(id); }
+        let v = self.api_quick(req).await?;
         Ok(Self::activity_from(&v))
     }
+
 
     async fn recover(&self) -> Result<()> {
         match self.ctx.browse.call("eval", json!({"tab": self.ctx.tab_id, "expression": "document.readyState"}), 8_000).await {
@@ -246,13 +264,25 @@ impl SiteAdapter for MuseAdapter {
     /// rebooting after an earlier navigation — the v0.3.109 timeout:
     /// navigate -> runtime missing -> verify retry -> 25 s). The
     /// remote page is synced asynchronously for April's direct use.
-    async fn open_task(&self, task: &Task) -> Result<()> {
+    async fn open_task(&self, task: &Task) -> Result<()> { self.open_task_following(task, true).await }
+
+    /// Bind the addressed session; navigate only when the USER opened it (`follow`, issue #13 #7).
+    /// History/send go by session_id through the borrowed connection, so opening is instant even while
+    /// the page shows another chat (v0.3.110: a full-page navigation rebooted the app, the gateway
+    /// runtime was missing when verify ran, and the retry burned the console's 25 s). muse cannot yet
+    /// track a non-current session's completion reliably (`tracks_non_current_sessions` = false), so
+    /// background asks keep following the page, exactly as before.
+    async fn open_task_following(&self, task: &Task, follow: bool) -> Result<()> {
         let bound = normalize_open(task)?;
         let url = bound.url.clone().unwrap_or_else(|| HOME.into());
         *self.current.lock() = Some(bound);
-        self.sync_page_async(url);
+        if follow { self.sync_page_async(url); }
         Ok(())
     }
+
+    fn tracks_non_current_sessions(&self) -> bool { false }
+
+    fn note_page_navigated(&self, url: &str) -> bool { self.sync.note_navigated(url) }
 
     async fn send(&self, text: &str) -> Result<Option<String>> {
         if text.trim().is_empty() {
@@ -299,7 +329,7 @@ impl SiteAdapter for MuseAdapter {
     /// shows. The remote page's own session is current_task()'s job
     /// (sidebar ring), kept separate so neither hijacks the other.
     async fn probe(&self) -> Result<Probe> {
-        let v = self.api_quick(json!({"op": "probe"})).await?;
+        let v = self.api_quick(self.probe_req()).await?;
         let task = match self.bound() {
             Some(t) => Some(t),
             None => {
@@ -321,7 +351,7 @@ impl SiteAdapter for MuseAdapter {
     }
 
     async fn signature(&self) -> Result<String> {
-        let v = self.api_quick(json!({"op": "probe"})).await?;
+        let v = self.api_quick(self.probe_req()).await?;
         Ok(v["sig"].as_str().unwrap_or("").to_string())
     }
 
@@ -382,7 +412,7 @@ impl SiteAdapter for MuseAdapter {
         if label.eq_ignore_ascii_case("approve") || label.eq_ignore_ascii_case("deny") {
             bail!("muse: 审批 decide 方法未确认，不能用 approve/deny；选择卡请传选项原文");
         }
-        if !self.shows_task(task).await? { self.open_task(task).await?; }
+        if !self.shows_task(task).await? { self.open_task_following(task, false).await?; }
         // Validate against the pending card in THIS session (same
         // last-card-unselected rule ask uses): stale/selected cards,
         // repeat picks and invalid options error instead of sending

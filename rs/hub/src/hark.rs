@@ -28,8 +28,9 @@ pub struct HarkAdapter {
     has_more: Mutex<bool>,
     /// Messages accumulated across load_older pages, oldest first.
     accumulated: Mutex<Vec<TranscriptMessage>>,
-    /// Latest async page-sync generation; a newer open cancels older.
-    nav_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Hub-driven page sync (issue #13 #7): generation-checked background navigation that a manual
+    /// navigation cancels; a newer open supersedes an older one.
+    sync: Arc<crate::adapter::RemoteSync>,
     /// Last history page per conversation (throttle + 429 stale serve).
     hist_cache: Mutex<std::collections::HashMap<String, HistCache>>,
     /// After a 429, no history request until this instant.
@@ -59,7 +60,7 @@ impl HarkAdapter {
             older: Mutex::new(None),
             has_more: Mutex::new(false),
             accumulated: Mutex::new(Vec::new()),
-            nav_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            sync: crate::adapter::RemoteSync::new(),
             hist_cache: Mutex::new(std::collections::HashMap::new()),
             hist_backoff_until: Mutex::new(None),
             hist_gate: tokio::sync::Mutex::new(()),
@@ -94,7 +95,7 @@ impl HarkAdapter {
     /// so rapid switching only navigates to the final target. Failure
     /// only logs: addressing by conversation id never depends on it.
     fn sync_page_async(&self, url: String) {
-        crate::adapter::spawn_remote_sync(&self.ctx, self.nav_seq.clone(), url);
+        self.sync.spawn(&self.ctx, url);
     }
 
     fn current_id(&self) -> Result<String> {
@@ -306,7 +307,14 @@ impl SiteAdapter for HarkAdapter {
     /// Bind by conversation id and read history by that id; the
     /// remote page is synced asynchronously. No ensure_ready ping
     /// stack — a dead page surfaces as a segmented history error.
-    async fn open_task(&self, task: &Task) -> Result<()> {
+    async fn open_task(&self, task: &Task) -> Result<()> { self.open_task_following(task, true).await }
+
+    /// Bind by conversation id and read history by that id; the remote page is pushed to it only when
+    /// the USER opened it (`follow`, issue #13 #7). hark's status/history are per conversation, so a
+    /// background ask on a conversation the page is not showing is tracked without moving the user's
+    /// tab (`tracks_non_current_sessions` = true). No ensure_ready ping stack — a dead page surfaces
+    /// as a segmented history error.
+    async fn open_task_following(&self, task: &Task, follow: bool) -> Result<()> {
         // Resolve "main"/name-shaped ids from older hub state via the list.
         let resolved = if task.id.len() == 36 {
             task.clone()
@@ -321,9 +329,15 @@ impl SiteAdapter for HarkAdapter {
         *self.has_more.lock() = false;
         self.accumulated.lock().clear();
         self.pending.lock().clear();
-        self.sync_page_async(url);
+        if follow { self.sync_page_async(url); }
         Ok(())
     }
+
+    /// hark's `conversations/status` and `messages/history` are keyed by conversation id: a reply on
+    /// a conversation the page is not showing is tracked from the API alone (issue #13 #7/#8).
+    fn tracks_non_current_sessions(&self) -> bool { true }
+
+    fn note_page_navigated(&self, url: &str) -> bool { self.sync.note_navigated(url) }
 
     async fn send(&self, text: &str) -> Result<Option<String>> {
         let id = self.current_id()?;
@@ -396,7 +410,7 @@ impl SiteAdapter for HarkAdapter {
     }
 
     async fn download_attachment(&self, task: &Task, attachment_name: &str) -> Result<DownloadedFile> {
-        if !self.shows_task(task).await? { self.open_task(task).await?; }
+        if !self.shows_task(task).await? { self.open_task_following(task, false).await?; }
         let tx = self.read_transcript().await?;
         let href = tx.messages.iter().flat_map(|m| m.attachments.iter())
             .find(|a| a.name == attachment_name)
@@ -421,7 +435,7 @@ impl SiteAdapter for HarkAdapter {
     }
 
     async fn upload_files(&self, task: &Task, paths: &[String]) -> Result<()> {
-        if !self.shows_task(task).await? { self.open_task(task).await?; }
+        if !self.shows_task(task).await? { self.open_task_following(task, false).await?; }
         let id = self.current_id()?;
         for path in paths {
             let bytes = std::fs::read(path).map_err(|e| anyhow!("hark upload: cannot read {path}: {e}"))?;

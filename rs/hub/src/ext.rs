@@ -385,6 +385,14 @@ pub struct ExtRegistry {
     /// Fired after pairing/revoke/rename changed the site set: the hub
     /// rebuilds adapters from config.yaml live (no restart).
     pub on_sites_changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Fired (site key, kind) when a page/tab event arrives (issue #13 #4): the hub invalidates that
+    /// site's snapshots itself, so MCP/HTTP callers get fresh state without a console SSE client
+    /// (the SSE loop used to be the only consumer).
+    pub on_page_event: Mutex<Option<Arc<dyn Fn(&str, &str) + Send + Sync>>>,
+    /// Fired (site key, url) when the claim tab navigated or the user activated another tab of the
+    /// site (issue #13 #7): a pending hub-driven navigation for that site is cancelled, so a manual
+    /// switch is never overridden by a late hub navigate.
+    pub on_page_navigated: Mutex<Option<Arc<dyn Fn(&str, &str) + Send + Sync>>>,
     /// init() ran once: later inits (config PUT) must not overwrite live
     /// tokens/provenance with the file's possibly-stale copy.
     initialized: Mutex<bool>,
@@ -403,7 +411,7 @@ impl ExtRegistry {
             status_cache: Arc::default(), generation: AtomicU64::new(1), ping_interval: Mutex::new(Duration::from_millis(PING_INTERVAL_MS)),
             pending_pairs: Mutex::new(Vec::new()), pair_attempts: Mutex::new(HashMap::new()), pair_ttl: Mutex::new(PAIR_TTL), pair_ack_timeout: Mutex::new(Duration::from_secs(8)),
             local_browsers: Mutex::new(Vec::new()), claim_retry: Mutex::new(HashMap::new()), log_limiter: LogLimiter::default(),
-            on_register: Mutex::new(None), on_sites_changed: Mutex::new(None), initialized: Mutex::new(false),
+            on_register: Mutex::new(None), on_sites_changed: Mutex::new(None), on_page_event: Mutex::new(None), on_page_navigated: Mutex::new(None), initialized: Mutex::new(false),
         })
     }
 
@@ -482,6 +490,12 @@ impl ExtRegistry {
         ExtensionCfg { tokens: self.tokens(), auto_tabs: self.auto_tabs.lock().clone(), auto_driver: *self.auto_driver.lock(), local_browsers: self.local_browsers.lock().clone() }
     }
     fn fire_sites_changed(&self) { if let Some(f) = self.on_sites_changed.lock().clone() { f(); } }
+    /// One page event, consumed once by the hub (snapshot invalidation, issue #13 #4) and then
+    /// broadcast to whatever SSE clients are connected.
+    fn fire_page_event(&self, site: &str, kind: &str) {
+        if let Some(f) = self.on_page_event.lock().clone() { f(site, kind); }
+        if let Some(bus) = &self.bus { bus.page_event(site, kind); }
+    }
     /// Live pending pair requests (restart guard: restarting drops them; they re-request after).
     pub fn pending_count(&self) -> usize {
         let now = Instant::now();
@@ -1386,7 +1400,7 @@ impl ExtRegistry {
                 if change == "navigated" {
                     if host_in_url(&url, family_host(family).unwrap_or("")) {
                         conn.claims.lock().insert(family.to_string(), url.clone());
-                        self.last_urls.lock().entry(conn.browser_id.to_string()).or_default().insert(family.to_string(), url);
+                        self.last_urls.lock().entry(conn.browser_id.to_string()).or_default().insert(family.to_string(), url.clone());
                     } else {
                         conn.claims.lock().remove(family);
                         conn.claim_tab.lock().remove(family);
@@ -1421,16 +1435,18 @@ impl ExtRegistry {
                     return;
                 }
                 *self.status_cache.lock() = None;
-                if let Some(bus) = &self.bus {
-                    if let Some(site) = self.site_key_for(&conn.browser_id, family) { bus.page_event(&site, if change == "navigated" || change == "activated" { "navigated" } else { "activity" }); }
+                if let Some(site) = self.site_key_for(&conn.browser_id, family) {
+                    let kind = if change == "navigated" || change == "activated" { "navigated" } else { "activity" };
+                    self.fire_page_event(&site, kind);
+                    // Issue #13 #7: the page moved by itself (user navigation / tab focus): a hub
+                    // navigation still pending for this site must not pull it back afterwards.
+                    if kind == "navigated" { if let Some(f) = self.on_page_navigated.lock().clone() { f(&site, &url); } }
                 }
             }
             "page" => {
                 let Some(family) = known_family(params.get("site").and_then(|s| s.as_str()).unwrap_or("")) else { return };
                 let Some(kind) = known_kind(params.get("kind").and_then(|s| s.as_str()).unwrap_or("")) else { return };
-                if let Some(bus) = &self.bus {
-                    if let Some(site) = self.site_key_for(&conn.browser_id, family) { bus.page_event(&site, kind); }
-                }
+                if let Some(site) = self.site_key_for(&conn.browser_id, family) { self.fire_page_event(&site, kind); }
             }
             "attach" => {
                 let Some(family) = known_family(params.get("site").and_then(|s| s.as_str()).unwrap_or("")) else { return };
