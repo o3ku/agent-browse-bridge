@@ -1249,8 +1249,8 @@ mod tests {
         let resp = http(format!("GET /api/status HTTP/1.1\r\nhost: x\r\nauthorization: Bearer test-token\r\nconnection: close\r\n\r\n")).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(body["caps"]["muse"], json!({"create": true, "stop": false, "rename": false,
-            "archive": false, "unarchive": false, "del": true, "upload": false, "download": true}), "{body}");
+        assert_eq!(body["caps"]["muse"], json!({"create": true, "stop": false, "rename": true,
+            "archive": true, "unarchive": false, "del": true, "upload": false, "download": true}), "{body}");
         assert_eq!(body["caps"]["hark"], json!({"create": true, "stop": false, "rename": true,
             "archive": true, "unarchive": false, "del": true, "upload": true, "download": true}), "{body}");
         // SWR staleness fields per site (issue #13 items 1/2).

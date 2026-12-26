@@ -811,6 +811,27 @@
         const sessionId = req.sessionId || await primarySessionId();
         return JSON.stringify(await stream(text, sessionId));
       }
+      case 'rename': {
+        // Page bundle (2026-12-26): session.rename {session_id, title} → {ok, error}; no `method` echo
+        // (unlike delete/archive/pin). "not available on this VM" comes back as ok:false + error.
+        const sessionId = str(req.sessionId); const title = str(req.title).trim();
+        if (!sessionId || !title) throw new Error('muse api: rename needs sessionId and title');
+        const r = await call('session.rename', { session_id: sessionId, title });
+        if (!r || typeof r !== 'object' || r.ok === false) throw new Error(`muse api: session.rename 未确认（result: ${JSON.stringify(r || null).slice(0, 200)}）`);
+        return JSON.stringify({ ok: true, sessionId, title });
+      }
+      case 'archive':
+      case 'unarchive': {
+        // Page bundle: session.archive {method:"/api/session/archive", session_id} / session.unarchive
+        // {method:"/api/session/unarchive", session_id}; the page awaits the call and treats a throw
+        // (e.g. code voice_call_active) as the failure.
+        const sessionId = str(req.sessionId);
+        if (!sessionId) throw new Error(`muse api: ${req.op} needs sessionId`);
+        const verb = req.op === 'archive' ? 'archive' : 'unarchive';
+        const r = await call(`session.${verb}`, { method: `/api/session/${verb}`, session_id: sessionId });
+        if (r && typeof r === 'object' && r.ok === false) throw new Error(`muse api: session.${verb} 未确认（${JSON.stringify(r).slice(0, 200)}）`);
+        return JSON.stringify({ ok: true, sessionId, archived: verb === 'archive' });
+      }
       case 'delete': {
         const sessionId = str(req.sessionId);
         if (!sessionId) throw new Error('muse api: delete needs sessionId');

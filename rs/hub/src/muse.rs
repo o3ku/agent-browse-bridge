@@ -82,6 +82,19 @@ impl MuseAdapter {
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
     }
+
+    async fn set_archived(&self, task: &Task, archive: bool) -> Result<()> {
+        let id = task_identity(task).ok_or_else(|| anyhow::anyhow!("muse: 任务「{}」没有 thread id，无法{}", task.name, if archive { "归档" } else { "恢复" }))?;
+        if task.kind == TaskKind::Main { bail!("Main chat 不能归档"); }
+        self.ensure_ready().await?;
+        let op = if archive { "archive" } else { "unarchive" };
+        self.api_write(json!({ "op": op, "sessionId": id })).await?;
+        // Archived threads leave sessions.list (and with it the console's list): drop the binding.
+        if archive && self.bound().as_ref().and_then(task_identity).as_deref() == Some(id.as_str()) {
+            *self.current.lock() = None;
+        }
+        Ok(())
+    }
     fn tab_opts(&self) -> crate::browse::TabOpts {
         crate::browse::TabOpts { id: self.ctx.tab_id.clone(), url: HOME.into(), browser: self.ctx.browser.clone(), keep_visible: true, keep_open: true, group: Some(self.ctx.group.clone()) }
     }
@@ -926,20 +939,30 @@ impl SiteAdapter for MuseAdapter {
     }
 
     fn caps(&self) -> Caps {
-        // Only borrowed-connection-confirmed writes. rename/archive/
-        // unarchive/stop methods are unobserved; caps off hides their
+        // Only borrowed-connection-confirmed writes. stop and
+        // unarchive are unobserved/unreachable; caps off hides their
         // console entries instead of offering DOM-era buttons that fail.
         // create goes through the page's own "New side chat" UI (observed
         // 2026-12-26: the button routes to /thread/new and the first composer
         // message there creates a thread), never through a session-less
         // chat.stream (issue #12 review: that may land on Main).
-        Caps { create: true, del: true, download: true, ..Caps::default() }
+        // rename/archive confirmed from the page bundle and live (v0.3.161); unarchive stays off
+        // because archived threads leave sessions.list, so the console has nothing to offer it on.
+        Caps { create: true, del: true, download: true, rename: true, archive: true, ..Caps::default() }
     }
 
     /// New side chat through the page's own UI, with real input (protocol §4):
     /// "New side chat" (data-testid hatch-chat-compose) routes to /thread/new;
     /// the first composer message there creates the thread and the URL becomes
     /// /thread/<id>. No session-less chat.stream (could land on Main).
+    ///
+    /// Safety (2026-12-26: the first version typed into whatever thread the page was
+    /// showing — SongBird received the message and was then renamed/archived/deleted as
+    /// the "new" thread): (1) "New side chat" is clicked unless the page is ALREADY on
+    /// /thread/new, and nothing is typed until the URL is /thread/new — re-checked right
+    /// before the fill; (2) the id the page lands on must be absent from sessions.list
+    /// as it was before the send, else the text went into an existing thread and the
+    /// caller gets an error naming it, never that thread as a created task.
     async fn create_task(&self, first_text: &str) -> Result<Task> {
         let text = first_text.trim();
         if text.is_empty() {
@@ -948,21 +971,30 @@ impl SiteAdapter for MuseAdapter {
         self.ensure_ready().await?;
         let tab = self.ctx.tab_id.clone();
         let composer = "[data-hatch-composer-root] textarea, textarea[placeholder=\"Message\"]";
+        let on_new = |u: &str| u.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').ends_with("/thread/new");
         let new_id = |u: &str| crate::types::url_identity(u).filter(|id| *id != "new");
-        let mut url = self.base().url().await?;
-        if new_id(&url).is_none() {
-            if !url.contains("/thread/new") {
-                self.ctx.browse.click(&tab, "[data-testid=\"hatch-chat-compose\"]").await?;
-            }
-            self.base().wait_for(|| async {
-                Ok(self.base().url().await.map(|u| u.contains("/thread/new")).unwrap_or(false))
-            }, 15_000, false).await?;
-            url = self.base().url().await?;
+        // Every thread that exists before a single character is typed.
+        let known: Vec<Task> = self.list_tasks().await.unwrap_or_default();
+        let url = self.base().url().await?;
+        if !on_new(&url) {
+            self.ctx.browse.click(&tab, "[data-testid=\"hatch-chat-compose\"]").await?;
+        }
+        self.base().wait_for(|| async {
+            Ok(self.base().url().await.map(|u| on_new(&u)).unwrap_or(false))
+        }, 15_000, false).await?;
+        let at_new = self.base().url().await?;
+        if !on_new(&at_new) {
+            bail!("muse: 点「New side chat」后页面没有进入 /thread/new（当前 {at_new}）——为避免发进现有线程已中止，没有输入任何内容");
         }
         let q = format!("!!document.querySelector({})", serde_json::to_string(composer).unwrap_or_default());
         self.base().wait_for(|| async {
             Ok(self.ctx.browse.eval_quick(&tab, &q).await.map(|v| v == json!(true)).unwrap_or(false))
         }, 10_000, false).await?;
+        // Last check before typing: the page must still be on /thread/new.
+        let before = self.base().url().await?;
+        if !on_new(&before) {
+            bail!("muse: 输入前页面已离开 /thread/new（当前 {before}）——已中止，没有输入任何内容");
+        }
         // force: a fresh /thread/new composer is empty; a retry after a failed
         // fill must not prepend to half-typed text.
         self.ctx.browse.fill_submit_selector(&tab, composer, text, true).await?;
@@ -970,8 +1002,13 @@ impl SiteAdapter for MuseAdapter {
             Ok(self.base().url().await.ok().and_then(|u| new_id(&u)).is_some())
         }, 20_000, true).await?;
         let after = self.base().url().await?;
-        let id = new_id(&after).ok_or_else(|| anyhow::anyhow!(
-            "muse: 发出第一条消息后页面没有跳到 /thread/<id>（当前 {after}；从 {url} 进入）；会话可能已创建，请刷新任务列表，不要重复新建"))?;
+        let Some(id) = new_id(&after) else {
+            bail!("muse: 发出第一条消息后页面没有跳到 /thread/<id>（当前 {after}；从 {url} 进入）；会话可能已创建，请刷新任务列表，不要重复新建");
+        };
+        if let Some(existing) = known.iter().find(|t| task_identity(t).as_deref() == Some(id.as_str())) {
+            *self.current.lock() = None;
+            bail!("muse: 第一条消息发进了已有线程「{}」（{id}）而不是新线程——页面在输入前后离开了 /thread/new；请到该线程检查并手动处理，不要重复新建", existing.name);
+        }
         let name: String = text.chars().take(40).collect();
         let task = Task { id: id.clone(), name, kind: TaskKind::Side, url: Some(format!("https://muse.ai/thread/{id}")) };
         *self.current.lock() = Some(task.clone());
@@ -1003,17 +1040,24 @@ impl SiteAdapter for MuseAdapter {
         Ok(DownloadedFile { path: out, file_name, mime })
     }
 
-    async fn rename_task(&self, _task: &Task, _name: &str) -> Result<()> {
-        bail!("muse: 重命名方法未确认（DOM 已删），暂不支持；可在 muse 页面里改名")
+    /// Page-confirmed shapes (2026-12-26 bundle): session.rename {session_id, title} → {ok, error}
+    /// ("not available on this VM" is ok:false); session.archive/unarchive carry the `method` echo
+    /// {method:"/api/session/archive"|"…/unarchive", session_id}. Verified live on a throwaway thread.
+    async fn rename_task(&self, task: &Task, name: &str) -> Result<()> {
+        let title = name.trim();
+        if title.is_empty() { bail!("muse: 新名字不能为空"); }
+        let id = task_identity(task).ok_or_else(|| anyhow::anyhow!("muse: 任务「{}」没有 thread id，无法改名", task.name))?;
+        self.ensure_ready().await?;
+        self.api_write(json!({ "op": "rename", "sessionId": id, "title": title })).await?;
+        if let Some(cur) = self.current.lock().as_mut() {
+            if task_identity(cur).as_deref() == Some(id.as_str()) { cur.name = title.to_string(); }
+        }
+        Ok(())
     }
 
-    async fn archive_task(&self, _task: &Task) -> Result<()> {
-        bail!("muse: 归档方法未确认（DOM 已删），暂不支持；可在 muse 页面里归档")
-    }
+    async fn archive_task(&self, task: &Task) -> Result<()> { self.set_archived(task, true).await }
 
-    async fn unarchive_task(&self, _task: &Task) -> Result<()> {
-        bail!("muse: 恢复归档方法未确认（DOM 已删），暂不支持；可在 muse 页面里恢复")
-    }
+    async fn unarchive_task(&self, task: &Task) -> Result<()> { self.set_archived(task, false).await }
 
     async fn delete_task(&self, task: &Task) -> Result<()> {
         if task.kind == TaskKind::Main { bail!("Main chat 不能删除"); }
@@ -1466,7 +1510,7 @@ mod tests {
         };
         let a = MuseAdapter::new(ctx);
         let caps = a.caps();
-        assert!(caps.create && caps.download && !caps.upload && caps.del, "{caps:?}");
+        assert!(caps.create && caps.download && caps.rename && caps.archive && !caps.unarchive && !caps.upload && caps.del, "{caps:?}");
         // No first message, no side chat: the page creates the thread from the first composer message.
         let err = a.create_task("   ").await.unwrap_err().to_string();
         assert!(err.contains("第一条消息"), "{err}");
