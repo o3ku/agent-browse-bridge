@@ -64,6 +64,10 @@ struct MuseHealth {
     /// second navigation 3 s after a boot sat in the hub's 15 s gate while the page was never-created).
     last_landing_seq: u64,
     recovery_running: bool,
+    /// Consecutive heartbeats that found the gateway disconnected (non-"connecting"): the page's client
+    /// gives up after its own retries ("Automatic gateway reconnect attempts exhausted") and only a document
+    /// reload brings it back; the debugger recovery cannot (2026-12-27 07:36: list failed instantly for good).
+    disconnected_beats: u64,
     /// Last proactive attach after an extension re-registration (register + claim both report it).
     last_reconnect_attach: Option<std::time::Instant>,
     last_activity: Option<Value>,
@@ -204,7 +208,33 @@ impl MuseAdapter {
         // ops (a queued write may still drain later — never resend it).
         // A hub navigation in flight lands on the page anyway (and the landing boot revives the runtime):
         // a reload on top of it only collides (2026-12-26 08:31: reload + navigate raced, remote sync 21 s).
-        if (msg.contains("before Noise connected") || msg.contains("connectionState=error") || msg.contains("gateway reconnecting")) && !self.nav.pending() {
+        let exhausted = msg.contains("reconnect attempts exhausted");
+        if (msg.contains("before Noise connected") || msg.contains("connectionState=error") || msg.contains("gateway reconnecting") || exhausted) && !self.nav.pending() {
+            if exhausted {
+                // The page's gateway client has stopped trying: no attach can revive it, only a reload.
+                if self.claim_runtime_reload() {
+                    (self.ctx.log)(format!("{}: muse gateway 重连已放弃（attempts exhausted），reload 页面后重试 {}", self.ctx.site, op));
+                    if lane == Lane::User {
+                        if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
+                            (self.ctx.log)(format!("{}: gateway reload 失败：{re}", self.ctx.site));
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                            if !is_write_op(&op) {
+                                return match self.api_once_lane(req, budget_ms.max(20_000), heartbeat).await {
+                                    Ok(v) => { self.note_success(&op, &v); Ok(v) }
+                                    Err(re) => Err(re),
+                                };
+                            }
+                        }
+                    } else {
+                        let b = self.ctx.browse.clone(); let tab = self.ctx.tab_id.clone(); let site = self.ctx.site.clone(); let log = self.ctx.log.clone();
+                        tokio::spawn(async move { if let Err(re) = b.reload(&tab).await { log(format!("{site}: gateway reload（后台）失败：{re}")); } });
+                        if is_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
+                        return Err(e);
+                    }
+                }
+                return Err(e);
+            }
             // The gateway dropped its realtime link (idle hidden tab, ~10 min cadence). The debugger
             // recovery revives it in ~1 s without a document reload (focus emulation; the 2026-12-26
             // 14:45 reload raced a running recovery, re-landed the page and cost the open its 22 s).
@@ -487,6 +517,7 @@ impl MuseAdapter {
         let mut h = self.health.lock();
         h.timeout_streak = 0;
         h.fast_fail_streak = 0;
+        h.disconnected_beats = 0;
         h.last_success = Some(std::time::Instant::now());
         h.breaker_until = None;
         if op == "activity" { h.last_activity = Some(v.clone()); }
@@ -497,6 +528,7 @@ impl MuseAdapter {
         let mut h = self.health.lock();
         h.timeout_streak = 0;
         h.fast_fail_streak = 0;
+        h.disconnected_beats = 0;
         h.last_success = Some(std::time::Instant::now());
         h.breaker_until = None;
     }
@@ -784,12 +816,22 @@ impl SiteAdapter for MuseAdapter {
             // itself: 2026-12-26 00:07, ten minutes after a page reload every op still answered "Too many
             // requests queued before Noise connected". One conventional reload per window, like
             // runtime-never-created; the next heartbeat re-checks.
+            let beats = { let mut h = self.health.lock(); h.disconnected_beats = h.disconnected_beats.saturating_add(1); h.disconnected_beats };
             if state != "connecting" && self.claim_runtime_reload() {
-                // Debugger recovery (focus emulation) revives the link in ~1 s with the document intact;
-                // the conventional reload is the fallback the api path takes if a recovery fails.
-                // Background task: a heartbeat never waits (nor reloads the user's page on its own).
-                (self.ctx.log)(format!("{}: muse gateway connectionState={}，debugger 恢复（后台）", self.ctx.site, state));
-                self.spawn_debugger_recovery("runtime_never_created_after_reload", 1, "heartbeat");
+                if beats >= 2 {
+                    // Second disconnected beat in a row after a recovery in between: the page's client has
+                    // given up reconnecting (attempts exhausted); only a document reload brings it back.
+                    // Background: a heartbeat never waits, and the user's page is reloaded only when it is
+                    // already unable to reach the gateway at all.
+                    (self.ctx.log)(format!("{}: muse gateway connectionState={} 连续 {beats} 次，reload 页面（后台）", self.ctx.site, state));
+                    let b = self.ctx.browse.clone(); let tab = self.ctx.tab_id.clone(); let site = self.ctx.site.clone(); let log = self.ctx.log.clone();
+                    tokio::spawn(async move { if let Err(re) = b.reload(&tab).await { log(format!("{site}: heartbeat gateway reload 失败：{re}")); } });
+                } else {
+                    // Debugger recovery (focus emulation) revives the link in ~1 s with the document intact;
+                    // the conventional reload is the fallback the api path takes if a recovery fails.
+                    (self.ctx.log)(format!("{}: muse gateway connectionState={}，debugger 恢复（后台）", self.ctx.site, state));
+                    self.spawn_debugger_recovery("runtime_never_created_after_reload", 1, "heartbeat");
+                }
             }
             bail!("muse gateway disconnected (connectionState={state})");
         }
