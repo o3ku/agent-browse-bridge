@@ -634,6 +634,7 @@ export class DebuggerSessions {
     const request = this.beginRequest(site);
     let session = null;
     let createdAttach = false;
+    let reusedAttach = false;
     let focusEnabled = false;
     try {
       result.tab = await opts.tabState?.().catch(() => null);
@@ -652,7 +653,7 @@ export class DebuggerSessions {
         return result;
       }
       const before = this.sessions.get(site);
-      const alreadyAttached = !!(before?.attached && before.tabId === tabId && !before.closing && !before.dead);
+      const alreadyAttached = reusedAttach = !!(before?.attached && before.tabId === tabId && !before.closing && !before.dead);
       try {
         session = await this.ensureAttached(site, tabId);
       } catch (e) {
@@ -721,10 +722,13 @@ export class DebuggerSessions {
       // attached with focus emulation on for the requested window (cap 30 min); any request re-arms the
       // idle timer from the window's end, the user focusing the tab or a navigation detaches at once.
       const keepMs = Math.min(30 * 60_000, Math.max(0, Number(opts.keepAttachedMs) || 0));
-      const keep = result.recovered && keepMs > 0 && session && focusEnabled && createdAttach
+      // A session that was already attached (kept by an earlier recovery, attachment surviving a hub
+      // restart) gets its window extended instead of being left to the idle timer (0.4.44: the reconnect
+      // re-attach found the old session, "reused" it and left_attached_idle → detached 8 s later).
+      const keep = result.recovered && keepMs > 0 && session && focusEnabled && (createdAttach || reusedAttach)
         && this.sessions.get(site) === session && session.attached && !session.closing && !session.dead;
       if (keep) {
-        session.keepAttachedUntil = this.now() + keepMs;
+        session.keepAttachedUntil = Math.max(session.keepAttachedUntil || 0, this.now() + keepMs);
         result.detach = 'kept_attached';
         result.keepAttachedMs = keepMs;
         this.armIdle(session);

@@ -4680,6 +4680,20 @@ await test('recover_runtime keepAttachedMs: a recovered hidden tab stays attache
   await timers.advance(3_000);
   await flush();
   assert.ok(!adapter.dbgAttached.has(61), 'detached when the keep window expires');
+  // 0.4.44: a keep request on an ALREADY kept session (hub restart -> ext_reconnect re-attach 10 s into a
+  // 20 s window) reuses it and extends the window instead of leaving it to the 8 s idle timer.
+  await timers.advance(60_000); // out of the previous recovery's cooldown
+  r = await tabs.recoverRuntime({ ...params, keepAttachedMs: 20_000 }, {});
+  assert.equal(r.attach, 'attached');
+  await timers.advance(10_000); await flush();
+  assert.ok(adapter.dbgAttached.has(61), 'inside the first keep window ' + JSON.stringify(r));
+  r = await tabs.recoverRuntime({ ...params, reason: 'ext_reconnect', keepAttachedMs: 20_000, skipIfActive: true }, {});
+  assert.equal(r.attach, 'reused', 'hub restart re-attach finds the kept session');
+  assert.equal(r.detach, 'kept_attached', 'and extends it');
+  await timers.advance(11_000); await flush(); // past the first window's end
+  assert.ok(adapter.dbgAttached.has(61), 'extended window keeps the session attached past the first end');
+  await timers.advance(10_000); await flush(); // past the extended end (10 s + 20 s)
+  assert.ok(!adapter.dbgAttached.has(61), 'detached when the extended window expires');
   // Again, then the user opens the tab: detach at once (the page is visible, keeps its runtime itself).
   await timers.advance(60_000);
   r = await tabs.recoverRuntime({ ...params, keepAttachedMs: 600_000 }, {});

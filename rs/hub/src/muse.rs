@@ -938,8 +938,16 @@ impl SiteAdapter for MuseAdapter {
     }
 
 
+    /// Stop the run on the bound thread: chat.cancel {session_id} (the page's own stop, observed in the
+    /// 2026-12-26 bundle before every side-chat delete). sessions.stop() already made sure the page shows
+    /// the thread; address the id explicitly anyway.
     async fn stop(&self) -> Result<()> {
-        bail!("muse: 停止生成的方法未确认（DOM 已删），暂不支持；可在 muse 页面里停止")
+        self.ensure_ready().await?;
+        let mut req = json!({ "op": "stop" });
+        if let Some(id) = self.addressed_session_id().await { req["sessionId"] = json!(id); }
+        let v = self.api_write(req).await?;
+        if v["cancelled"].as_bool() == Some(false) { bail!("muse: chat.cancel 返回 cancelled=false（没有进行中的生成）"); }
+        Ok(())
     }
 
     async fn upload_files(&self, _task: &Task, _paths: &[String]) -> Result<()> {
@@ -993,7 +1001,7 @@ impl SiteAdapter for MuseAdapter {
         // chat.stream (issue #12 review: that may land on Main).
         // rename/archive confirmed from the page bundle and live (v0.3.161); unarchive stays off
         // because archived threads leave sessions.list, so the console has nothing to offer it on.
-        Caps { create: true, del: true, download: true, rename: true, archive: true, ..Caps::default() }
+        Caps { create: true, del: true, download: true, rename: true, archive: true, stop: true, ..Caps::default() }
     }
 
     /// New side chat through the page's own UI, with real input (protocol §4):
@@ -1040,9 +1048,30 @@ impl SiteAdapter for MuseAdapter {
         if !on_new(&before) {
             bail!("muse: 输入前页面已离开 /thread/new（当前 {before}）——已中止，没有输入任何内容");
         }
-        // force: a fresh /thread/new composer is empty; a retry after a failed
-        // fill must not prepend to half-typed text.
-        self.ctx.browse.fill_submit_selector(&tab, composer, text, true).await?;
+        // Type without submitting, verify the box holds exactly the text, THEN press Enter (2026-12-26
+        // 22:57: the /thread/new composer is re-mounted right after the route lands, and text inserted
+        // into the dying instance was lost — Enter went to an empty box and no thread was created).
+        // force: a fresh composer is empty; a retry clears before typing, never prepends.
+        let fill = json!({ "tab": tab, "selector": composer, "value": text, "submit": false, "force": true });
+        let value_expr = format!("(() => {{ const el = document.querySelector({}); return el ? String(el.value || '') : ''; }})()", serde_json::to_string(composer).unwrap_or_default());
+        let mut in_box = String::new();
+        self.ctx.browse.call("fill", fill.clone(), 120_000).await?;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                self.ctx.browse.call("fill", fill.clone(), 120_000).await?;
+            }
+            in_box = self.ctx.browse.eval_quick(&tab, &value_expr).await.ok()
+                .and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+            if in_box.trim() == text { break; }
+        }
+        if in_box.trim() != text {
+            bail!("muse: 输入框内容与要发送的文本不一致（{} 字 vs {} 字），已中止未发送", in_box.chars().count(), text.chars().count());
+        }
+        if !on_new(&self.base().url().await?) {
+            bail!("muse: 发送前页面已离开 /thread/new——已中止，未发送");
+        }
+        self.ctx.browse.press(&tab, composer, "Enter").await?;
         self.base().wait_for(|| async {
             Ok(self.base().url().await.ok().and_then(|u| new_id(&u)).is_some())
         }, 20_000, true).await?;
@@ -1164,7 +1193,7 @@ fn addressed_id(bound: Option<&Task>, page_url: &str) -> Option<String> {
 }
 
 fn is_poll_op(op: &str) -> bool { matches!(op, "activity" | "probe" | "ping") }
-fn is_write_op(op: &str) -> bool { matches!(op, "send" | "decide" | "delete" | "create") }
+fn is_write_op(op: &str) -> bool { matches!(op, "send" | "decide" | "delete" | "create" | "stop" | "rename" | "archive" | "unarchive") }
 
 /// executeScript itself hung (frozen/sleeping renderer): the eval
 /// never returned. A queued deadline expiry is NOT this — the page
@@ -1555,7 +1584,7 @@ mod tests {
         };
         let a = MuseAdapter::new(ctx);
         let caps = a.caps();
-        assert!(caps.create && caps.download && caps.rename && caps.archive && !caps.unarchive && !caps.upload && caps.del, "{caps:?}");
+        assert!(caps.create && caps.download && caps.rename && caps.archive && caps.stop && !caps.unarchive && !caps.upload && caps.del, "{caps:?}");
         // No first message, no side chat: the page creates the thread from the first composer message.
         let err = a.create_task("   ").await.unwrap_err().to_string();
         assert!(err.contains("第一条消息"), "{err}");

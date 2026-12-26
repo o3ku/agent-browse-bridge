@@ -811,6 +811,14 @@
         const sessionId = req.sessionId || await primarySessionId();
         return JSON.stringify(await stream(text, sessionId));
       }
+      case 'stop': {
+        // Page bundle: chat.cancel {session_id} → {cancelled}; the page calls it before deleting a side
+        // chat and for its own stop button. No `method` echo.
+        const sessionId = str(req.sessionId) || await primarySessionId();
+        if (!sessionId) throw new Error('muse api: stop needs sessionId');
+        const r = await call('chat.cancel', { session_id: sessionId });
+        return JSON.stringify({ ok: true, cancelled: !(r && typeof r === 'object' && r.cancelled === false) });
+      }
       case 'rename': {
         // Page bundle (2026-12-26): session.rename {session_id, title} → {ok, error}; no `method` echo
         // (unlike delete/archive/pin). "not available on this VM" comes back as ok:false + error.
