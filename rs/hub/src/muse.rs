@@ -56,6 +56,9 @@ struct MuseHealth {
     last_debugger_recovery: Option<std::time::Instant>,
     /// Last post-landing boot recovery (own short cooldown: every full navigation of muse needs it).
     last_landing_recovery: Option<std::time::Instant>,
+    /// Landing count the last boot ran for: a new landing may boot again at once (2026-12-26 10:29: a
+    /// second navigation 3 s after a boot sat in the hub's 15 s gate while the page was never-created).
+    last_landing_seq: u64,
     recovery_running: bool,
     last_activity: Option<Value>,
     last_probe: Option<Value>,
@@ -169,7 +172,7 @@ impl MuseAdapter {
                 }
                 let recovery = spawn_recovery(
                     self.ctx.clone(), self.health.clone(), self.heal.clone(),
-                    "eval_timeout_streak", streak, &op, false).await;
+                    "eval_timeout_streak", streak, &op, false, 0).await;
                 if recovery["recovered"].as_bool() == Some(true) && !is_write_op(&op) {
                     return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                 }
@@ -204,15 +207,16 @@ impl MuseAdapter {
             // the debugger ladder (it skips its own reload stage for this reason). A skipped attempt
             // (cooldown) falls through to the conventional reload below. Within the first 12 s the app may
             // still be creating its runtime: wait for it (≤8 s) instead of booting under it.
+            let seq = self.nav.landed_count();
             let recovery = if self.nav.landed_within(12_000) {
                 let (ctx, health, heal) = (self.ctx.clone(), self.health.clone(), self.heal.clone());
-                match tokio::spawn(async move { landing_wait_and_boot(ctx, health, heal, std::time::Duration::from_secs(8)).await }).await {
+                match tokio::spawn(async move { landing_wait_and_boot(ctx, health, heal, std::time::Duration::from_secs(3), seq).await }).await {
                     Ok(v) => v,
                     Err(e) => json!({"recovered": false, "stage": "task", "error": {"code": "task_failed", "message": e.to_string()}}),
                 }
             } else {
                 spawn_recovery(self.ctx.clone(), self.health.clone(), self.heal.clone(),
-                    "runtime_never_created_after_reload", 1, &op, true).await
+                    "runtime_never_created_after_reload", 1, &op, true, seq).await
             };
             if recovery["recovered"].as_bool() == Some(true) {
                 return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
@@ -235,7 +239,7 @@ impl MuseAdapter {
             if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
                 let recovery = spawn_recovery(
                     self.ctx.clone(), self.health.clone(), self.heal.clone(),
-                    "runtime_never_created_after_reload", 1, &op, false).await;
+                    "runtime_never_created_after_reload", 1, &op, false, 0).await;
                 if recovery["recovered"].as_bool() == Some(true) {
                     return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                 }
@@ -255,7 +259,7 @@ impl MuseAdapter {
                         // provably never reached the gateway.
                         let recovery = spawn_recovery(
                             self.ctx.clone(), self.health.clone(), self.heal.clone(),
-                            "runtime_never_created_after_reload", 1, &op, false).await;
+                            "runtime_never_created_after_reload", 1, &op, false, 0).await;
                         if recovery["recovered"].as_bool() == Some(true) {
                             return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                         }
@@ -269,7 +273,7 @@ impl MuseAdapter {
                             self.ctx.site, op, streak, breaker_ms));
                         let recovery = spawn_recovery(
                             self.ctx.clone(), self.health.clone(), self.heal.clone(),
-                            "runtime_never_created_after_reload", streak, &op, false).await;
+                            "runtime_never_created_after_reload", streak, &op, false, 0).await;
                         if recovery["recovered"].as_bool() == Some(true) && !is_write_op(&op) {
                             return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                         }
@@ -415,7 +419,7 @@ impl MuseAdapter {
         let heal = self.heal.clone();
         let op = op.to_string();
         tokio::spawn(async move {
-            run_debugger_recovery(ctx, health, heal, reason, trigger_count, &op, false).await;
+            run_debugger_recovery(ctx, health, heal, reason, trigger_count, &op, false, 0).await;
         });
     }
 
@@ -485,15 +489,15 @@ impl MuseAdapter {
     /// checked so rapid switching only navigates to the final target.
     /// Failure only logs: addressing never depends on the page landing.
     fn sync_page_async(&self, url: String) {
-        crate::adapter::spawn_remote_sync_on_landed(&self.ctx, self.nav.clone(), url, Some(Box::new({ let s = self.ctx.clone(); let h = self.health.clone(); let x = self.heal.clone(); move || Self::landing_boot(s.clone(), h.clone(), x.clone()) })));
+        crate::adapter::spawn_remote_sync_on_landed(&self.ctx, self.nav.clone(), url, Some(Box::new({ let s = self.ctx.clone(); let h = self.health.clone(); let x = self.heal.clone(); let nav_count = self.nav.clone(); move || Self::landing_boot(s.clone(), h.clone(), x.clone(), nav_count.landed_count()) })));
     }
 
     /// After any full navigation of the muse page (hub-issued or the user's own click/reload), give the
     /// app ~1.5 s to create its gateway runtime; if it did not (the recurring never-created state of a
     /// background tab after a full load, 2026-12-26), run the debugger boot right away so the next user
     /// op does not have to fail first. Gated inside `run_debugger_recovery` (single-flight, 15 s).
-    fn landing_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>) {
-        tokio::spawn(async move { landing_wait_and_boot(ctx, health, heal, std::time::Duration::from_secs(10)).await; });
+    fn landing_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>, landing_seq: u64) {
+        tokio::spawn(async move { landing_wait_and_boot(ctx, health, heal, std::time::Duration::from_secs(3), landing_seq).await; });
     }
     fn activity_from(v: &Value) -> Activity {
         Activity {
@@ -559,7 +563,9 @@ impl SiteAdapter for MuseAdapter {
         // like a hub-issued one (2026-12-26 09:0x: SongBird thread opened by hand -> every hub op
         // "never-created" until a reload ladder ran): boot it proactively too.
         if crate::util::url_host(url).as_deref() == Some("muse.ai") {
-            Self::landing_boot(self.ctx.clone(), self.health.clone(), self.heal.clone());
+            // A landing like any other for the gate (manual clicks do not go through spawn_remote_sync).
+            self.nav.note_landed();
+            Self::landing_boot(self.ctx.clone(), self.health.clone(), self.heal.clone(), self.nav.landed_count());
         }
     }
 
@@ -1017,7 +1023,7 @@ fn command_outcome(v: &Value, method: &str) -> &'static str {
 /// adapter. Always returns a structured result (never Err) so callers
 /// can fold it into the original error without losing it.
 async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>,
-    reason: &str, trigger_count: u64, op: &str, landing: bool) -> Value {
+    reason: &str, trigger_count: u64, op: &str, landing: bool, landing_seq: u64) -> Value {
     if health.lock().recovery_running {
         // Another op is recovering this page right now (2026-12-26 09:45: the landing boot and an open
         // converged on the same never-created page; the loser failed the open with "恢复中" while the
@@ -1042,7 +1048,8 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         // uncreated until the debugger ladder runs (2026-12-26), so the 60 s general cooldown must not
         // strand the user after a switch.
         let on_cooldown = if landing {
-            h.last_landing_recovery.is_some_and(|t| now.duration_since(t) < LANDING_RECOVERY_COOLDOWN)
+            // Once per landing: a newer document (counter moved) may boot immediately.
+            h.last_landing_recovery.is_some_and(|t| now.duration_since(t) < LANDING_RECOVERY_COOLDOWN) && h.last_landing_seq == landing_seq
         } else {
             h.last_debugger_recovery.is_some_and(|t| now.duration_since(t) < RECOVERY_COOLDOWN)
         };
@@ -1052,7 +1059,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
                 "error": {"code": "recovery_cooldown", "message": "debugger recovery cooldown"}});
         }
         h.recovery_running = true;
-        if landing { h.last_landing_recovery = Some(now); } else { h.last_debugger_recovery = Some(now); }
+        if landing { h.last_landing_recovery = Some(now); h.last_landing_seq = landing_seq; } else { h.last_debugger_recovery = Some(now); }
         // Polls answer stale while recovery runs instead of stacking
         // evals behind the attach/reload.
         h.breaker_until = Some(now + std::time::Duration::from_secs(45));
@@ -1162,7 +1169,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
 /// (2026-12-26 09:35): the ladder reloaded the fresh page, left it never-created again and the 15 s
 /// landing gate turned every op into "恢复中". Returns the recovery result, or `recovered: true` when the
 /// runtime came up by itself.
-async fn landing_wait_and_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>, wait: std::time::Duration) -> Value {
+async fn landing_wait_and_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>, wait: std::time::Duration, landing_seq: u64) -> Value {
     let t0 = std::time::Instant::now();
     loop {
         let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 2_000}).to_string())]).unwrap_or_default();
@@ -1176,7 +1183,7 @@ async fn landing_wait_and_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         if t0.elapsed() >= wait { break; }
         tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
     }
-    run_debugger_recovery(ctx, health, heal, "runtime_never_created_after_reload", 1, "landing", true).await
+    run_debugger_recovery(ctx, health, heal, "runtime_never_created_after_reload", 1, "landing", true, landing_seq).await
 }
 
 /// Run one recovery in its own task and await it: a caller that is cancelled (the console's 22 s open/read
@@ -1184,9 +1191,9 @@ async fn landing_wait_and_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
 /// finishes, logs and clears its own flags (2026-12-26 08:26: cancelled attempts kept the landing slot on
 /// cooldown and nothing ever recovered the page).
 async fn spawn_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>,
-    reason: &'static str, trigger_count: u64, op: &str, landing: bool) -> Value {
+    reason: &'static str, trigger_count: u64, op: &str, landing: bool, landing_seq: u64) -> Value {
     let op = op.to_string();
-    match tokio::spawn(async move { run_debugger_recovery(ctx, health, heal, reason, trigger_count, &op, landing).await }).await {
+    match tokio::spawn(async move { run_debugger_recovery(ctx, health, heal, reason, trigger_count, &op, landing, landing_seq).await }).await {
         Ok(v) => v,
         Err(e) => json!({"recovered": false, "stage": "task", "error": {"code": "task_failed", "message": e.to_string()}}),
     }

@@ -59,12 +59,19 @@ pub struct NavSync {
     /// When the last hub-issued navigation landed on its target (muse: a fresh page whose gateway
     /// runtime may need the debugger ladder rather than another reload).
     last_landed: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// Monotonic count of landings (hub-issued or manual): the muse landing boot is gated once per landing.
+    landed_count: std::sync::atomic::AtomicU64,
 }
 impl NavSync {
     /// A hub navigation is registered and not yet finished/cancelled.
     pub fn pending(&self) -> bool { self.pending.lock().is_some() }
     /// A hub navigation just landed on its target.
-    pub fn note_landed(&self) { *self.last_landed.lock() = Some(std::time::Instant::now()); }
+    pub fn note_landed(&self) {
+        *self.last_landed.lock() = Some(std::time::Instant::now());
+        self.landed_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// How many landings happened so far (see `note_landed`).
+    pub fn landed_count(&self) -> u64 { self.landed_count.load(std::sync::atomic::Ordering::SeqCst) }
     /// True when a hub navigation landed within `ms`.
     pub fn landed_within(&self, ms: u64) -> bool {
         self.last_landed.lock().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(ms))
