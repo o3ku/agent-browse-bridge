@@ -389,6 +389,9 @@ pub trait SiteAdapter: Send + Sync {
     async fn activity(&self) -> Result<Activity>;
     /// Probe the page with a tiny eval; anything but a prompt answer reopens the tab.
     async fn recover(&self) -> Result<()>;
+    /// The extension (re)registered for this site's browser: a new hub process or extension
+    /// reload dropped every debugger attachment the old connection owned. Default: nothing.
+    async fn on_ext_reconnect(&self) {}
     /// Low-priority page heartbeat (default every 15 s): muse checks
     /// gateway runtime snapshot health, hark a lightweight status
     /// call. Must not queue ahead of user ops. Returns the raw ping

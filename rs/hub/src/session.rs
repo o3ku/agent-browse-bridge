@@ -534,6 +534,10 @@ impl Sessions {
             self.invalidate_activity(&site);
             self.fresh_probe_and_list(&site);
             self.hub.bus.page_event(&site, "reconnected", None);
+            // The new connection owns no debugger attachments: muse re-establishes its kept one now (hidden
+            // tab) instead of after the first failed op. No site lock: the adapter only spawns a task, and a
+            // user op already holding the lock (an 8 s probe timeout right after the restart) must not drop it.
+            if let Ok(a) = self.hub.adapter(site.as_str()) { tokio::spawn(async move { a.on_ext_reconnect().await; }); }
         }
     }
 

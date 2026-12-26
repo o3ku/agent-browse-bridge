@@ -4548,6 +4548,14 @@ await test('debugger recovery: narrow trigger, CDP wake, reload, detach, cooldow
   await assert.rejects(tabs.recoverRuntime({ ...params('probe-ok'), reason: 'business_error' }, {}),
     (e) => e.code === 'invalid_params');
   assert.equal(adapter.dbg('attach').length, 0);
+  // skipIfActive (0.4.42): the user is looking at the tab -> nothing attached, structured skip.
+  tab.active = true;
+  const sk = await tabs.recoverRuntime({ ...params('probe-ok'), skipIfActive: true }, {});
+  assert.equal(sk.skipped, true, 'skipIfActive: skipped');
+  assert.equal(sk.stage, 'tab_active');
+  assert.equal(sk.error?.code, 'tab_active');
+  assert.equal(adapter.dbg('attach').length, 0, 'skipIfActive: no attach');
+  tab.active = false;
   tab.discarded = true;
   adapter.evalImpl = async (tabId, expression) => {
     if (expression === 'probe-ok') return JSON.stringify({ ok: true });

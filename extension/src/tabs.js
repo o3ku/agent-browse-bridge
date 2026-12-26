@@ -1261,6 +1261,9 @@ export class TabManager {
       abandoned: () => !!context?.abandoned,
       // hub: keep the recovered hidden tab attached (focus emulation on) for this long (protocol §4, 0.4.40)
       keepAttachedMs: Number.isSafeInteger(params?.keepAttachedMs) ? Math.max(0, params.keepAttachedMs) : 0,
+      // hub (ext 0.4.42): proactive re-attach after a hub restart must not put the automation banner on a
+      // tab the user is looking at; skipped with stage=tab_active, nothing attached.
+      skipIfActive: params?.skipIfActive === true,
     });
   }
 

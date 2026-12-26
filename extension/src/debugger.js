@@ -17,8 +17,14 @@ export const DEFAULT_IDLE_DETACH_MS = 8_000; // protocol §6: 5-10 s, hub policy
 export const RUNTIME_RECOVERY_REASON = 'runtime_never_created_after_reload';
 export const EVAL_TIMEOUT_RECOVERY_REASON = 'eval_timeout_streak';
 export const STARTUP_RECOVERY_REASON = 'startup_health_check';
-export const RUNTIME_RECOVERY_REASONS = new Set([RUNTIME_RECOVERY_REASON, EVAL_TIMEOUT_RECOVERY_REASON, STARTUP_RECOVERY_REASON]);
+// hub 0.3.162 / ext 0.4.42: the hub process restarted (or the extension reloaded) and owns no attachments;
+// it asks for the kept attachment back right away. One request per reconnection (the hub dedupes for 15 s),
+// so it gets a short cooldown instead of the 60 s that guards against attach storms on a frozen tab.
+export const EXT_RECONNECT_REASON = 'ext_reconnect';
+export const EXT_RECONNECT_COOLDOWN_MS = 10_000;
+export const RUNTIME_RECOVERY_REASONS = new Set([RUNTIME_RECOVERY_REASON, EVAL_TIMEOUT_RECOVERY_REASON, STARTUP_RECOVERY_REASON, EXT_RECONNECT_REASON]);
 export const RUNTIME_RECOVERY_COOLDOWN_MS = 60_000;
+export const recoveryCooldownMs = (reason) => reason === EXT_RECONNECT_REASON ? EXT_RECONNECT_COOLDOWN_MS : RUNTIME_RECOVERY_COOLDOWN_MS;
 const ATTACH_TIMEOUT_MS = 4_000; // bounded attach (idea: anomalyco/browse, MIT)
 
 const REF_RE = /^(e\d+|a\d+|f[0-9a-f]+)$/;
@@ -544,7 +550,7 @@ export class DebuggerSessions {
       const shared = await existing.promise;
       return { ...shared, coalesced: true };
     }
-    if (existing && now - existing.startedAt < RUNTIME_RECOVERY_COOLDOWN_MS) {
+    if (existing && now - existing.startedAt < recoveryCooldownMs(reason)) {
       const skipped = {
         recovered: false, skipped: true, reason, triggerCount: opts.triggerCount || 0,
         stage: 'cooldown', attach: 'not_attempted', commands: [], probes: [],
@@ -557,6 +563,8 @@ export class DebuggerSessions {
     }
     const entry = { promise: null, startedAt: now };
     entry.promise = this.recoverRuntimeOnce(site, tabId, opts)
+      // A tab_active skip attached nothing: it must not start the 60 s cooldown a real attempt needs.
+      .then((r) => { if (r?.stage === 'tab_active' && this.runtimeRecoveries.get(site) === entry) this.runtimeRecoveries.delete(site); return r; })
       .finally(() => { if (this.runtimeRecoveries.get(site) === entry) entry.promise = null; });
     this.runtimeRecoveries.set(site, entry);
     return entry.promise;
@@ -629,6 +637,14 @@ export class DebuggerSessions {
     let focusEnabled = false;
     try {
       result.tab = await opts.tabState?.().catch(() => null);
+      if (opts.skipIfActive && result.tab?.active === true) {
+        result.skipped = true;
+        result.stage = 'tab_active';
+        result.attach = 'not_attempted';
+        result.detach = 'not_needed';
+        result.error = { code: 'tab_active', message: 'tab is active (the user is looking at it); recovery skipped, nothing attached' };
+        return result;
+      }
       if (opts.abandoned?.()) {
         result.skipped = true;
         result.stage = 'abandoned_before_attach';

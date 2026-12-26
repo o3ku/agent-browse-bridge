@@ -883,7 +883,7 @@ async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, 
     }
     if v["recovered"].as_bool() != Some(true) {
         let result = ctx.browse.recover_runtime(
-            &ctx.tab_id, "eval_timeout_streak", trigger_count, &probe, &probe, 0).await;
+            &ctx.tab_id, "eval_timeout_streak", trigger_count, &probe, &probe, 0, false).await;
         v = match result {
             Ok(v) => v,
             Err(e) => {

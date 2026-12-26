@@ -60,6 +60,8 @@ struct MuseHealth {
     /// second navigation 3 s after a boot sat in the hub's 15 s gate while the page was never-created).
     last_landing_seq: u64,
     recovery_running: bool,
+    /// Last proactive attach after an extension re-registration (register + claim both report it).
+    last_reconnect_attach: Option<std::time::Instant>,
     last_activity: Option<Value>,
     last_probe: Option<Value>,
 }
@@ -680,6 +682,49 @@ impl SiteAdapter for MuseAdapter {
         }
     }
 
+    /// A hub restart (update, /api/restart) or extension reload hands the site a new connection whose
+    /// debugger attachments are all gone; a hidden muse tab then loses its Noise link, and until now the
+    /// first user op paid for it (2026-12-26: 1–2 min of "页面正在恢复" after every restart). Re-establish
+    /// the kept attachment right away, in the background — but only while the tab is hidden (the extension
+    /// checks tab.active: a visible tab keeps its runtime by itself and would only get the automation banner).
+    async fn on_ext_reconnect(&self) {
+        let ctx = self.ctx.clone();
+        let health = self.health.clone();
+        let heal = self.heal.clone();
+        let tab = self.ctx.tab_id.clone();
+        tokio::spawn(async move {
+            // register + claim both report the reconnection: one attach per 15 s is enough.
+            if health.lock().last_reconnect_attach.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15)) {
+                (ctx.log)(format!("{}: 扩展重新连接；刚恢复过，不重复附着", ctx.site));
+                return;
+            }
+            health.lock().last_reconnect_attach = None;
+            let probe = |wait_ms: u64| ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": wait_ms}).to_string())]).unwrap_or_default();
+            let t0 = std::time::Instant::now();
+            // ext 0.4.42: reason ext_reconnect (10 s cooldown instead of 60 s) and skipIfActive — the extension
+            // checks tab.active itself (document.visibilityState is useless here: a kept attachment emulates
+            // "visible") and skips with stage=tab_active.
+            let result = ctx.browse.recover_runtime(&tab, "ext_reconnect", 1, &probe(4_000), &probe(8_000), MUSE_KEEP_ATTACHED_MS, true).await;
+            match result {
+                Ok(v) => {
+                    let recovered = v["recovered"].as_bool() == Some(true);
+                    let tab_active = v["stage"].as_str() == Some("tab_active");
+                    // Dedupe only what actually happened: a cooldown skip must not swallow the retry a second
+                    // handshake (extension auto-reload) brings 4 s later.
+                    if recovered || tab_active { health.lock().last_reconnect_attach = Some(std::time::Instant::now()); }
+                    (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result={} stage={} attach={} detach={} ms={}",
+                        ctx.site, if recovered { "recovered" } else if v["skipped"].as_bool() == Some(true) { "skipped" } else { "failed" },
+                        v["stage"].as_str().unwrap_or(""), v["attach"].as_str().unwrap_or(""), v["detach"].as_str().unwrap_or(""), t0.elapsed().as_millis()));
+                    if recovered {
+                        { let mut h = health.lock(); h.timeout_streak = 0; h.breaker_until = None; }
+                        // Same settle the ladder gives: the page rebuilds its runtime object for a second after attach.
+                        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                    }
+                }
+                Err(e) => (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result=failed stage=request ms={} err={}", ctx.site, t0.elapsed().as_millis(), e)),
+            }
+        });
+    }
     /// Runtime health, not just page reachability: api.js ping waits
     /// briefly for the gateway snapshot (waking a released runtime),
     /// so runtime-not-found enters the reload/debugger ladder on the
@@ -1259,7 +1304,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         // stay attached with focus emulation on for 10 min after a recovery (any op re-arms the idle timer;
         // the user opening the tab or a navigation detaches at once — extension 0.4.40).
         let result = ctx.browse.recover_runtime(
-            &ctx.tab_id, reason, trigger_count, &probe(4_000), &probe(8_000), MUSE_KEEP_ATTACHED_MS).await;
+            &ctx.tab_id, reason, trigger_count, &probe(4_000), &probe(8_000), MUSE_KEEP_ATTACHED_MS, false).await;
         v = match result {
             Ok(v) => v,
             Err(e) => {
