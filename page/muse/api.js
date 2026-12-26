@@ -83,6 +83,20 @@
     if (name === 'chat.subscribe' && params && Array.isArray(params.capabilities) && params.capabilities.length) {
       set('subscribeCaps', params.capabilities);
     }
+    // Attachment shapes are not guessed either: record the page's own upload/attach calls and any
+    // chat.stream that carries attachment-ish keys (params slimmed: no binary, strings cut at 200).
+    if (params && typeof params === 'object') {
+      const keys = Object.keys(params);
+      if (/upload|attach|file|media|image/i.test(name) || keys.some((k) => /attach|files|images|uploads/i.test(k))) {
+        const slim = JSON.parse(JSON.stringify(params, (k, v) => (typeof v === 'string' && v.length > 200) ? v.slice(0, 200) + '…'
+          : (v instanceof Blob || v instanceof ArrayBuffer || ArrayBuffer.isView(v)) ? `<${v.constructor.name} ${v.size || v.byteLength}>` : v) || 'null');
+        const samples = Array.isArray(ctx.uploadSamples) ? ctx.uploadSamples : [];
+        if (!samples.some((s) => s.name === name && JSON.stringify(s.params) === JSON.stringify(slim))) {
+          ctx.uploadSamples = [...samples, { name, params: slim, result: topKeys(result), at: Date.now() }].slice(-8);
+          changed = true;
+        }
+      }
+    }
     if (changed) saveCtx();
   };
   const wrapSnapshot = (snap) => {
@@ -692,6 +706,12 @@
               path: rel || null,
             };
           };
+          // User-sent attachments arrive only as inline markers in display_text ("[image:image/png
+          // workspace/user/media_library/image/x.png]\n[file:text/markdown workspace/…]"): turn them into
+          // attachments too (bytes via the same fs.raw path), and strip the markers from the text.
+          const MARK = /\[(image|file|video|audio):([^\]\s]+)\s+([^\]]+)\]/g;
+          const inline = [];
+          text = text.replace(MARK, (_, kind, mime, path) => { inline.push(attachmentOf({ path: path.trim(), mime: mime.trim(), label: '' }, kind === 'image' ? 'image' : 'file')); return ''; }).replace(/^[ \t]+\n|[ \t]+\n/g, '\n').trim();
           const options = findOptions(m.data) || findOptions(m.widget) || findOptions(payload);
           if (!text && options) {
             text = str(m.title, m.data && (m.data.title || m.data.question || m.data.prompt),
@@ -719,6 +739,7 @@
             attachments: [
               ...images.map((im) => attachmentOf(im, 'image')),
               ...(file ? [attachmentOf(file, 'file')] : []),
+              ...inline,
             ],
           });
         }

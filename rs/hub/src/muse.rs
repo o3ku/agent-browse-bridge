@@ -41,6 +41,10 @@ pub struct MuseAdapter {
     health: Arc<Mutex<MuseHealth>>,
     /// Error-page / freeze reload rate limits (crate::heal).
     heal: Arc<crate::heal::HealState>,
+    /// Files landed in the composer through `upload_files` and not yet sent: the next send goes through the
+    /// composer (real input, attachments included) instead of chat.stream, whose attachment params are
+    /// unobserved.
+    composer_files: Mutex<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -79,10 +83,49 @@ const FAST_FAIL_BREAKER_STREAK: u64 = 3;
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(60), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(60), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()), composer_files: Mutex::new(Vec::new()) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
+    }
+    /// Real-input send through the composer (attachments included). Typed without submitting, the box is
+    /// verified, Enter is pressed on it; the sent message is then found in a fresh history by its text
+    /// among user messages that were not there before. Returns the history-space id.
+    async fn composer_send(&self, text: &str) -> Result<Option<String>> {
+        let tab = self.ctx.tab_id.clone();
+        let composer = "[data-hatch-composer-root] textarea, textarea[placeholder=\"Message\"]";
+        let (before, _) = self.history_messages().await?;
+        let before_ids: std::collections::HashSet<String> = before.iter().map(|m| m.id.clone()).collect();
+        let fill = json!({ "tab": tab, "selector": composer, "value": text, "submit": false, "force": true });
+        let value_expr = format!("(() => {{ const el = document.querySelector({}); return el ? String(el.value || '') : ''; }})()", serde_json::to_string(composer).unwrap_or_default());
+        let mut in_box = String::new();
+        self.ctx.browse.call("fill", fill.clone(), 120_000).await?;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                self.ctx.browse.call("fill", fill.clone(), 120_000).await?;
+            }
+            in_box = self.ctx.browse.eval_quick(&tab, &value_expr).await.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+            if in_box.trim() == text.trim() { break; }
+        }
+        if in_box.trim() != text.trim() {
+            bail!("muse: 输入框内容与要发送的文本不一致（{} 字 vs {} 字），已中止未发送", in_box.chars().count(), text.chars().count());
+        }
+        self.ctx.browse.press(&tab, composer, "Enter").await?;
+        let wanted = text.trim().to_string();
+        let t0 = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let (msgs, _) = self.history_messages().await.unwrap_or((Vec::new(), false));
+            // The page rewrites the user text with attachment markers ("[image:image/png workspace/…]\n…"),
+            // so "contains" it is; a new user message that contains the typed text is the one just sent.
+            if let Some(m) = msgs.iter().find(|m| m.role == "user" && !before_ids.contains(&m.id) && m.text.contains(&wanted)) {
+                return Ok(Some(m.id.clone()));
+            }
+            if t0.elapsed() > std::time::Duration::from_secs(15) {
+                bail!("muse: 已按 Enter 但 15 s 内转录里没有出现这条用户消息（附件可能仍在上传）；不要重复发送，先刷新转录");
+            }
+        }
     }
 
     async fn set_archived(&self, task: &Task, archive: bool) -> Result<()> {
@@ -690,7 +733,6 @@ impl SiteAdapter for MuseAdapter {
     async fn on_ext_reconnect(&self) {
         let ctx = self.ctx.clone();
         let health = self.health.clone();
-        let heal = self.heal.clone();
         let tab = self.ctx.tab_id.clone();
         tokio::spawn(async move {
             // register + claim both report the reconnection: one attach per 15 s is enough.
@@ -818,7 +860,14 @@ impl SiteAdapter for MuseAdapter {
 
     async fn send(&self, text: &str) -> Result<Option<String>> {
         if text.trim().is_empty() {
-            bail!("muse: 附件发送方法未确认，暂不支持只发附件（文本发送走 chat.stream）");
+            bail!("muse: 请输入文字再发送（附件随文字一起发）");
+        }
+        // Files staged by upload_files go out through the composer (the page's own send carries them);
+        // chat.stream's attachment params are unobserved, so it stays text-only.
+        if !self.composer_files.lock().is_empty() {
+            let r = self.composer_send(text).await;
+            self.composer_files.lock().clear();
+            return r;
         }
         let act = self.activity().await.unwrap_or_default();
         if let Some(b) = &act.blocked { bail!("muse: 无法发送——{b}"); }
@@ -950,9 +999,25 @@ impl SiteAdapter for MuseAdapter {
         Ok(())
     }
 
-    async fn upload_files(&self, _task: &Task, _paths: &[String]) -> Result<()> {
-        bail!("muse: 附件上传方法未确认（DOM 已删），暂不支持；文本发送不受影响")
+    /// Attach files the way a user does: the composer's own file input takes them (extension `upload` =
+    /// DOM.setFileInputFiles on input[type=file]), the page runs its own upload RPC and shows the chips.
+    /// The following send then goes through the composer (see `send`).
+    async fn upload_files(&self, task: &Task, paths: &[String]) -> Result<()> {
+        if paths.is_empty() { return Ok(()); }
+        self.ensure_ready().await?;
+        if !self.shows_task(task).await.unwrap_or(false) { self.open_task_following(task, true).await?; }
+        // The composer must be on screen: wait for its textarea like create does.
+        let q = "!!document.querySelector('[data-hatch-composer-root] textarea, textarea[placeholder=\"Message\"]')";
+        let ready = self.base().wait_for(|| async { Ok(self.ctx.browse.eval_quick(&self.ctx.tab_id, q).await.map(|v| v == json!(true)).unwrap_or(false)) }, 10_000, true).await?;
+        if !ready { bail!("muse: 页面上没有找到输入框（{}），无法附加文件", task.name); }
+        let files: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+        let n = files.len();
+        self.ctx.browse.upload(&self.ctx.tab_id, files.clone()).await?;
+        { self.composer_files.lock().extend(files); }
+        (self.ctx.log)(format!("{}: {} 个文件已放进输入框（composer），随下一条消息发送", self.ctx.site, n));
+        Ok(())
     }
+
 
     async fn decide(&self, task: &Task, _message_id: &str, option: &str) -> Result<String> {
         let label = option.trim().to_string();
@@ -1001,7 +1066,7 @@ impl SiteAdapter for MuseAdapter {
         // chat.stream (issue #12 review: that may land on Main).
         // rename/archive confirmed from the page bundle and live (v0.3.161); unarchive stays off
         // because archived threads leave sessions.list, so the console has nothing to offer it on.
-        Caps { create: true, del: true, download: true, rename: true, archive: true, stop: true, ..Caps::default() }
+        Caps { create: true, del: true, download: true, rename: true, archive: true, stop: true, upload: true, ..Caps::default() }
     }
 
     /// New side chat through the page's own UI, with real input (protocol §4):
@@ -1584,7 +1649,7 @@ mod tests {
         };
         let a = MuseAdapter::new(ctx);
         let caps = a.caps();
-        assert!(caps.create && caps.download && caps.rename && caps.archive && caps.stop && !caps.unarchive && !caps.upload && caps.del, "{caps:?}");
+        assert!(caps.create && caps.download && caps.rename && caps.archive && caps.stop && caps.upload && !caps.unarchive && caps.del, "{caps:?}");
         // No first message, no side chat: the page creates the thread from the first composer message.
         let err = a.create_task("   ").await.unwrap_err().to_string();
         assert!(err.contains("第一条消息"), "{err}");
