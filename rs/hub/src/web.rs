@@ -484,6 +484,8 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
             // future safe, the page keeps recovering in the background, the next click succeeds.
             "open" => within_console_budget(deps.sessions.open(&r), &r.site).await.map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
             "read" => within_console_budget(deps.sessions.read(&r), &r.site).await.map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
+            // (re-added 2026-12-26: dropped by the v0.3.142 edit above — "加载更早" answered 404 since)
+            "older" => within_console_budget(deps.sessions.older(&r), &r.site).await,
             "send" => {
                 let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
                 let files: Vec<String> = v.get("files").and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -1160,7 +1162,53 @@ mod tests {
         assert!(pending_card_json(&selected).is_none());
     }
 
+    /// Regression (2026-12-26): the v0.3.142 budget edit dropped the `older` arm from the session-op
+    /// dispatch, so the console's 加载更早 answered 404 "unknown session op" for ten versions.
     #[tokio::test]
+    async fn session_ops_route_table_covers_older_open_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bus = Arc::new(crate::hub::Bus::default());
+        let mut adapters: HashMap<String, Arc<dyn crate::adapter::SiteAdapter>> = HashMap::new();
+        adapters.insert("muse".into(), Arc::new(CapsFake { site: "muse".into(), caps: crate::adapter::Caps::default() }));
+        let hub = Hub::new(adapters, crate::types::TrackerOptions::default(), bus.clone());
+        let sessions = Sessions::with_prevent_sleep(hub.clone(), false);
+        let browse = Arc::new(crate::browse::Browse::new("http://127.0.0.1:1".into(), String::new(), None, false, Arc::new(|_| {})));
+        let ext = ext::ExtRegistry::new(Arc::new(|_| {}), Some(bus));
+        *browse.ext.lock() = Some(ext.clone());
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let deps = Arc::new(WebDeps {
+            cfg: Config::default(), cfg_path: PathBuf::from("config.yaml"), token: "test-token".into(),
+            hub, sessions, browse, started_at: std::time::Instant::now(),
+            public_dir: PathBuf::from("public"),
+            sites: Arc::new(Mutex::new(vec![("muse".into(), "muse".into(), None)])),
+            reload_sites: Arc::new(|| {}), updater: crate::update::Updater::new(), ext,
+            port: Arc::new(Mutex::new(port)),
+        });
+        tokio::spawn(serve(deps, format!("127.0.0.1:{port}").parse().unwrap(), Arc::new(|_| {})));
+        let http = |req: String| async move {
+            for _ in 0..50 {
+                if let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    c.write_all(req.as_bytes()).await.unwrap();
+                    let mut out = String::new();
+                    tokio::time::timeout(std::time::Duration::from_secs(5), c.read_to_string(&mut out)).await.expect("http response").unwrap();
+                    return out;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("hub did not start on {port}");
+        };
+        for op in ["older", "open", "read"] {
+            let body = format!("{{\"site\":\"muse\",\"name\":\"Main chat\"}}");
+            let resp = http(format!("POST /api/session/{op} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer test-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())).await;
+            let status = resp.lines().next().unwrap_or("");
+            assert!(!status.contains(" 404"), "{op} must be routed (404 = dropped from the dispatch table): {status}");
+            assert!(!resp.contains("unknown session op"), "{op}: {resp}");
+        }
+        let body = "{\"site\":\"muse\",\"name\":\"Main chat\"}";
+        let resp = http(format!("POST /api/session/bogus HTTP/1.1\r\nhost: x\r\nauthorization: Bearer test-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())).await;
+        assert!(resp.contains("unknown session op"), "genuinely unknown ops still say so: {resp}");
+    }
+
     async fn status_http_carries_full_caps_and_muse_create_errors() {
         use crate::adapter::Caps;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
