@@ -202,9 +202,18 @@ impl MuseAdapter {
             // about the early state, it only spends ~20 s and the reload window (2026-12-26: muse open →
             // never-created → reload → still never-created → debugger, 90 s with cooldowns). Straight to
             // the debugger ladder (it skips its own reload stage for this reason). A skipped attempt
-            // (cooldown) falls through to the conventional reload below.
-            let recovery = spawn_recovery(self.ctx.clone(), self.health.clone(), self.heal.clone(),
-                "runtime_never_created_after_reload", 1, &op, true).await;
+            // (cooldown) falls through to the conventional reload below. Within the first 12 s the app may
+            // still be creating its runtime: wait for it (≤8 s) instead of booting under it.
+            let recovery = if self.nav.landed_within(12_000) {
+                let (ctx, health, heal) = (self.ctx.clone(), self.health.clone(), self.heal.clone());
+                match tokio::spawn(async move { landing_wait_and_boot(ctx, health, heal, std::time::Duration::from_secs(8)).await }).await {
+                    Ok(v) => v,
+                    Err(e) => json!({"recovered": false, "stage": "task", "error": {"code": "task_failed", "message": e.to_string()}}),
+                }
+            } else {
+                spawn_recovery(self.ctx.clone(), self.health.clone(), self.heal.clone(),
+                    "runtime_never_created_after_reload", 1, &op, true).await
+            };
             if recovery["recovered"].as_bool() == Some(true) {
                 return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
             }
@@ -484,19 +493,7 @@ impl MuseAdapter {
     /// background tab after a full load, 2026-12-26), run the debugger boot right away so the next user
     /// op does not have to fail first. Gated inside `run_debugger_recovery` (single-flight, 15 s).
     fn landing_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>) {
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-            let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 3_000}).to_string())]).unwrap_or_default();
-            match ctx.browse.eval_timeout(&ctx.tab_id, &probe, 8_000).await {
-                Ok(v) => {
-                    let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-                    if !s.contains("never-created") && !s.contains("\"error\"") { return; }
-                }
-                Err(_) => {}
-            }
-            let r = run_debugger_recovery(ctx, health, heal, "runtime_never_created_after_reload", 1, "landing", true).await;
-            let _ = r;
-        });
+        tokio::spawn(async move { landing_wait_and_boot(ctx, health, heal, std::time::Duration::from_secs(10)).await; });
     }
     fn activity_from(v: &Value) -> Activity {
         Activity {
@@ -1146,6 +1143,28 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         v["error"]["code"].as_str().map(|c| format!(" error_code={c}")).unwrap_or_default(),
     ));
     v
+}
+
+/// After a full navigation give the app time to create its runtime (poll the api ping), then run the
+/// debugger boot only if it is still never-created. A probe at 1.5 s caught the app mid-boot
+/// (2026-12-26 09:35): the ladder reloaded the fresh page, left it never-created again and the 15 s
+/// landing gate turned every op into "恢复中". Returns the recovery result, or `recovered: true` when the
+/// runtime came up by itself.
+async fn landing_wait_and_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>, wait: std::time::Duration) -> Value {
+    let t0 = std::time::Instant::now();
+    loop {
+        let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 2_000}).to_string())]).unwrap_or_default();
+        match ctx.browse.eval_timeout(&ctx.tab_id, &probe, 6_000).await {
+            Ok(v) => {
+                let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                if !s.contains("never-created") && !s.contains("\"error\"") { return json!({"recovered": true, "stage": "app-booted"}); }
+            }
+            Err(_) => {}
+        }
+        if t0.elapsed() >= wait { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+    }
+    run_debugger_recovery(ctx, health, heal, "runtime_never_created_after_reload", 1, "landing", true).await
 }
 
 /// Run one recovery in its own task and await it: a caller that is cancelled (the console's 22 s open/read
