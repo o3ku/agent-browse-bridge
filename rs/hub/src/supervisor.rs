@@ -609,10 +609,10 @@ fn iso_now() -> String {
     format!("{y:04}-{m:02}-{dd:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, (rem % 3600) / 60, rem % 60, d.subsec_millis())
 }
 
+/// Local calendar date for the log file name. Was the UTC day (`as_secs() / 86_400`), so a hub started
+/// at 00:05 local kept writing yesterday's file (2026-12-26, issue #18).
 fn date_today() -> String {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let (y, m, dd) = civil_from_days((d.as_secs() / 86_400) as i64);
-    format!("{y:04}-{m:02}-{dd:02}")
+    chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
 /// Howard Hinnant's civil_from_days: days since 1970-01-01 -> (year, month, day).

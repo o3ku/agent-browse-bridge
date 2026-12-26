@@ -112,7 +112,7 @@ impl Updater {
             s.latest.is_none()
         };
         let resolved = if needs_check { self.check().await? } else { None };
-        let tag = {
+        let _latest = {
             let s = self.state.lock();
             match &s.latest {
                 Some(l) if newer(l, CURRENT) => l.clone(),

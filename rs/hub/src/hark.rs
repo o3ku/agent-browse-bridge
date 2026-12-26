@@ -133,6 +133,13 @@ impl HarkAdapter {
         // Browser error page (site unreachable): the op never reached the page's JS, so a reload + retry
         // is safe for every op, writes included. Rate-limited to one reload per window per site.
         if crate::heal::is_error_page(&msg) {
+            // Only a user op waits for the reload inline; polls/heartbeats start the single-flight
+            // background heal and answer now (see muse::api_ms_lane).
+            if lane != Lane::User {
+                self.heal.spawn_error_page_reload(self.ctx.browse.clone(), &self.ctx.tab_id, &self.ctx.site, self.ctx.log.clone());
+                if is_hark_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
+                return Err(e);
+            }
             return self.heal_error_page(req, budget_ms, &op, lane).await;
         }
         if !eval_timeout_error(&msg) {
@@ -165,7 +172,7 @@ impl HarkAdapter {
                 self.spawn_recovery(streak, &op);
                 return Ok(self.stale_poll_value(&op));
             }
-            let recovery = run_hark_recovery(
+            let recovery = spawn_recovery(
                 self.ctx.clone(), self.health.clone(), self.heal.clone(), streak, &op).await;
             if recovery["recovered"].as_bool() == Some(true) && !is_hark_write_op(&op) {
                 return match self.api_once_lane(req, budget_ms.max(15_000), heartbeat).await {
@@ -191,12 +198,15 @@ impl HarkAdapter {
     /// document, retry the op once; a page that still fails to load gets a message naming the cause.
     async fn heal_error_page(&self, req: Value, budget_ms: u64, op: &str, lane: Lane) -> Result<Value> {
         let site = self.ctx.site.clone();
-        if self.heal.begin_error_page_reload() {
+        if let Some(guard) = self.heal.begin_error_page_reload() {
             (self.ctx.log)(format!("{}: 页面停在浏览器错误页，reload 自愈后重试 {}", site, op));
+            // The guard clears `busy` even if this future is dropped mid-reload.
             if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 15_000).await {
-                (self.ctx.log)(format!("{}: 错误页 reload 自愈：{re}", site));
+                (self.ctx.log)(format!("op=error_page_reload site={site} op={op} result=failed err={re}"));
+            } else {
+                (self.ctx.log)(format!("op=error_page_reload site={site} op={op} result=reloaded"));
             }
-            self.heal.end_error_page_reload();
+            drop(guard);
         } else if self.heal.error_page_busy() {
             // Another op is reloading this page right now: wait for it, then retry.
             let idle = self.heal.wait_error_page_idle(15_000).await;
@@ -792,6 +802,17 @@ fn command_outcome(v: &Value, method: &str) -> &'static str {
 /// brief lifecycle/focus attach, status-ping probe, reload under
 /// attach only if needed, detach. Publishes recovered/recovery_failed
 /// so Sessions/console refresh availability (never faked).
+/// Run one recovery in its own task and await it (see muse::spawn_recovery): a cancelled caller must not
+/// abort the attach/probe/detach sequence halfway.
+async fn spawn_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, heal: Arc<crate::heal::HealState>,
+    trigger_count: u64, op: &str) -> Value {
+    let op = op.to_string();
+    match tokio::spawn(async move { run_hark_recovery(ctx, health, heal, trigger_count, &op).await }).await {
+        Ok(v) => v,
+        Err(e) => json!({"recovered": false, "stage": "task", "error": {"code": "task_failed", "message": e.to_string()}}),
+    }
+}
+
 async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, heal: Arc<crate::heal::HealState>,
     trigger_count: u64, op: &str) -> Value {
     {
@@ -809,6 +830,9 @@ async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, 
         h.last_recovery = Some(now);
         h.breaker_until = Some(now + std::time::Duration::from_secs(45));
     }
+    // Cleared on drop even if the awaiting op is cancelled (see muse::run_debugger_recovery).
+    // (`_running_guard` — not `let _` — so it lives to the end of the function.)
+    let _running_guard = crate::heal::OnDrop::new({ let health = health.clone(); move || { health.lock().recovery_running = false; } });
     let t0 = std::time::Instant::now();
     let probe = ctx.pages.render_with("hark/api",
         &[("req", json!({"op": "ping"}).to_string())]).unwrap_or_default();

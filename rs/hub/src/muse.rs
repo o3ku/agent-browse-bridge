@@ -115,12 +115,22 @@ impl MuseAdapter {
         // Browser error page (site unreachable): the op never reached the page's JS, so a reload + retry
         // is safe for every op, writes included. Rate-limited to one reload per window per site.
         if crate::heal::is_error_page(&msg) {
+            // Only a user op waits for the reload inline; polls/heartbeats start the single-flight
+            // background heal and answer now (2026-12-26: a 15 s reload inside the 4 s activity cap was
+            // dropped mid-way and left the site wedged on its error page for two hours).
+            if lane != Lane::User {
+                self.heal.spawn_error_page_reload(self.ctx.browse.clone(), &self.ctx.tab_id, &self.ctx.site, self.ctx.log.clone());
+                if is_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
+                return Err(e);
+            }
             return self.heal_error_page(req, budget_ms, &op, lane).await;
         }
         // Gateway realtime link down ("Too many requests queued before Noise connected"): nothing reaches the
         // gateway until the page reloads (2026-12-26). One reload per window, then a single retry for read
         // ops (a queued write may still drain later — never resend it).
-        if msg.contains("before Noise connected") && self.claim_runtime_reload() {
+        // A hub navigation in flight lands on the page anyway (and the landing boot revives the runtime):
+        // a reload on top of it only collides (2026-12-26 08:31: reload + navigate raced, remote sync 21 s).
+        if (msg.contains("before Noise connected") || msg.contains("connectionState=error") || msg.contains("gateway reconnecting")) && !self.nav.pending() && self.claim_runtime_reload() {
             (self.ctx.log)(format!("{}: muse gateway 未连接（Noise），reload 页面自愈后重试 {}", self.ctx.site, op));
             if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
                 (self.ctx.log)(format!("{}: gateway reload 失败：{re}", self.ctx.site));
@@ -157,7 +167,7 @@ impl MuseAdapter {
                     self.spawn_debugger_recovery("eval_timeout_streak", streak, &op);
                     return Ok(self.stale_poll_value(&op));
                 }
-                let recovery = run_debugger_recovery(
+                let recovery = spawn_recovery(
                     self.ctx.clone(), self.health.clone(), self.heal.clone(),
                     "eval_timeout_streak", streak, &op, false).await;
                 if recovery["recovered"].as_bool() == Some(true) && !is_write_op(&op) {
@@ -193,7 +203,7 @@ impl MuseAdapter {
             // never-created → reload → still never-created → debugger, 90 s with cooldowns). Straight to
             // the debugger ladder (it skips its own reload stage for this reason). A skipped attempt
             // (cooldown) falls through to the conventional reload below.
-            let recovery = run_debugger_recovery(self.ctx.clone(), self.health.clone(), self.heal.clone(),
+            let recovery = spawn_recovery(self.ctx.clone(), self.health.clone(), self.heal.clone(),
                 "runtime_never_created_after_reload", 1, &op, true).await;
             if recovery["recovered"].as_bool() == Some(true) {
                 return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
@@ -214,7 +224,7 @@ impl MuseAdapter {
             // times out, after which a write outcome is unknown.
             (self.ctx.log)(format!("{}: gateway runtime 未创建，reload 页面自愈后重试", self.ctx.site));
             if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
-                let recovery = run_debugger_recovery(
+                let recovery = spawn_recovery(
                     self.ctx.clone(), self.health.clone(), self.heal.clone(),
                     "runtime_never_created_after_reload", 1, &op, false).await;
                 if recovery["recovered"].as_bool() == Some(true) {
@@ -234,7 +244,7 @@ impl MuseAdapter {
                         // Still no runtime after conventional reload:
                         // last-resort debugger recovery. The write
                         // provably never reached the gateway.
-                        let recovery = run_debugger_recovery(
+                        let recovery = spawn_recovery(
                             self.ctx.clone(), self.health.clone(), self.heal.clone(),
                             "runtime_never_created_after_reload", 1, &op, false).await;
                         if recovery["recovered"].as_bool() == Some(true) {
@@ -248,7 +258,7 @@ impl MuseAdapter {
                         (self.ctx.log)(format!(
                             "op=muse_eval_circuit site={} muse_op={} streak={} breaker_ms={} result=open",
                             self.ctx.site, op, streak, breaker_ms));
-                        let recovery = run_debugger_recovery(
+                        let recovery = spawn_recovery(
                             self.ctx.clone(), self.health.clone(), self.heal.clone(),
                             "runtime_never_created_after_reload", streak, &op, false).await;
                         if recovery["recovered"].as_bool() == Some(true) && !is_write_op(&op) {
@@ -274,12 +284,15 @@ impl MuseAdapter {
     /// names the cause instead of the raw scripting error.
     async fn heal_error_page(&self, req: Value, budget_ms: u64, op: &str, lane: Lane) -> Result<Value> {
         let site = self.ctx.site.clone();
-        if self.heal.begin_error_page_reload() {
+        if let Some(guard) = self.heal.begin_error_page_reload() {
             (self.ctx.log)(format!("{}: 页面停在浏览器错误页，reload 自愈后重试 {}", site, op));
+            // The guard clears `busy` even if this future is dropped mid-reload.
             if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 15_000).await {
-                (self.ctx.log)(format!("{}: 错误页 reload 自愈：{re}", site));
+                (self.ctx.log)(format!("op=error_page_reload site={site} op={op} result=failed err={re}"));
+            } else {
+                (self.ctx.log)(format!("op=error_page_reload site={site} op={op} result=reloaded"));
             }
-            self.heal.end_error_page_reload();
+            drop(guard);
         } else if self.heal.error_page_busy() {
             // Another op is reloading this page right now (2026-12-25 night: a second reload 36 s in
             // reset the first one's load): wait for it, then retry.
@@ -1029,6 +1042,9 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         // evals behind the attach/reload.
         h.breaker_until = Some(now + std::time::Duration::from_secs(45));
     }
+    // Cleared on drop even if the awaiting op is cancelled (poll futures die at the hub's 4 s cap).
+    // (`_running_guard` — not `let _` — so it lives to the end of the function.)
+    let _running_guard = crate::heal::OnDrop::new({ let health = health.clone(); move || { health.lock().recovery_running = false; } });
     let t0 = std::time::Instant::now();
     let probe = |wait_ms: u64| {
         ctx.pages.render_with("muse/api",
@@ -1124,6 +1140,19 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         v["error"]["code"].as_str().map(|c| format!(" error_code={c}")).unwrap_or_default(),
     ));
     v
+}
+
+/// Run one recovery in its own task and await it: a caller that is cancelled (the console's 22 s open/read
+/// cap, the hub's 4 s activity cap) must not abort the attach/probe/detach sequence halfway — the task
+/// finishes, logs and clears its own flags (2026-12-26 08:26: cancelled attempts kept the landing slot on
+/// cooldown and nothing ever recovered the page).
+async fn spawn_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>,
+    reason: &'static str, trigger_count: u64, op: &str, landing: bool) -> Value {
+    let op = op.to_string();
+    match tokio::spawn(async move { run_debugger_recovery(ctx, health, heal, reason, trigger_count, &op, landing).await }).await {
+        Ok(v) => v,
+        Err(e) => json!({"recovered": false, "stage": "task", "error": {"code": "task_failed", "message": e.to_string()}}),
+    }
 }
 
 /// api.js marker for "runtime never created, reload required" —

@@ -478,9 +478,12 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
             return Ok(eresp(StatusCode::BAD_REQUEST, "newName is required"));
         }
         let result: anyhow::Result<Value> = match op.as_str() {
-            "open" => deps.sessions.open(&r).await.map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
-            "read" => deps.sessions.read(&r).await.map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
-            "older" => deps.sessions.older(&r).await,
+            // The console gives open/read 25 s (issue #17: a read that stacked reload + debugger recovery
+            // ran 56 s; the console had already shown 请求超时 and restored the old selection). Answer
+            // within 22 s with the reason instead — the adapter's recovery guards make the dropped
+            // future safe, the page keeps recovering in the background, the next click succeeds.
+            "open" => within_console_budget(deps.sessions.open(&r), &r.site).await.map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
+            "read" => within_console_budget(deps.sessions.read(&r), &r.site).await.map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
             "send" => {
                 let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
                 let files: Vec<String> = v.get("files").and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -639,6 +642,17 @@ fn mcp_transcript(v: &Value, limit: usize) -> (String, Value) {
     let head = format!("task: {} ({}) · showing: {} · activity: {}", v["task"]["name"].as_str().unwrap_or(""), v["url"].as_str().unwrap_or(""),
         v["showing"].as_bool().unwrap_or(false), v["activity"]["text"].as_str().filter(|t| !t.is_empty()).unwrap_or(if v["activity"]["busy"].as_bool() == Some(true) { "busy" } else { "idle" }));
     (format!("{head}\n\n{}", lines.join("\n\n")), json!({ "task": v["task"], "url": v["url"], "showing": v["showing"], "activity": v["activity"], "messages": structured }))
+}
+
+/// Open/read answer the console within its own budget (25 s) or say why (issue #17). The page-side
+/// recovery the adapter started keeps running; its guards reset the flags when this future is dropped.
+const CONSOLE_OP_BUDGET_MS: u64 = 22_000;
+
+async fn within_console_budget<T>(fut: impl std::future::Future<Output = anyhow::Result<T>>, site: &str) -> anyhow::Result<T> {
+    match tokio::time::timeout(std::time::Duration::from_millis(CONSOLE_OP_BUDGET_MS), fut).await {
+        Ok(r) => r,
+        Err(_) => Err(anyhow::anyhow!("[{site}] 页面正在恢复（重新加载/启动中），{CONSOLE_OP_BUDGET_MS} ms 内未完成；页面会在后台继续恢复，请稍候再点一次")),
+    }
 }
 
 async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Value {

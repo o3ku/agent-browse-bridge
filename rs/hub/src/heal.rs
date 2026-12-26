@@ -18,6 +18,7 @@
 use crate::browse::Browse;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// `chrome.scripting.executeScript` on a tab that shows the browser's own error page.
@@ -42,19 +43,37 @@ pub struct HealState {
 impl HealState {
     pub fn new() -> Self { Self::default() }
 
-    /// True when this caller may perform the error-page reload: one at a time, one per window per site.
-    /// False means another op is reloading right now (wait with `wait_error_page_idle`) or a reload
-    /// happened inside the window (`error_page_reload_recent`).
-    pub fn begin_error_page_reload(&self) -> bool {
+    /// Claim the error-page reload: one at a time, one per window per site. None when another op is
+    /// reloading right now (`error_page_busy` — wait with `wait_error_page_idle`) or a reload happened
+    /// inside the window (`error_page_reload_recent`). The guard clears `busy` when dropped, so a caller
+    /// cancelled mid-reload (the hub's 4 s activity cap drops poll futures) never leaves the site wedged
+    /// (2026-12-26 06:00: muse sat on an error page for two hours because `busy` stayed set).
+    pub fn begin_error_page_reload(self: &Arc<Self>) -> Option<ErrorPageGuard> {
         let mut busy = self.error_page_busy.lock();
-        if *busy { return false; }
-        if !claim(&self.last_error_page_reload, ERROR_PAGE_RELOAD_EVERY) { return false; }
+        if *busy { return None; }
+        if !claim(&self.last_error_page_reload, ERROR_PAGE_RELOAD_EVERY) { return None; }
         *busy = true;
-        true
+        Some(ErrorPageGuard { state: self.clone() })
     }
 
-    /// The reload (+ document wait) finished; ops may retry the page now.
-    pub fn end_error_page_reload(&self) { *self.error_page_busy.lock() = false; }
+    /// Background single-flight heal for poll/heartbeat callers: reload + document wait in a spawned task
+    /// (never cancelled by a dropped poll future), one structured log line for the outcome. Returns
+    /// whether a reload was started.
+    pub fn spawn_error_page_reload(self: &Arc<Self>, browse: std::sync::Arc<Browse>, tab: &str, site: &str, log: std::sync::Arc<dyn Fn(String) + Send + Sync>) -> bool {
+        let Some(guard) = self.begin_error_page_reload() else { return false };
+        let tab = tab.to_string();
+        let site = site.to_string();
+        tokio::spawn(async move {
+            log(format!("{site}: 页面停在浏览器错误页，后台 reload 自愈"));
+            let r = reload_and_wait(&browse, &tab, 15_000).await;
+            match &r {
+                Ok(()) => log(format!("op=error_page_reload site={site} result=reloaded")),
+                Err(e) => log(format!("op=error_page_reload site={site} result=failed err={e}")),
+            }
+            drop(guard);
+        });
+        true
+    }
 
     /// True while an error-page reload is in flight.
     pub fn error_page_busy(&self) -> bool { *self.error_page_busy.lock() }
@@ -76,6 +95,25 @@ impl HealState {
     pub fn error_page_reload_recent(&self) -> bool {
         self.last_error_page_reload.lock().is_some_and(|t| t.elapsed() < ERROR_PAGE_RELOAD_EVERY)
     }
+}
+/// Clears `error_page_busy` when dropped (see `HealState::begin_error_page_reload`).
+pub struct ErrorPageGuard { state: Arc<HealState> }
+
+/// Runs a cleanup closure when dropped (even on cancellation). Used for the adapters' `recovery_running`
+/// flag: a recovery awaited inside a poll future that the hub drops at its 4 s cap must not leave the
+/// breaker open forever (2026-12-26).
+pub struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+
+impl OnDrop {
+    pub fn new(f: impl FnOnce() + Send + 'static) -> Self { Self(Some(Box::new(f))) }
+}
+
+impl Drop for OnDrop {
+    fn drop(&mut self) { if let Some(f) = self.0.take() { f(); } }
+}
+
+impl Drop for ErrorPageGuard {
+    fn drop(&mut self) { *self.state.error_page_busy.lock() = false; }
 }
 
 fn claim(slot: &Mutex<Option<Instant>>, every: Duration) -> bool {
@@ -131,13 +169,14 @@ mod tests {
 
     #[test]
     fn heal_claims_are_rate_limited_per_class() {
-        let h = HealState::new();
-        assert!(h.begin_error_page_reload(), "first claim goes through");
+        let h = Arc::new(HealState::new());
+        let g = h.begin_error_page_reload();
+        assert!(g.is_some(), "first claim goes through");
         assert!(h.error_page_busy(), "in flight while the caller reloads");
-        assert!(!h.begin_error_page_reload(), "a concurrent op must not reload too");
-        h.end_error_page_reload();
+        assert!(h.begin_error_page_reload().is_none(), "a concurrent op must not reload too");
+        drop(g);
         assert!(!h.error_page_busy());
-        assert!(!h.begin_error_page_reload(), "second claim inside the window is refused");
+        assert!(h.begin_error_page_reload().is_none(), "second claim inside the window is refused");
         assert!(h.error_page_reload_recent());
         assert!(h.claim_freeze_reload(), "freeze reload has its own window");
         assert!(!h.claim_freeze_reload());
