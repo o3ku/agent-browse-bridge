@@ -1191,6 +1191,36 @@ await test('navigate SPA attempt hung falls back to full navigation', async () =
   assert.deepEqual(await pending, { url: 'https://muse.ai/thread/9', via: 'full' });
 });
 
+await test('navigate mode spa: no anchor -> pushState + popstate (document survives), hub verifies the view', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{ id: 64, url: 'https://muse.ai/thread/1' }]);
+  adapter.timers = timers;
+  // No anchor for the target (thread not in the sidebar): the router gets the
+  // pushed route + popstate — what back/forward does — and re-renders in place.
+  adapter.evalImpl = async (tabId, expression) => {
+    if (expression.includes("querySelectorAll('a[href]')")) return ''; // no anchor
+    if (expression.includes('history.pushState')) {
+      const m = /const path = "([^"]+)"/.exec(expression);
+      adapter.tabs.get(tabId).url = 'https://muse.ai' + m[1];
+      return 'pushed';
+    }
+    return { tabId, expression };
+  };
+  const tabs = new TabManager(adapter, { sendEvent: () => true, timers });
+  await tabs.claim({ site: 'muse', tabId: 64 });
+  const updatesBefore = adapter.updateCalls.length;
+  const pending = tabs.navigate({ site: 'muse', url: 'https://muse.ai/thread/2', mode: 'spa' });
+  await flush();
+  assert.deepEqual(await pending, { url: 'https://muse.ai/thread/2', via: 'spa-push' });
+  assert.equal(adapter.updateCalls.length, updatesBefore, 'no tabs.update: the document (and muse runtime) survives');
+  // Without the mode the old behaviour stands: full navigation.
+  const full = tabs.navigate({ site: 'muse', url: 'https://muse.ai/thread/3' });
+  await flush();
+  await timers.advance(5_000);
+  await flush();
+  assert.equal((await full).via, 'full');
+});
+
 await test('dispatch timeout, oversized outbound, proto_mismatch slow retry', async () => {
   const timers = new FakeTimers();
   const hub = new MockHub({ tokens: { ['a'.repeat(64)]: null } });

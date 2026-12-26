@@ -5,6 +5,7 @@ use crate::pages::Pages;
 use crate::types::*;
 use anyhow::{bail, Result};
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -161,6 +162,7 @@ pub fn spawn_remote_sync_on_landed(ctx: &AdapterContext, nav: Arc<NavSync>, url:
     let tab = ctx.tab_id.clone();
     let log = ctx.log.clone();
     let site = ctx.site.clone();
+    let pages = ctx.pages.clone();
     tokio::spawn(async move {
         if delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -184,40 +186,73 @@ pub fn spawn_remote_sync_on_landed(ctx: &AdapterContext, nav: Arc<NavSync>, url:
         // queue must cancel it BEFORE dispatch. Dropping the
         // future removes its gate ticket (WaitGuard); once actually
         // dispatched the page event re-checks below still apply.
-        let nav_fut = browse.navigate(&tab, &url);
-        tokio::pin!(nav_fut);
-        let nav_res = loop {
-            match tokio::time::timeout(std::time::Duration::from_millis(50), &mut nav_fut).await {
-                Ok(r) => break r,
-                Err(_) if !nav.is_current(seq) => {
-                    log(format!("op=remote_sync site={site} id={} ms={} result=superseded via=queued-cancel", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
-                    return;
-                }
-                Err(_) => continue,
-            }
+        // muse: a same-origin switch goes through the page router (pushState + popstate, ext 0.4.41) —
+        // no document reload, so the gateway runtime survives and no debugger boot is needed afterwards
+        // (2026-12-26: a full load of a hidden muse tab costs 2–3 s + a recovery). The VIEW is verified
+        // through the page store (activity.currentChatSessionId); a router that did not follow falls
+        // back to the full navigation, the last-resort path with the reload cost.
+        let spa_first = crate::browse::family_for_url(&url) == Some("muse") && crate::util::url_host(&before) == crate::util::url_host(&url);
+        let mut nav_fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>> = if spa_first {
+            Box::pin(browse.navigate_spa(&tab, &url))
+        } else {
+            Box::pin(browse.navigate(&tab, &url))
         };
-        if let Err(e) = &nav_res {
-            log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"navigate {url} 失败: {e}\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
-            nav.finish(seq);
-            return;
-        }
-        let via = nav_res.ok().and_then(|v| v["via"].as_str().map(String::from)).unwrap_or_default();
+        let mut via = String::new();
+        let mut landed = false;
         let mut last = String::new();
-        for _ in 0..12 {
-            if !nav.is_current(seq) { return; }
-            last = page_url(browse.clone(), tab.clone()).await;
-            if remote_matches(&last, want.as_deref()) {
-                nav.note_landed();
-                if let Some(f) = &on_landed { f(); }
-                log(format!("op=remote_sync site={site} id={} ms={} result=ok via={via}", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+        for attempt in 0..2 {
+            let nav_res = loop {
+                match tokio::time::timeout(std::time::Duration::from_millis(50), nav_fut.as_mut()).await {
+                    Ok(r) => break r,
+                    Err(_) if !nav.is_current(seq) => {
+                        log(format!("op=remote_sync site={site} id={} ms={} result=superseded via=queued-cancel", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+                        return;
+                    }
+                    Err(_) => continue,
+                }
+            };
+            if let Err(e) = &nav_res {
+                log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"navigate {url} 失败: {e}\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
                 nav.finish(seq);
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            via = nav_res.ok().and_then(|v| v["via"].as_str().map(String::from)).unwrap_or_default();
+            let spa = via.starts_with("spa");
+            // SPA route changes land within ~0.3 s; a full load needs its commit + a moment.
+            let (rounds, step) = if spa { (8u32, 250u64) } else { (12u32, 500u64) };
+            for _ in 0..rounds {
+                if !nav.is_current(seq) { return; }
+                last = page_url(browse.clone(), tab.clone()).await;
+                let url_ok = remote_matches(&last, want.as_deref());
+                // For a muse thread the URL only proves the route changed; the store proves the view did.
+                let view_ok = if !spa || !url_ok || want.is_none() { url_ok } else { muse_view_is(&browse, &pages, &tab, want.as_deref().unwrap_or("")).await };
+                if url_ok && view_ok { landed = true; break; }
+                tokio::time::sleep(std::time::Duration::from_millis(step)).await;
+            }
+            if landed || !spa { break; }
+            log(format!("op=remote_sync site={site} id={} ms={} result=spa_not_routed err=\"router did not follow the pushed route; full navigation\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+            nav_fut = Box::pin(browse.navigate(&tab, &url));
+            let _ = attempt;
         }
-        log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"远端页面未切到 {url}，仍在 {last}（via={via}）\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+        if landed {
+            nav.note_landed();
+            if let Some(f) = &on_landed { f(); }
+            log(format!("op=remote_sync site={site} id={} ms={} result=ok via={via}", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+        } else {
+            log(format!("op=remote_sync site={site} id={} ms={} result=error err=\"远端页面未切到 {url}，仍在 {last}（via={via}）\"", want.as_deref().unwrap_or("main"), t0.elapsed().as_millis()));
+        }
         nav.finish(seq);
     });
+}
+
+/// muse: does the page store show the wanted thread? `activity.currentChatSessionId` is the chat the
+/// view renders (page/muse/api.js `pageSessionId`); the URL alone can be a pushed-but-ignored route.
+async fn muse_view_is(browse: &Arc<Browse>, pages: &Arc<crate::pages::Pages>, tab: &str, want: &str) -> bool {
+    let js = match pages.render_with("muse/api", &[("req", json!({"op": "probe"}).to_string())]) { Ok(j) => j, Err(_) => return false };
+    let Ok(v) = browse.eval_timeout(tab, &js, 5_000).await else { return false };
+    let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+    let val: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+    val["activity"]["currentSessionId"].as_str() == Some(want)
 }
 
 /// Page URL shows the wanted conversation: id equality, or Main

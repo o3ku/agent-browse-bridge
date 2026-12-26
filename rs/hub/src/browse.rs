@@ -740,6 +740,16 @@ impl Browse {
         r
     }
 
+    /// Same-document navigation for muse (ext 0.4.41 `navigate{mode:"spa"}`): push the route + popstate so
+    /// the router switches in place; the document and gateway runtime survive. The caller verifies the
+    /// view switched and falls back to `navigate` (full) if it did not.
+    pub async fn navigate_spa(&self, tab: &str, url: &str) -> Result<Value> {
+        let r = self.call("navigate", json!({"tab":tab,"url":url,"mode":"spa"}), 60_000).await;
+        let shown = crate::util::truncate_chars(url, 50);
+        match &r { Ok(v) => (self.log)(format!("navigate(spa) -> {shown}: {v}")), Err(e) => (self.log)(format!("navigate(spa) -> {shown}: ERR {e}")) }
+        r
+    }
+
     pub async fn reload(&self, tab: &str) -> Result<Value> {
         self.call("navigate", json!({"tab":tab,"reload":true}), 60_000).await
     }
@@ -912,7 +922,7 @@ fn target_args(args: &Value) -> Value {
 }
 
 /// Site family for a page URL host, or None off-site.
-fn family_for_url(url: &str) -> Option<&'static str> {
+pub(crate) fn family_for_url(url: &str) -> Option<&'static str> {
     match crate::util::url_host(url).as_deref() { Some("muse.ai") => Some("muse"), Some("hark.com") => Some("hark"), _ => None }
 }
 
@@ -944,7 +954,7 @@ fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static
     Ok(Some(match name {
         "eval" => ("eval", json!({ "expression": s("expression") }), true),
         "navigate" if args.get("reload").and_then(|r| r.as_bool()).unwrap_or(false) => ("reload", json!({}), true),
-        "navigate" => ("navigate", json!({ "url": s("url") }), true),
+        "navigate" => ("navigate", json!({ "url": s("url"), "mode": args.get("mode").cloned().unwrap_or(json!("")) }), true),
         "recover_runtime" => ("recover_runtime", json!({
             "reason": s("reason"),
             "triggerCount": args.get("triggerCount").cloned().unwrap_or(json!(0)),

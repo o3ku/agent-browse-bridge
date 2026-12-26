@@ -1112,7 +1112,7 @@ export class TabManager {
     });
   }
 
-  async navigate({ site, url }, context) {
+  async navigate({ site, url, mode }, context) {
     if (typeof url !== 'string' || siteForUrl(url) !== site) {
       throw new ExtError('invalid_params', `navigate url is not a ${site} page`);
     }
@@ -1128,6 +1128,28 @@ export class TabManager {
     // the last-resort path with the reload cost.
     const spa = await this.trySpaNavigate(tab, url, context).catch(() => null);
     if (spa) return { url: spa, via: 'spa' };
+    // mode "spa" (hub, 2026-12-26): no anchor for the target — push the route
+    // and fire popstate, which is how back/forward reaches a router; the
+    // document (and muse's gateway runtime) survives, so the hub needs no
+    // debugger boot afterwards. The hub verifies the VIEW switched through
+    // the page store and falls back to a full navigation if it did not.
+    if (mode === 'spa') {
+      const target = new URL(url);
+      const current = await this.adapter.getTab(tab.id);
+      if (current?.url && new URL(current.url).origin === target.origin) {
+        const pushed = await this.adapter.executeScript(tab.id, `(() => {
+          const path = ${JSON.stringify(target.pathname + target.search)};
+          if (location.pathname + location.search === path) return 'same';
+          history.pushState({}, '', path);
+          window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+          return 'pushed';
+        })()`).catch(() => null);
+        if (pushed?.value === 'pushed' || pushed?.value === 'same') {
+          const t = await this.adapter.getTab(tab.id);
+          return { url: t?.url || url, via: 'spa-push' };
+        }
+      }
+    }
     const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
     await this.adapter.updateTab(tab.id, { url });
     const landed = await committed;
