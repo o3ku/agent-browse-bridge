@@ -237,6 +237,15 @@
   .approval .opts button:disabled { opacity:.5; cursor:default; }
   .approval .opts button.picked { opacity:1; font-weight:600; border-color:currentColor; }
   .approval .sel { margin-top:6px; font-size:12px; color:var(--mut); }
+  /* Selector inside the text bubble (text + card = one message, like the page): no second box, no
+     shadow, no full width; the card sits under the body text inside the same rounded surface. */
+  .bubble .approval.inline { width:auto; max-width:100%; margin:12px 0 0; padding:10px 12px; background:transparent; box-shadow:none; border-radius:14px; }
+  .bubble .approval.inline .q { font-size:14px; color:var(--mut); }
+  /* The card that still waits for an answer is the one thing on screen the user can act on: accent
+     border + tint, and a small tag; answered/expired cards stay quiet. */
+  .approval.live, .bubble .approval.inline.live { border-color:var(--acc); background:color-mix(in srgb, var(--acc) 7%, transparent); }
+  .approval.live .opts button { border-color:var(--acc); }
+  .approval.live .tag { font-size:11.5px; font-weight:600; letter-spacing:.02em; color:var(--acc); margin-bottom:6px; }
   /* Document card (kind === 'card', e.g. hark summary): title row + collapsible document body, same on both sites. */
   .doccard { width:100%; border:1px solid var(--them-line); border-radius:var(--bub-r); background:var(--them-bg); box-shadow:var(--sh); overflow:hidden; }
   .doccard-head { display:flex; align-items:center; gap:10px; width:100%; box-sizing:border-box; padding:13px 18px; border:0; background:transparent; color:var(--fg); font:inherit; text-align:left; cursor:pointer; }
@@ -2126,7 +2135,13 @@
         if (collapseEnabled && m.text.length > 900) collapse(b, m.text, m.id, body);
       } else { b.className = 'bubble'; b.textContent = m.text || ''; d.appendChild(b); if (collapseEnabled && m.text && m.text.length > 900) collapse(b, m.text, m.id); }
     }
-    if (m.approval && m.approval.options?.length) { d.appendChild(renderApproval(m, pendingCardMessageId(tx.messages))); }
+    if (m.approval && m.approval.options?.length) {
+      // Text + selector in ONE message (like the page): the card goes inside the text bubble. A card without
+      // text of its own (widget-only event) stays a row of its own, since there is no bubble to join.
+      const card = renderApproval(m, pendingCardMessageId(tx.messages));
+      const host = d.querySelector(':scope > .bubble');
+      if (host) { card.classList.add('inline'); host.appendChild(card); } else d.appendChild(card);
+    }
     if (m.attachments?.length) { const box = document.createElement('div'); box.className = 'atts'; box.style.display = 'flex'; box.style.flexWrap = 'wrap'; box.style.justifyContent = m.role === 'user' ? 'flex-end' : 'flex-start'; for (const a of m.attachments) box.appendChild(renderAttachment(a)); if (m.role === 'user') d.insertBefore(box, d.querySelector('.replyto')?.nextSibling || d.firstChild); else d.appendChild(box); }
     if (m.reactions?.length) {
       const box = document.createElement('div'); box.className = 'reactions';
@@ -2219,6 +2234,7 @@
     const btns = document.createElement('div'); btns.className = 'opts';
     const done = !!a.selected || decided.has(a.messageId);
     const expired = !done && pendingId !== a.messageId;
+    if (!done && !expired) { box.classList.add('live'); const tag = document.createElement('div'); tag.className = 'tag'; tag.textContent = '等你选择'; box.insertBefore(tag, box.firstChild); }
     for (const o of a.options) {
       const b = document.createElement('button');
       b.className = 'ghost sm' + (/\b(deny|decline|reject|no)\b|拒绝|不同意|否决/i.test(o) ? ' deny' : '') + (o === a.selected ? ' picked' : '');

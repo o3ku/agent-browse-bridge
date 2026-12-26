@@ -255,6 +255,7 @@
         if (snap && typeof snap.sendRequest === 'function') {
           window.__abMuseRuntime = rt;
           window.__abMuseRuntimeVia = via;
+          try { window.__abMuseRuntimeSeenAt = Date.now(); } catch { /* diagnostics only */ }
           retainRuntime(rt);
           if (snap.isConnected === false && typeof snap.ensureLiveConnection === 'function') {
             try { snap.ensureLiveConnection(); } catch { /* sendRequest will surface it */ }
@@ -310,7 +311,11 @@
         // A hidden (background) tab right after a landing never creates the runtime by itself (2026-12-26:
         // every landing stayed never-created until the hub's debugger boot); polling 6 s here only delays
         // that boot. Same marker, so the hub boots immediately instead of waiting the op budget.
-        if (document.visibilityState === 'hidden' && ageOfPage() > 1500 && earlyState() && !hasWakeHooks()) {
+        // ...but only when no runtime has been seen for 10 s: right after a hub boot the app rebuilds its
+        // runtime object for a second or two (2026-12-26 12:10: probe ok -> detach -> "not found" 4 s later ->
+        // a second boot the extension refused on cooldown); that transient is polled out, not booted.
+        const seenAgo = window.__abMuseRuntimeSeenAt ? Date.now() - window.__abMuseRuntimeSeenAt : Infinity;
+        if (document.visibilityState === 'hidden' && ageOfPage() > 1500 && seenAgo > 10000 && earlyState() && !hasWakeHooks()) {
           throw new Error('muse api: gateway runtime not found (runtimeState=never-created; ' + diagPage() + '; hidden tab, hub boot required)');
         }
         if (Date.now() - t0 >= ms) throw e;
