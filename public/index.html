@@ -302,6 +302,8 @@
   .row .att { display:inline-flex; align-items:center; gap:6px; max-width:min(100%, var(--bw)); border:1px solid var(--line); background:var(--panel2); color:var(--fg); border-radius:14px; padding:7px 13px; margin:0 6px 0 0; font-size:12.5px; vertical-align:top; }
   .row .att .nm { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .row .att a { flex:0 0 auto; white-space:nowrap; margin-left:2px; }
+  .row .att .sz { flex:0 0 auto; font-size:12px; color:var(--mut); }
+  .row .att:has(> img[src]) { padding:4px; background:transparent; border-color:transparent; } /* muse preview: the picture is the chip */
   /* Log / Browser-call tabs: full-height monospace panes. */
   .tabpane { flex:1 1 auto; min-height:0; overflow:auto; padding:10px 16px; font-family:ui-monospace, Consolas, "Cascadia Mono", monospace; font-size:12px; line-height:1.5; }
   .tabpane .info { color:var(--fg); } .tabpane .warn { color:var(--warn); } .tabpane .error { color:var(--err); }
@@ -2248,20 +2250,40 @@
     return box;
   }
   // Attachments: plain links open directly; files/cards are fetched through the hub (page-authenticated) as preview/download.
+  // muse images/files carry a sandbox `path`: their https href only resolves inside the page's own egress, so
+  // the bytes come through /api/attachment and live as blob URLs for the console session (keyed by query).
+  const attBlobUrls = new Map();
+  function attachmentBlobUrl(q) {
+    if (!attBlobUrls.has(q)) {
+      attBlobUrls.set(q, fetch('/api/attachment' + q, { headers: { authorization: 'Bearer ' + TOKEN } })
+        .then(async (r) => { if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || ('HTTP ' + r.status)); } return URL.createObjectURL(await r.blob()); })
+        .catch((e) => { attBlobUrls.delete(q); throw e; }));
+    }
+    return attBlobUrls.get(q);
+  }
+  const fmtAttSize = (n) => (Number.isFinite(n) && n > 0) ? (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB') : '';
   function renderAttachment(a) {
     const s = document.createElement('span'); s.className = 'att';
     const icon = a.kind === 'image' ? '🖼 ' : '📄 ';
-    const label = a.kind === 'image' && a.href ? '' : a.name;
-    if (a.kind === 'image' && (a.thumb || a.href)) { const img = document.createElement('img'); img.src = a.thumb || a.href; img.loading = 'lazy'; img.style.maxHeight = '160px'; img.style.borderRadius = '10px'; img.alt = a.name; img.title = '点击放大'; img.onclick = () => openLightbox(a.href || a.thumb, a.name, a.thumb); s.appendChild(img); }
+    const viaHub = a.kind !== 'link' && !!selected && downloadAllowed(selected.site);
+    const q = selected ? ('?site=' + encodeURIComponent(selected.site) + '&name=' + encodeURIComponent(selected.name) + '&file=' + encodeURIComponent(a.name)) : '';
+    const label = a.kind === 'image' && (a.href || a.path) ? '' : (a.label || a.name);
+    const size = fmtAttSize(a.size);
+    if (a.kind === 'image' && a.path && viaHub) {
+      // muse: preview through the hub (blob URL), full size on click
+      const img = document.createElement('img'); img.loading = 'lazy'; img.alt = a.name; img.title = '点击放大'; img.style.maxHeight = '160px'; img.style.borderRadius = '10px';
+      const ph = document.createElement('span'); ph.className = 'nm'; ph.textContent = icon + '加载预览…';
+      s.append(ph, img);
+      attachmentBlobUrl(q).then((u) => { ph.remove(); img.src = u; img.onclick = () => openLightbox(u, a.name, u); }).catch((e) => { ph.textContent = icon + (a.label || a.name) + '（预览失败：' + e.message + '）'; });
+    } else if (a.kind === 'image' && (a.thumb || a.href)) { const img = document.createElement('img'); img.src = a.thumb || a.href; img.loading = 'lazy'; img.style.maxHeight = '160px'; img.style.borderRadius = '10px'; img.alt = a.name; img.title = '点击放大'; img.onclick = () => openLightbox(a.href || a.thumb, a.name, a.thumb); s.appendChild(img); }
     else if (a.kind === 'link' && a.href) {
       const mark = document.createElement('span'); mark.className = 'nm'; mark.textContent = '🔗'; mark.setAttribute('aria-hidden', 'true');
       const l = document.createElement('a'); l.className = 'url-link'; l.href = a.href; l.target = '_blank'; l.rel = 'noopener noreferrer'; l.textContent = a.href; l.title = a.href;
       s.append(mark, l);
-    } else { const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = icon + label; nm.title = a.name; s.appendChild(nm); }
-    if (a.kind !== 'link' && selected && downloadAllowed(selected.site)) {
-      const q = '?site=' + encodeURIComponent(selected.site) + '&name=' + encodeURIComponent(selected.name) + '&file=' + encodeURIComponent(a.name);
+    } else { const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = icon + label + (size && label !== a.name ? ' · ' + a.name : ''); nm.title = a.name + (size ? ' (' + size + ')' : ''); s.appendChild(nm); if (size) { const sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = size; s.appendChild(sz); } }
+    if (viaHub) {
       const dl = document.createElement('button'); dl.type = 'button'; dl.className = 'dl'; dl.textContent = '↓ 下载'; dl.title = '通过浏览器会话下载后由 Hub 转发'; dl.onclick = () => fetchAttachment(q, a.name, false, dl); s.appendChild(dl);
-      if (/\.(pdf|png|jpe?g|gif|webp|svg|txt|md|csv)$/i.test(a.name)) { const pv = document.createElement('button'); pv.type = 'button'; pv.className = 'dl'; pv.textContent = '预览'; pv.onclick = () => fetchAttachment(q, a.name, true, pv); s.appendChild(pv); }
+      if (/\.(pdf|png|jpe?g|gif|webp|svg|txt|md|csv)$/i.test(a.name) && !(a.kind === 'image' && a.path)) { const pv = document.createElement('button'); pv.type = 'button'; pv.className = 'dl'; pv.textContent = '预览'; pv.onclick = () => fetchAttachment(q, a.name, true, pv); s.appendChild(pv); }
     }
     return s;
   }

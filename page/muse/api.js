@@ -668,13 +668,36 @@
               typeof m.content === 'string' ? m.content : '');
           }
           if (placeholder(text)) text = '';
-          const images = (m.data && Array.isArray(m.data.images)) ? m.data.images : [];
+          // Attachments live in delta.presentation events as payload.data: {images:[…]} (payload.kind
+          // "image") or {file:{…}} (payload.kind "file"), each with label/mime/byte_len/path (sandbox://
+          // workspace/…) and variants.original (an https URL only the page's own egress can reach). The
+          // bytes come over the gateway (fs.raw / fs.thumbnail → Blob), see op "download" below.
+          const data = (payload && payload.data && typeof payload.data === 'object') ? payload.data
+            : ((m.data && typeof m.data === 'object') ? m.data : {});
+          const images = Array.isArray(data.images) ? data.images : [];
+          const file = (data.file && typeof data.file === 'object') ? data.file : null;
+          const attachmentOf = (x, kind) => {
+            const rel = str(x.path, x.image_path).replace(/^sandbox:\/\//, '');
+            const base = rel.split('/').pop();
+            const variants = x.variants && typeof x.variants === 'object' ? x.variants : {};
+            const label = str(x.label, x.name);
+            return {
+              name: base || label || (kind === 'file' ? 'file' : 'image'),
+              label,
+              kind,
+              href: str(variants.original, variants.full, variants.thumbnail, x.url, x.image_url) || null,
+              thumb: null,
+              mime: str(x.mime, x.content_type) || null,
+              size: Number.isFinite(x.byte_len) ? x.byte_len : null,
+              path: rel || null,
+            };
+          };
           const options = findOptions(m.data) || findOptions(m.widget) || findOptions(payload);
           if (!text && options) {
             text = str(m.title, m.data && (m.data.title || m.data.question || m.data.prompt),
               m.widget && (m.widget.title || m.widget.question));
           }
-          if (!text && !images.length && !options) continue;
+          if (!text && !images.length && !file && !options) continue;
           const selected = options ? (findSelected(m.data) || findSelected(m.widget) || findSelected(payload)) : '';
           messages.push({
             id: str(m.message_id, m.id),
@@ -693,12 +716,10 @@
               noOption: options[options.length - 1],
             } : null,
             ts: m.occurred_at_ms || m.created_at_ms || m.timestamp_ms || m.ts_ms || null,
-            attachments: images.map((im) => ({
-              name: str(im.label, im.path, 'image'),
-              kind: 'image',
-              href: str(im.image_url, im.url) || null,
-              thumb: null,
-            })),
+            attachments: [
+              ...images.map((im) => attachmentOf(im, 'image')),
+              ...(file ? [attachmentOf(file, 'file')] : []),
+            ],
           });
         }
         // muse embeds a widget INSIDE the text as an anchor token `[[hatch_widget:<id>]]`
@@ -739,6 +760,21 @@
         }
         const hasMore = !!(r && (r.has_more || r.hasMore || r.has_older));
         return JSON.stringify({ messages, hasMore, sessionId });
+      }
+      case 'download': {
+        // Sandbox file bytes over the gateway: fs.thumbnail (≤600 KB jpeg preview) or fs.raw (the file),
+        // both answer a Blob. variants.original is not fetchable from outside the page's egress (TLS closed
+        // for every non-page client on this network, 2026-12-26), so the hub relays the bytes instead.
+        const rel = String(req.path || '').replace(/^sandbox:\/\//, '');
+        if (!/^workspace\/[^\0]+$/.test(rel)) throw new Error('muse api: download path must be workspace/…');
+        const method = req.mode === 'thumb' ? 'fs.thumbnail' : 'fs.raw';
+        const r = await callOnce(method, { path: rel }, 30000);
+        if (!(r instanceof Blob)) throw new Error(`muse api: ${method} returned ${shapeOf(r)}`);
+        if (r.size > 16 * 1024 * 1024) throw new Error(`muse api: ${method} ${r.size} bytes exceeds the 16 MiB relay limit`);
+        const buf = new Uint8Array(await r.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+        return JSON.stringify({ ok: true, name: req.name || rel.split('/').pop(), mime: r.type || 'application/octet-stream', size: r.size, b64: btoa(bin) });
       }
       case 'activity':
         // Tolerant: during a page reboot the runtime may be missing;

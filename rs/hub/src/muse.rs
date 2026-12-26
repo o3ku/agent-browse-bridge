@@ -879,9 +879,6 @@ impl SiteAdapter for MuseAdapter {
         })
     }
 
-    async fn download_attachment(&self, _task: &Task, _attachment_name: &str) -> Result<DownloadedFile> {
-        bail!("muse: 附件下载方法未确认（DOM 下载已删），暂不支持；可在 muse 页面里下载")
-    }
 
     async fn stop(&self) -> Result<()> {
         bail!("muse: 停止生成的方法未确认（DOM 已删），暂不支持；可在 muse 页面里停止")
@@ -932,15 +929,78 @@ impl SiteAdapter for MuseAdapter {
         // Only borrowed-connection-confirmed writes. rename/archive/
         // unarchive/stop methods are unobserved; caps off hides their
         // console entries instead of offering DOM-era buttons that fail.
-        // create is OFF too (issue #12 review): chat.stream without a
-        // session_id may land the first message on Main and cannot be
-        // recalled; until the create semantics are confirmed on a real
-        // account, no entry point may offer it.
-        Caps { del: true, ..Caps::default() }
+        // create goes through the page's own "New side chat" UI (observed
+        // 2026-12-26: the button routes to /thread/new and the first composer
+        // message there creates a thread), never through a session-less
+        // chat.stream (issue #12 review: that may land on Main).
+        Caps { create: true, del: true, download: true, ..Caps::default() }
     }
 
-    async fn create_task(&self, _first_text: &str) -> Result<Task> {
-        bail!("muse: 新建会话已关闭（新建语义未确认，无 session_id 发送可能误发到 Main chat 且不可撤回）；请在 muse 页面新建")
+    /// New side chat through the page's own UI, with real input (protocol §4):
+    /// "New side chat" (data-testid hatch-chat-compose) routes to /thread/new;
+    /// the first composer message there creates the thread and the URL becomes
+    /// /thread/<id>. No session-less chat.stream (could land on Main).
+    async fn create_task(&self, first_text: &str) -> Result<Task> {
+        let text = first_text.trim();
+        if text.is_empty() {
+            bail!("muse: 新建会话需要第一条消息（side chat 由第一条消息创建）");
+        }
+        self.ensure_ready().await?;
+        let tab = self.ctx.tab_id.clone();
+        let composer = "[data-hatch-composer-root] textarea, textarea[placeholder=\"Message\"]";
+        let new_id = |u: &str| crate::types::url_identity(u).filter(|id| *id != "new");
+        let mut url = self.base().url().await?;
+        if new_id(&url).is_none() {
+            if !url.contains("/thread/new") {
+                self.ctx.browse.click(&tab, "[data-testid=\"hatch-chat-compose\"]").await?;
+            }
+            self.base().wait_for(|| async {
+                Ok(self.base().url().await.map(|u| u.contains("/thread/new")).unwrap_or(false))
+            }, 15_000, false).await?;
+            url = self.base().url().await?;
+        }
+        let q = format!("!!document.querySelector({})", serde_json::to_string(composer).unwrap_or_default());
+        self.base().wait_for(|| async {
+            Ok(self.ctx.browse.eval_quick(&tab, &q).await.map(|v| v == json!(true)).unwrap_or(false))
+        }, 10_000, false).await?;
+        // force: a fresh /thread/new composer is empty; a retry after a failed
+        // fill must not prepend to half-typed text.
+        self.ctx.browse.fill_submit_selector(&tab, composer, text, true).await?;
+        self.base().wait_for(|| async {
+            Ok(self.base().url().await.ok().and_then(|u| new_id(&u)).is_some())
+        }, 20_000, true).await?;
+        let after = self.base().url().await?;
+        let id = new_id(&after).ok_or_else(|| anyhow::anyhow!(
+            "muse: 发出第一条消息后页面没有跳到 /thread/<id>（当前 {after}；从 {url} 进入）；会话可能已创建，请刷新任务列表，不要重复新建"))?;
+        let name: String = text.chars().take(40).collect();
+        let task = Task { id: id.clone(), name, kind: TaskKind::Side, url: Some(format!("https://muse.ai/thread/{id}")) };
+        *self.current.lock() = Some(task.clone());
+        self.nav.note_landed();
+        Ok(task)
+    }
+
+    /// Attachment bytes come over the page's gateway (fs.raw / fs.thumbnail → Blob; observed 2026-12-26:
+    /// `fs.raw {path:"workspace/…"}` → Blob 67 B text/markdown). The history's `variants.original` https
+    /// URL is only reachable through the page's own egress, so the console gets the relayed bytes.
+    async fn download_attachment(&self, task: &Task, attachment_name: &str) -> Result<DownloadedFile> {
+        let tx = self.read_transcript().await?;
+        let att = tx.messages.iter().flat_map(|m| m.attachments.iter())
+            .find(|a| a.name == attachment_name)
+            .ok_or_else(|| anyhow::anyhow!("muse api: attachment \"{attachment_name}\" is not in the transcript of {}", task.name))?;
+        let path = att.path.clone()
+            .ok_or_else(|| anyhow::anyhow!("muse api: attachment \"{attachment_name}\" has no sandbox path in history"))?;
+        let mut req = json!({ "op": "download", "path": path, "name": attachment_name });
+        if let Some(id) = self.addressed_session_id().await { req["sessionId"] = json!(id); }
+        let v = self.api_ms(req, 60_000).await?;
+        let b64 = v["b64"].as_str().ok_or_else(|| anyhow::anyhow!("muse api: download returned no b64 (keys: {})", v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default()))?;
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
+            .map_err(|e| anyhow::anyhow!("muse api: download b64 decode: {e}"))?;
+        let mime = v["mime"].as_str().unwrap_or(att.mime.as_deref().unwrap_or("application/octet-stream")).to_string();
+        let file_name = crate::adapter::safe_file_name(attachment_name, &mime);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let out = std::env::temp_dir().join(format!("ab-dl-{}-{stamp}-{file_name}", std::process::id()));
+        std::fs::write(&out, &bytes)?;
+        Ok(DownloadedFile { path: out, file_name, mime })
     }
 
     async fn rename_task(&self, _task: &Task, _name: &str) -> Result<()> {
@@ -1394,7 +1454,7 @@ mod tests {
         assert!(validate_decide(&current, "old", "方案 A").is_err());
     }
     #[tokio::test]
-    async fn muse_create_cap_off_and_create_task_errors() {
+    async fn muse_create_goes_through_the_page_ui() {
         let dir = std::env::temp_dir().join(format!("ab-muse-caps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = AdapterContext {
@@ -1406,9 +1466,10 @@ mod tests {
         };
         let a = MuseAdapter::new(ctx);
         let caps = a.caps();
-        assert!(!caps.create && !caps.upload && !caps.download && caps.del, "{caps:?}");
-        let err = a.create_task("new chat please").await.unwrap_err().to_string();
-        assert!(err.contains("已关闭") && err.contains("Main"), "{err}");
+        assert!(caps.create && caps.download && !caps.upload && caps.del, "{caps:?}");
+        // No first message, no side chat: the page creates the thread from the first composer message.
+        let err = a.create_task("   ").await.unwrap_err().to_string();
+        assert!(err.contains("第一条消息"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
