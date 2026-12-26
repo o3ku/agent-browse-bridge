@@ -901,6 +901,23 @@ await test('tab manager: open/prune/close_tab guard rails', async () => {
   assert.equal(events.filter((e) => e.event === 'tabs').length, 1, 'identical content not resent');
 });
 
+await test('reload_extension: answers first, then reloads the SW from disk (hub-driven extension update)', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{ id: 31, url: 'https://muse.ai/', lastAccessed: 1 }]);
+  const tabs = new TabManager(adapter, { sendEvent: () => true, timers });
+  await tabs.claim({ site: 'muse', tabId: 31 });
+  let reloaded = 0;
+  const prev = globalThis.chrome;
+  globalThis.chrome = { ...(prev || {}), runtime: { ...(prev?.runtime || {}), reload: () => { reloaded += 1; }, getManifest: () => ({ version: '0.4.39' }) } };
+  try {
+    const r = await tabs.handlers().reload_extension({ site: 'muse' });
+    assert.deepEqual(r, { ok: true, reloadInMs: 800, version: '0.4.39' }, 'response precedes the reload');
+    assert.equal(reloaded, 0, 'not reloaded synchronously: the response must go out first');
+    await timers.advance(800);
+    assert.equal(reloaded, 1, 'chrome.runtime.reload() called once after the beat');
+  } finally { globalThis.chrome = prev; }
+});
+
 await test('tab events: user close, navigation dedupe, claim switch, close', async () => {
   const timers = new FakeTimers();
   const adapter = new FakeAdapter([

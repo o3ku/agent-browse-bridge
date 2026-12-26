@@ -81,9 +81,17 @@ struct Snapshot<T> {
     value: T,
     success_at: Instant,
     stale: bool,
+    /// Consecutive idle samples (hark only): an idle, API-backed site is re-polled less and less often.
+    idle_streak: u32,
 }
 impl<T> Snapshot<T> {
-    fn fresh(&self) -> bool { !self.stale && self.success_at.elapsed() < SNAPSHOT_TTL }
+    /// 1.5 s while anything happens; an idle hark site settles at 30 s (2026-12-26: ~27 status calls/min
+    /// with the console open, and hark's edge started answering 403 to the proxy exit IP). Page events and
+    /// user ops reset the streak, so nothing is noticed late: events still invalidate immediately.
+    fn ttl(&self) -> Duration {
+        match self.idle_streak { 0..=2 => SNAPSHOT_TTL, 3..=5 => Duration::from_secs(4), 6..=9 => Duration::from_secs(10), _ => Duration::from_secs(30) }
+    }
+    fn fresh(&self) -> bool { !self.stale && self.success_at.elapsed() < self.ttl() }
 }
 
 pub struct Sessions {
@@ -225,10 +233,11 @@ impl Sessions {
     }
 
     pub async fn task_list(&self, site: &str, refresh: bool) -> TaskListEntry {
-        match tokio::time::timeout(Duration::from_secs(45), self.tasks(site, refresh)).await {
+        // The console gives up after 25 s; answering within 22 s with a reason beats a silent 45 s (2026-12-26).
+        match tokio::time::timeout(Duration::from_secs(22), self.tasks(site, refresh)).await {
             Ok(Ok(t)) => TaskListEntry { tasks: t, error: None, stale: Some(false) },
             Ok(Err(e)) => TaskListEntry { tasks: self.task_cache.lock().get(site).map(|(_, t)| t.clone()).unwrap_or_default(), error: Some(e.to_string()), stale: None },
-            Err(_) => TaskListEntry { tasks: self.task_cache.lock().get(site).map(|(_, t)| t.clone()).unwrap_or_default(), error: Some(format!("{site} 任务列表读取超时（45s），站点可能卡住；稍后重试或重启浏览器")), stale: None },
+            Err(_) => TaskListEntry { tasks: self.task_cache.lock().get(site).map(|(_, t)| t.clone()).unwrap_or_default(), error: Some(format!("{site} 任务列表 22 s 内未读到（页面正在切换/恢复，或网络慢）；稍后重试，连续失败再重启浏览器")), stale: None },
         }
     }
 
@@ -373,7 +382,7 @@ impl Sessions {
                 // away and the snapshot never advanced.
                 let current_gen = self.gen_of(site) == gen;
                 self.current_cache.lock().insert(site.to_string(),
-                    Snapshot { value: v.clone(), success_at: Instant::now(), stale: !current_gen });
+                    Snapshot { value: v.clone(), success_at: Instant::now(), idle_streak: 0, stale: !current_gen });
                 if current_gen {
                     self.retry_after.lock().remove(&Self::retry_key("current", site));
                     self.probe_failures.lock().remove(&Self::retry_key("current", site));
@@ -403,8 +412,11 @@ impl Sessions {
             Ok(mut act) => {
                 if let Some(b) = &act.blocked { act.blocked = Some(dedupe_blocked(b)); }
                 let current_gen = self.gen_of(site) == gen;
+                let idle = !act.busy && act.awaiting.as_deref().is_none_or(str::is_empty) && act.blocked.as_deref().is_none_or(str::is_empty);
+                let api_backed = site.split('@').next() == Some("hark");
+                let streak = if api_backed && idle { self.activity_cache.lock().get(site).map(|s| s.idle_streak).unwrap_or(0).saturating_add(1) } else { 0 };
                 self.activity_cache.lock().insert(site.to_string(),
-                    Snapshot { value: act.clone(), success_at: Instant::now(), stale: !current_gen });
+                    Snapshot { value: act.clone(), success_at: Instant::now(), idle_streak: streak, stale: !current_gen });
                 if current_gen {
                     self.retry_after.lock().remove(&Self::retry_key("activity", site));
                     self.probe_failures.lock().remove(&Self::retry_key("activity", site));
@@ -495,8 +507,8 @@ impl Sessions {
     /// browser is back, so its offline backoff and retry throttle
     /// end immediately and the site recalibrates.
     pub fn invalidate_activity(&self, site: &str) {
-        if let Some(s) = self.activity_cache.lock().get_mut(site) { s.stale = true; }
-        if let Some(s) = self.current_cache.lock().get_mut(site) { s.stale = true; }
+        if let Some(s) = self.activity_cache.lock().get_mut(site) { s.stale = true; s.idle_streak = 0; }
+        if let Some(s) = self.current_cache.lock().get_mut(site) { s.stale = true; s.idle_streak = 0; }
         *self.snapshot_gen.lock().entry(site.to_string()).or_insert(0) += 1;
         self.offline_until.lock().remove(site);
         let mut retry = self.retry_after.lock();
@@ -642,7 +654,8 @@ impl Sessions {
     /// read refreshes it in the background instead of trusting the
     /// pre-open page-current mark.
     fn invalidate_current(&self, site: &str) {
-        if let Some(s) = self.current_cache.lock().get_mut(site) { s.stale = true; }
+        if let Some(s) = self.current_cache.lock().get_mut(site) { s.stale = true; s.idle_streak = 0; }
+        if let Some(s) = self.activity_cache.lock().get_mut(site) { s.idle_streak = 0; }
         *self.snapshot_gen.lock().entry(site.to_string()).or_insert(0) += 1;
         self.retry_after.lock().remove(&Self::retry_key("current", site));
     }

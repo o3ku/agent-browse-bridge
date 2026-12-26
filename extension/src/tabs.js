@@ -1235,6 +1235,21 @@ export class TabManager {
     });
   }
 
+  // hub -> extension: the hub staged a newer extension/ folder (its self-update); reload from disk like
+  // the edge://extensions "Reload" button. The response goes out first, then the SW reloads after a
+  // beat. The id (manifest key) and the stored pairing token are untouched; the SW reconnects with the
+  // new version. No extra permission: chrome.runtime.reload().
+  async reloadExtension() {
+    const delay = 800;
+    this.timers.setTimeout(() => {
+      try { chrome.runtime.reload(); }
+      catch (e) { this.log?.(`ext: runtime.reload failed: ${e && e.message || e}`); }
+    }, delay);
+    let version = '';
+    try { version = chrome.runtime.getManifest().version; } catch { /* mock / test */ }
+    return { ok: true, reloadInMs: delay, version };
+  }
+
   async status() {
     await this.loadState();
     return {
@@ -1319,6 +1334,7 @@ export class TabManager {
       upload_commit: (p) => this.uploadCommit(p),
       upload_abort: (p) => this.uploadAbort(p),
       status: () => this.status(),
+      reload_extension: () => this.reloadExtension(),
       open: (p) => this.open(p),
       close: (p) => this.close(p),
       close_tab: (p) => this.closeTab(p),

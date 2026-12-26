@@ -418,6 +418,10 @@ pub struct ExtRegistry {
     /// tokens/provenance with the file's possibly-stale copy.
     initialized: Mutex<bool>,
     self_weak: Mutex<Option<std::sync::Weak<Self>>>,
+    /// The hub's bundled extension folder (<root>/extension): a connected extension older than its
+    /// manifest is asked to reload itself (once per hub process per browser, see `maybe_auto_reload`).
+    pub extension_dir: Mutex<Option<PathBuf>>,
+    auto_reloaded: Mutex<std::collections::HashSet<String>>,
     /// How long pair_session waits for the extension's `pair_ack` after `pair_result` (§2.1). Tests shrink it.
     pub pair_ack_timeout: Mutex<Duration>,
 }
@@ -435,7 +439,38 @@ impl ExtRegistry {
             local_browsers: Mutex::new(Vec::new()), claim_retry: Mutex::new(HashMap::new()), log_limiter: LogLimiter::default(),
             on_register: Mutex::new(None), on_claim: Mutex::new(None), on_sites_changed: Mutex::new(None), initialized: Mutex::new(false),
             self_weak: Mutex::new(Some(weak.clone())),
+            extension_dir: Mutex::new(None), auto_reloaded: Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    /// Hub self-update staged a newer `extension/` folder: ask the connected extension to reload itself
+    /// from disk (its `reload_extension` method = the edge://extensions "Reload" button; the fixed manifest
+    /// key keeps the id, the pairing token lives in chrome.storage). Once per hub process per browser, and
+    /// only when the connected version is older than the bundled manifest — an extension loaded from some
+    /// other folder stays old and the console banner stays. An extension without the method (pre-0.4.39)
+    /// answers unknown_method: logged as "请在扩展页手动刷新".
+    pub fn maybe_auto_reload(self: &Arc<Self>, conn: &Arc<Conn>) {
+        let Some(dir) = self.extension_dir.lock().clone() else { return };
+        let bundled = std::fs::read_to_string(dir.join("manifest.json")).ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|m| m["version"].as_str().map(String::from));
+        let Some(bundled) = bundled else { return };
+        if crate::update::cmp_version(&conn.ext_version, &bundled) != std::cmp::Ordering::Less { return; }
+        if !self.auto_reloaded.lock().insert(conn.browser_id.to_string()) { return; }
+        let Some(weak) = self.self_weak.lock().clone() else { return };
+        let browser = conn.browser_id.to_string();
+        let from = conn.ext_version.to_string();
+        tokio::spawn(async move {
+            // Let hello/tabs/claim settle before the SW reloads and reconnects.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let Some(reg) = weak.upgrade() else { return };
+            let family = reg.sites.lock().iter().find(|s| s.browser == browser).map(|s| s.family.clone()).unwrap_or_else(|| "muse".into());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            match reg.call(&browser, &family, "reload_extension", json!({}), deadline).await {
+                Ok(_) => (reg.log)(format!("ext: 浏览器 {browser} 的扩展 {from} 旧于 hub 自带 {bundled}，已通知其重新加载（{dir}）", dir = dir.display())),
+                Err(e) => (reg.log)(format!("ext: 浏览器 {browser} 的扩展 {from} 旧于 hub 自带 {bundled}，自动重新加载失败：{e}；请在扩展页手动刷新")),
+            }
+        });
     }
 
     /// Rate-limited log line (1/min per key) for extension-driven spam paths.
@@ -1907,6 +1942,7 @@ pub async fn session(registry: Arc<ExtRegistry>, ws_future: WsFuture, peer: Sock
     // §2.5: the binding is kept once the hello succeeded (welcome delivered), not before.
     if persist_needed { if let Err(e) = registry.persist() { (registry.log)(format!("ext: 令牌绑定保存失败：{e}")); } }
     (registry.log)(format!("ext: 浏览器 {browser} 已握手（扩展 {ext_version}，协议 {proto}）"));
+    registry.maybe_auto_reload(&conn);
 
     // ---- reader + pinger loop ----
     let ping_every = *registry.ping_interval.lock();
@@ -2391,6 +2427,37 @@ mod ws_tests {
     }
 
     const ORIGIN: &str = concat!("chrome-extension://", "oioobjpeceegppmpkkbgbhipgfhcaiip");
+
+    /// Hub self-update staged a newer extension: a connected extension older than the bundled manifest is
+    /// asked (once per hub process per browser) to reload itself; a same-version one is left alone.
+    #[tokio::test]
+    async fn stale_connected_extension_is_asked_to_reload_once() {
+        let (reg, _g) = registry(Duration::from_secs(3600));
+        let dir = std::env::temp_dir().join(format!("ab-ext-test-autoreload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"version":"9.9.9"}"#).unwrap();
+        *reg.extension_dir.lock() = Some(dir.clone());
+        let tok = reg.create_token("edge-auto").unwrap();
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, _resp) = Ext::connect(addr, "edge-auto", &tok.key, Some(ORIGIN)).await.unwrap();
+        ext.hello(&tok.key, json!(3)).await; // extVersion 0.1.0-test < 9.9.9
+        let w = ext.recv().await;
+        assert_eq!(w["ok"], true, "welcome first");
+        let (id, p) = ext.expect_request("reload_extension").await;
+        assert_eq!(p["site"], "hark", "addressed to the browser's first family; the method ignores it");
+        ext.answer(&id, json!({ "ok": true, "reloadInMs": 800 })).await;
+        assert!(reg.auto_reloaded.lock().contains("edge-auto"), "recorded: once per hub process per browser");
+        // The reloaded extension reconnects (same token supersedes) still older: asked no more.
+        let (mut ext2, _r2) = Ext::connect(addr, "edge-auto", &tok.key, Some(ORIGIN)).await.unwrap();
+        ext2.hello(&tok.key, json!(3)).await;
+        let w2 = ext2.recv().await;
+        assert_eq!(w2["ok"], true);
+        match tokio::time::timeout(Duration::from_secs(5), ext2.ws.next()).await {
+            Ok(_) => panic!("no second reload request for the same browser in this hub process"),
+            Err(_) => {}
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn handshake_tabs_claim_and_a_call_round_trip() {

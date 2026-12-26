@@ -143,6 +143,7 @@ async fn run() -> Result<()> {
     // console manages tokens, /api/ext registers browsers); with `driver: extension` every page call is routed
     // there instead of the relay, and the adapters do not change.
     let ext = ext::ExtRegistry::new(log.clone(), Some(bus.clone()));
+    *ext.extension_dir.lock() = Some(root.join("extension")); // auto-reload a stale connected extension after a hub self-update
     // Pairing links must carry the port actually listened on (AGENT_BRIDGE_PORT overrides config).
     let listen_port = std::env::var("AGENT_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).or_else(|| cfg.web.as_ref().and_then(|w| w.port)).unwrap_or(3220);
     let listen_port = Arc::new(parking_lot::Mutex::new(listen_port));
