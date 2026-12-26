@@ -772,7 +772,12 @@ export class TabManager {
       const site = tab?.url ? siteForUrl(tab.url) : null;
       if (!site) return;
       await this.loadState();
-      if (this.claims.get(site) === tabId) return;
+      if (this.claims.get(site) === tabId) {
+        // The user is looking at the claimed page: it keeps its runtime by itself now, so a kept-attached
+        // debugger session (recover_runtime keepAttachedMs) can go — and its automation banner with it.
+        await this.debugger.detachSite(site, 'tab_active').catch(() => {});
+        return;
+      }
       this.sendEvent('tab', { site, tabId, change: 'activated', url: tab.url });
     } catch { /* tab gone mid-activation */ }
   }
@@ -1232,6 +1237,8 @@ export class TabManager {
       reload,
       tabState,
       abandoned: () => !!context?.abandoned,
+      // hub: keep the recovered hidden tab attached (focus emulation on) for this long (protocol §4, 0.4.40)
+      keepAttachedMs: Number.isSafeInteger(params?.keepAttachedMs) ? Math.max(0, params.keepAttachedMs) : 0,
     });
   }
 

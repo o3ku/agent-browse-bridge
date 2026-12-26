@@ -132,6 +132,15 @@ impl HarkAdapter {
         let msg = e.to_string();
         // Browser error page (site unreachable): the op never reached the page's JS, so a reload + retry
         // is safe for every op, writes included. Rate-limited to one reload per window per site.
+        // A read that ran into a navigation ("eval interrupted by navigation (target closed)", the
+        // remote sync committing late or hark's own redirect): settle and retry once; writes never (§7).
+        if msg.contains("interrupted by navigation") && !is_hark_write_op(&op) && lane == Lane::User {
+            self.nav.settle(12_000).await;
+            return match self.api_once_lane(req.clone(), budget_ms.max(15_000), heartbeat).await {
+                Ok(v) => { self.note_success(&op, &v); Ok(v) }
+                Err(re) => Err(re),
+            }
+        } else
         if crate::heal::is_error_page(&msg) {
             // Only a user op waits for the reload inline; polls/heartbeats start the single-flight
             // background heal and answer now (see muse::api_ms_lane).
@@ -874,7 +883,7 @@ async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, 
     }
     if v["recovered"].as_bool() != Some(true) {
         let result = ctx.browse.recover_runtime(
-            &ctx.tab_id, "eval_timeout_streak", trigger_count, &probe, &probe).await;
+            &ctx.tab_id, "eval_timeout_streak", trigger_count, &probe, &probe, 0).await;
         v = match result {
             Ok(v) => v,
             Err(e) => {

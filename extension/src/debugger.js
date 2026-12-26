@@ -139,11 +139,20 @@ export class DebuggerSessions {
   armIdle(session) {
     this.clearIdle(session);
     if (!session.attached || session.inFlight > 0) return;
+    const now = this.now();
+    const keep = session.keepAttachedUntil > now ? session.keepAttachedUntil - now : 0;
     session.idleTimer = this.timers.setTimeout(() => {
       session.idleTimer = null;
       if (session.inFlight > 0) return; // a request bound after arming
-      this.detachSession(session, 'idle_detach').catch((e) => this.log(`debugger detach 失败：${e.message}`));
-    }, this.idleDetachMs);
+      this.detachSession(session, keep ? 'keep_attached_expired' : 'idle_detach').catch((e) => this.log(`debugger detach 失败：${e.message}`));
+    }, Math.max(this.idleDetachMs, keep));
+  }
+
+  /// Detach the current session of a site if attached (e.g. the user focused the tab: the page is
+  /// visible now and keeps its runtime by itself; the automation banner can go).
+  async detachSite(site, reason) {
+    const session = this.sessions.get(site);
+    if (session?.attached) await this.detachSession(session, reason);
   }
 
   // The tab must still belong to the site at attach time, not just when
@@ -296,6 +305,9 @@ export class DebuggerSessions {
       pendingSends: new Set(), // detach rejects these at once (browse idea)
       inFlight: 0,
       idleTimer: null,
+      // Hub asked to keep this tab attached after a recovery (focus emulation stays on: muse's app
+      // tears its runtime down again in a hidden tab the moment the debugger leaves, 2026-12-26).
+      keepAttachedUntil: 0,
     };
     this.sessions.set(site, session);
     // Requests that began before this session existed (including the
@@ -688,6 +700,19 @@ export class DebuggerSessions {
       result.tab = await opts.tabState?.().catch(() => result.tab);
       return result;
     } finally {
+      // keepAttachedMs (hub, muse): a recovered hidden tab loses its runtime again as soon as the debugger
+      // leaves (2026-12-26: recovered -> detached -> "runtime not found" 4 s later). Keep the session
+      // attached with focus emulation on for the requested window (cap 30 min); any request re-arms the
+      // idle timer from the window's end, the user focusing the tab or a navigation detaches at once.
+      const keepMs = Math.min(30 * 60_000, Math.max(0, Number(opts.keepAttachedMs) || 0));
+      const keep = result.recovered && keepMs > 0 && session && focusEnabled && createdAttach
+        && this.sessions.get(site) === session && session.attached && !session.closing && !session.dead;
+      if (keep) {
+        session.keepAttachedUntil = this.now() + keepMs;
+        result.detach = 'kept_attached';
+        result.keepAttachedMs = keepMs;
+        this.armIdle(session);
+      } else {
       if (session && focusEnabled && this.sessions.get(site) === session && session.attached) {
         await this.recoveryCommand(session, 'cleanup', 'Emulation.setFocusEmulationEnabled',
           { enabled: false }, result.commands).catch(() => false);
@@ -701,6 +726,7 @@ export class DebuggerSessions {
         }
       } else if (session) {
         result.detach = 'left_attached_idle';
+      }
       }
       this.endRequest(request);
       this.logRecovery(site, tabId, result, Math.max(0, this.now() - started));

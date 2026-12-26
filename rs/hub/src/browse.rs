@@ -748,7 +748,7 @@ impl Browse {
     /// (protocol §4 recover_runtime). Relay/Browse has no equivalent:
     /// fail clearly instead of sending it a tool it does not know.
     pub async fn recover_runtime(&self, tab: &str, reason: &str, trigger_count: u64,
-        probe_expression: &str, probe_after_reload_expression: &str) -> Result<Value> {
+        probe_expression: &str, probe_after_reload_expression: &str, keep_attached_ms: u64) -> Result<Value> {
         if self.ext().is_none() {
             return Err(anyhow!(BrowseError::msg("recover_runtime",
                 "unknown_method: debugger 睡眠恢复只在专用扩展驱动可用，请切换到 extension 驱动并升级扩展")));
@@ -757,6 +757,9 @@ impl Browse {
             "tab": tab, "reason": reason, "triggerCount": trigger_count,
             "probeExpression": probe_expression,
             "probeAfterReloadExpression": probe_after_reload_expression,
+            // ext 0.4.40: keep the recovered hidden tab attached (focus emulation on) for this window;
+            // 0 = detach at once (old extensions ignore the field).
+            "keepAttachedMs": keep_attached_ms,
         }), 40_000).await
     }
 
@@ -947,6 +950,7 @@ fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static
             "triggerCount": args.get("triggerCount").cloned().unwrap_or(json!(0)),
             "probeExpression": s("probeExpression"),
             "probeAfterReloadExpression": s("probeAfterReloadExpression"),
+            "keepAttachedMs": args.get("keepAttachedMs").and_then(|v| v.as_u64()).unwrap_or(0),
         }), false),
         "prune" => ("prune", json!({}), true),
         // Stage 3 (real input): explicit ref | selector, both trusted clicks (protocol §4).
@@ -1142,7 +1146,9 @@ mod ext_request_tests {
         assert_eq!(p, json!({ "files": ["C:/tmp/a.pdf"], "selector": "input[type=file]" }));
         let (m, p, idem) = ext_request("recover_runtime", &json!({"tab":"muse","reason":"eval_timeout_streak","triggerCount":3,"probeExpression":"p","probeAfterReloadExpression":"q"})).unwrap().unwrap();
         assert_eq!((m, idem), ("recover_runtime", false));
-        assert_eq!(p, json!({"reason":"eval_timeout_streak","triggerCount":3,"probeExpression":"p","probeAfterReloadExpression":"q"}));
+        assert_eq!(p, json!({"reason":"eval_timeout_streak","triggerCount":3,"probeExpression":"p","probeAfterReloadExpression":"q","keepAttachedMs":0}));
+        let (_, p2, _) = ext_request("recover_runtime", &json!({"reason":"r","triggerCount":1,"probeExpression":"p","probeAfterReloadExpression":"q","keepAttachedMs":600000})).unwrap().unwrap();
+        assert_eq!(p2["keepAttachedMs"], json!(600000), "keepAttachedMs reaches the extension (muse hidden-tab runtime)");
         assert!(ext_request("bogus", &json!({})).is_err());
         // Integral-float tab ids and an explicit browser ride close_tab; illegal types error.
         let (m, p, _) = ext_request("tabs", &json!({"action":"close","tab":42.0,"browser":"vivaldi-dell"})).unwrap().unwrap();

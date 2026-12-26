@@ -4612,6 +4612,53 @@ await test('debugger recovery: narrow trigger, CDP wake, reload, detach, cooldow
 });
 
 
+await test('recover_runtime keepAttachedMs: a recovered hidden tab stays attached (focus emulation on) until the window ends or the user opens the tab', async () => {
+  const timers = new FakeTimers();
+  const adapter = new FakeAdapter([{ id: 61, url: 'https://muse.ai/', lastAccessed: 1 }]);
+  const events = [];
+  const tabs = new TabManager(adapter, { sendEvent: (e, p) => { events.push({ e, p }); return true; }, timers, now: () => timers.now });
+  await tabs.claim({ site: 'muse', tabId: 61 });
+  adapter.evalImpl = async (tabId, expression) => {
+    if (expression === 'probe-ok') return JSON.stringify({ ok: true });
+    if (expression === 'probe-bad') return JSON.stringify({ ok: false, error: 'gateway runtime not found' });
+    return 'null';
+  };
+  const params = { site: 'muse', reason: 'runtime_never_created_after_reload', triggerCount: 1, probeExpression: 'probe-ok', probeAfterReloadExpression: 'probe-ok' };
+  // Default: detach after recovery.
+  let r = await tabs.recoverRuntime(params, {});
+  assert.equal(r.detach, 'detached');
+  await timers.advance(60_000);
+  // keepAttachedMs: the session stays attached with focus emulation kept on (no cleanup command).
+  r = await tabs.recoverRuntime({ ...params, keepAttachedMs: 12_000 }, {});
+  assert.equal(r.recovered, true);
+  assert.equal(r.detach, 'kept_attached');
+  assert.equal(r.keepAttachedMs, 12_000);
+  assert.ok(adapter.dbgAttached.has(61), 'still attached');
+  const focusCmds = adapter.dbg('Emulation.setFocusEmulationEnabled');
+  assert.equal(focusCmds[focusCmds.length - 1].enabled, true, 'focus emulation left on while kept attached');
+  await timers.advance(9_000);
+  await flush();
+  assert.ok(adapter.dbgAttached.has(61), 'past the 8 s idle policy, inside the keep window: still attached');
+  await timers.advance(3_000);
+  await flush();
+  assert.ok(!adapter.dbgAttached.has(61), 'detached when the keep window expires');
+  // Again, then the user opens the tab: detach at once (the page is visible, keeps its runtime itself).
+  await timers.advance(60_000);
+  r = await tabs.recoverRuntime({ ...params, keepAttachedMs: 600_000 }, {});
+  assert.equal(r.detach, 'kept_attached');
+  assert.ok(adapter.dbgAttached.has(61));
+  await tabs.onTabActivated(61);
+  await flush();
+  assert.ok(!adapter.dbgAttached.has(61), 'tab activated -> debugger released');
+  // A failed recovery never keeps the attach.
+  await timers.advance(60_000);
+  adapter.dbgErrors.set('Page.setWebLifecycleState', new Error('nope'));
+  r = await tabs.recoverRuntime({ ...params, probeExpression: 'probe-bad', probeAfterReloadExpression: 'probe-bad', keepAttachedMs: 600_000 }, {});
+  assert.notEqual(r.detach, 'kept_attached');
+  assert.ok(!adapter.dbgAttached.has(61));
+  adapter.dbgErrors.clear();
+});
+
 await test('startup check: healthy no attach, unhealthy debugger-recovered, inject failure distinct, update forces', async () => {
   const timers = new FakeTimers();
   const adapter = new FakeAdapter([

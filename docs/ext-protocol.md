@@ -122,7 +122,7 @@
 | `eval` | `{site, expression}` | `{value}` | 120 s | 视脚本而定，hub 按调用点判定 |
 | `navigate` | `{site, url}` | `{url}`（提交后的 URL） | 30 s | 是 |
 | `reload` | `{site}` | `{url}` | 30 s | 是 |
-| `recover_runtime` | `{site:"muse"|"hark", reason, triggerCount, probeExpression, probeAfterReloadExpression}` | 结构化恢复结果（见语义细节） | 45 s | 否（单飞+60 s 冷却防风暴，不自动重发） |
+| `recover_runtime` | `{site:"muse"|"hark", reason, triggerCount, probeExpression, probeAfterReloadExpression, keepAttachedMs?}` | 结构化恢复结果（见语义细节；`keepAttachedMs>0` 且恢复成功时 `detach:"kept_attached"`） | 45 s | 否（单飞+60 s 冷却防风暴，不自动重发） |
 | `snapshot` | `{site, maxItems?: 200, within?: <selector>}` | `{outline}`（AX outline + ref，格式见 §4.1） | 60 s | 是 |
 | `click` | `{site, ref? \| selector?}` | `{via?: "dom"}` | 60 s | **否** |
 | `press` | `{site, ref? \| selector?, key}` | `{}` | 30 s | **否** |
@@ -270,3 +270,4 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 - v3 修订（2026-12-25，hub v0.3.140 / 扩展 0.4.37）：`recover_runtime` 扩到 hark 睡眠恢复（同为已证明睡眠原因、单飞+60s 冷却、短暂 attach、写超时不重发；hark 需扩展 0.4.37+）。claim 确认门控：hub 页面方法等扩展 claim ack（tabs 已知无 inflight 时主动分配、重复 tabs/reallocate 去重），扩展 eval 早于 claim 短暂等待自愈；dispatch 日志带 eval_op/queue_wait_ms/run_ms/phase=queued 与 tab discarded/frozen/active/lastAccessed。startup_check hark 真实 status ping（auth 区分不 attach、睡眠进 debugger 阶梯），不再 ping=unknown 假健康。attach 4s 有界、detach 立即 reject inflight CDP（借鉴 anomalyco/browse，MIT，未复制代码；常驻 attach 未采用——横幅/DevTools 代价与 April 最后一级边界冲突）。
 - v3 修订（2026-12-26，hub v0.3.147 / 扩展 0.4.38）：`recover_runtime` 的扩展侧 60 s 冷却在 claim 页**文档级导航**（`tab navigated`）时清除——新文档是新的 runtime 局面，hub 的落地启动（每次全页导航后 muse runtime 都未创建）不能被上一次的冷却挡住；在途恢复不清（单飞不变），同文档 pushState 不清。
 - v3 修订（2026-12-26，hub v0.3.151 / 扩展 0.4.39）：新增 hub → 扩展方法 `reload_extension`——hub 自更新把更新的 `extension/` 同步到安装目录后，握手时发现连接的扩展版本低于自带 manifest 就请求它 `chrome.runtime.reload()`（等同扩展页「重新加载」：固定 key 保 id、配对令牌在 chrome.storage 不丢），每个 hub 进程对每个浏览器只发一次；旧扩展回 unknown_method 则日志提示手动刷新。无需新权限。
+- v3 修订（2026-12-26，hub v0.3.153 / 扩展 0.4.40）：`recover_runtime` 新增可选 `keepAttachedMs`——muse 在隐藏标签页里会在 debugger 离开的瞬间把 runtime 再拆掉（实测：恢复成功 → detach → 4 s 后又 never-created），所以 hub 要求恢复成功后**不 detach**、focus emulation 保持，空闲 detach 取 max(策略 8 s, 窗口)（hub 传 10 min，扩展上限 30 min）；用户切到该标签页（`tabs.onActivated`，页面可见后自己能保住 runtime）、导航、`release` 都立即 detach。这是 §6「debugger 不长占」的有界例外：期间浏览器显示「正由自动测试软件控制」横幅。旧扩展忽略该字段。

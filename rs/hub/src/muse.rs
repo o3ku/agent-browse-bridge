@@ -69,6 +69,9 @@ const RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60
 /// A hub navigation just landed and the runtime never came up: the debugger boot may repeat this often.
 const LANDING_RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 const RECONNECT_GRACE_SECS: u64 = 60;
+/// After a debugger recovery on muse: keep the tab attached (focus emulation on) this long. Edge shows its
+/// "controlled by automated test software" bar meanwhile; the user opening the tab detaches at once.
+const MUSE_KEEP_ATTACHED_MS: u64 = 600_000;
 /// Poll ops that fail fast this many times in a row open the breaker (same backoff curve as timeouts).
 const FAST_FAIL_BREAKER_STREAK: u64 = 3;
 
@@ -117,6 +120,16 @@ impl MuseAdapter {
         let msg = e.to_string();
         // Browser error page (site unreachable): the op never reached the page's JS, so a reload + retry
         // is safe for every op, writes included. Rate-limited to one reload per window per site.
+        // A read that ran into a navigation (muse's own post-load redirect, or the hub's remote sync
+        // committing late: "eval interrupted by navigation (target closed)", 2026-12-26 12:40): the page
+        // is fine a moment later — settle and retry once. Writes are never repeated (§7).
+        if msg.contains("interrupted by navigation") && !is_write_op(&op) && lane == Lane::User {
+            self.nav.settle(12_000).await;
+            return match self.api_once_lane(req.clone(), budget_ms.max(15_000), heartbeat).await {
+                Ok(v) => { self.note_success(&op, &v); Ok(v) }
+                Err(re) => Err(re),
+            }
+        } else
         if crate::heal::is_error_page(&msg) {
             // Only a user op waits for the reload inline; polls/heartbeats start the single-flight
             // background heal and answer now (2026-12-26: a 15 s reload inside the 4 s activity cap was
@@ -1102,8 +1115,11 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         v = Value::Null;
     }
     if v["recovered"].as_bool() != Some(true) {
+        // muse in a hidden tab tears its runtime down again the moment the debugger leaves (2026-12-26 12:10):
+        // stay attached with focus emulation on for 10 min after a recovery (any op re-arms the idle timer;
+        // the user opening the tab or a navigation detaches at once — extension 0.4.40).
         let result = ctx.browse.recover_runtime(
-            &ctx.tab_id, reason, trigger_count, &probe(4_000), &probe(8_000)).await;
+            &ctx.tab_id, reason, trigger_count, &probe(4_000), &probe(8_000), MUSE_KEEP_ATTACHED_MS).await;
         v = match result {
             Ok(v) => v,
             Err(e) => {
@@ -1120,6 +1136,18 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         };
     }
     let recovered = v["recovered"].as_bool() == Some(true);
+    if recovered {
+        // Settle before anyone touches the page: right after the debugger detaches, muse's app re-evaluates
+        // its hidden state and rebuilds the runtime object for a second or two (2026-12-26 12:10: the next
+        // probe 4 s later saw "runtime not found" and asked for a second boot the extension refused on
+        // cooldown). Joiners wait for recovery_running, so they settle too.
+        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 2_000}).to_string())]).unwrap_or_default();
+        let settled = ctx.browse.eval_timeout(&ctx.tab_id, &probe, 6_000).await.ok()
+            .and_then(|p| p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string()).into())
+            .is_some_and(|s| !s.contains("never-created") && !s.contains("\"error\""));
+        if !settled { (ctx.log)(format!("op=debugger_recovery site={} muse_op={} stage=settle result=runtime_gone_again", ctx.site, op)); }
+    }
     {
         let mut h = health.lock();
         h.recovery_running = false;
