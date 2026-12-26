@@ -667,6 +667,8 @@
           messages.push({
             id: str(m.message_id, m.id),
             role,
+            widgetId: str(m.widget_id, m.widget && m.widget.id, m.widget && m.widget.widget_id,
+              m.data && m.data.widget_id, m.data && m.data.widget && (m.data.widget.widget_id || m.data.widget.id), payload.widget_id),
             text,
             kind: '',
             approval: options ? {
@@ -686,6 +688,31 @@
               thumb: null,
             })),
           });
+        }
+        // muse embeds a widget INSIDE the text as an anchor token `[[hatch_widget:<id>]]`
+        // (2026-12-26 live: a reply ended with it) and ships the widget/selector as the NEXT
+        // chat event. Attach that event's options to the text message — one row, text + card,
+        // like the page — and never show the raw token (it is muse's placeholder, not ours).
+        const ANCHOR = /\[\[hatch_widget:([^\]]*)\]\]/g;
+        for (let i = 0; i < messages.length; i++) {
+          const m = messages[i];
+          if (!/\[\[hatch_widget:/.test(m.text || '')) continue;
+          let anchorId = '';
+          m.text = m.text.replace(ANCHOR, (_, id) => { anchorId = anchorId || id; return ''; }).replace(/[ \t]+\n/g, '\n').trimEnd();
+          if (m.approval || m.role === 'user') continue;
+          for (let j = i + 1; j < Math.min(messages.length, i + 3); j++) {
+            const c = messages[j];
+            if (c.role !== m.role) break;
+            if (!c.approval) { if ((c.text || '').trim()) break; continue; }
+            if (anchorId && c.widgetId && c.widgetId !== anchorId) continue;
+            m.approval = c.approval;
+            if (!m.approval.summary && c.text) m.approval.summary = c.text;
+            // The card event carries only the question/title: fold it in. A card with
+            // substantial text of its own stays as its own row (text + card).
+            const own = (c.text || '').trim();
+            if (!own || own === m.approval.summary || own.length <= 80) messages.splice(j, 1);
+            break;
+          }
         }
         const hasMore = !!(r && (r.has_more || r.hasMore || r.has_older));
         return JSON.stringify({ messages, hasMore, sessionId });

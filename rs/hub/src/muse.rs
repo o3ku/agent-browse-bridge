@@ -476,27 +476,27 @@ impl MuseAdapter {
     /// checked so rapid switching only navigates to the final target.
     /// Failure only logs: addressing never depends on the page landing.
     fn sync_page_async(&self, url: String) {
-        // After the page lands: give the app ~1.5 s to create its gateway runtime; if it did not (the
-        // recurring never-created state of a background tab after a full load, 2026-12-26), run the
-        // debugger boot right away so the next user op does not have to fail first.
-        let ctx = self.ctx.clone(); let health = self.health.clone(); let heal = self.heal.clone();
-        let on_landed: Box<dyn Fn() + Send + Sync> = Box::new(move || {
-            let ctx = ctx.clone(); let health = health.clone(); let heal = heal.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-                let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 3_000}).to_string())]).unwrap_or_default();
-                match ctx.browse.eval_timeout(&ctx.tab_id, &probe, 8_000).await {
-                    Ok(v) => {
-                        let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-                        if !s.contains("never-created") && !s.contains("\"error\"") { return; }
-                    }
-                    Err(_) => {}
+        crate::adapter::spawn_remote_sync_on_landed(&self.ctx, self.nav.clone(), url, Some(Box::new({ let s = self.ctx.clone(); let h = self.health.clone(); let x = self.heal.clone(); move || Self::landing_boot(s.clone(), h.clone(), x.clone()) })));
+    }
+
+    /// After any full navigation of the muse page (hub-issued or the user's own click/reload), give the
+    /// app ~1.5 s to create its gateway runtime; if it did not (the recurring never-created state of a
+    /// background tab after a full load, 2026-12-26), run the debugger boot right away so the next user
+    /// op does not have to fail first. Gated inside `run_debugger_recovery` (single-flight, 15 s).
+    fn landing_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>) {
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 3_000}).to_string())]).unwrap_or_default();
+            match ctx.browse.eval_timeout(&ctx.tab_id, &probe, 8_000).await {
+                Ok(v) => {
+                    let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                    if !s.contains("never-created") && !s.contains("\"error\"") { return; }
                 }
-                let r = run_debugger_recovery(ctx, health, heal, "runtime_never_created_after_reload", 1, "landing", true).await;
-                let _ = r;
-            });
+                Err(_) => {}
+            }
+            let r = run_debugger_recovery(ctx, health, heal, "runtime_never_created_after_reload", 1, "landing", true).await;
+            let _ = r;
         });
-        crate::adapter::spawn_remote_sync_on_landed(&self.ctx, self.nav.clone(), url, Some(on_landed));
     }
     fn activity_from(v: &Value) -> Activity {
         Activity {
@@ -557,6 +557,12 @@ impl SiteAdapter for MuseAdapter {
     fn note_manual_navigation(&self, url: &str) {
         if self.nav.note_manual(url) {
             (self.ctx.log)(format!("{}: 手动导航到 {url}，取消待执行的 hub 页面同步", self.ctx.site));
+        }
+        // The user's own full navigation (click/reload in the browser) leaves the runtime uncreated just
+        // like a hub-issued one (2026-12-26 09:0x: SongBird thread opened by hand -> every hub op
+        // "never-created" until a reload ladder ran): boot it proactively too.
+        if crate::util::url_host(url).as_deref() == Some("muse.ai") {
+            Self::landing_boot(self.ctx.clone(), self.health.clone(), self.heal.clone());
         }
     }
 

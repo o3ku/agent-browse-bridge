@@ -3965,12 +3965,19 @@ await test('muse api script: borrowed-connection list/history/send/decide/delete
     { message_id: 'a-next', agent_id: 'agent-1', display_text: '下一步：是否建议来一轮优化', event_name: 'delta.presentation' },
     { message_id: 'a-choice', agent_id: 'agent-1', display_text: '建议，boss，但先测量后优化。', event_name: 'delta.presentation',
       data: { widget: { options: [{ label: '来一轮性能优化' }] } } },
+    // 2026-12-26 live: muse's inline widget anchor at the end of the text, selector as the NEXT event
+    // -> one row (text without the raw token + the card), like the page renders it.
+    { message_id: 'a-anchor', agent_id: 'agent-1', display_text: '三个方案已列好，选一个：[[hatch_widget:widget-e57d]]', event_name: 'delta.presentation' },
+    { message_id: 'a-sel', agent_id: 'agent-1', display_text: '', event_name: 'delta.presentation', kind: 'widget',
+      data: { widget: { widget_id: 'widget-e57d', options: [{ label: '方案 A' }, { label: '方案 B' }, { label: '方案 C' }] } } },
+    // Anchor whose widget event never comes (filtered/hidden): token stripped, text kept.
+    { message_id: 'a-orphan', agent_id: 'agent-1', display_text: '结果见下。[[hatch_widget:widget-zzz]]', event_name: 'delta.presentation' },
   ], has_more: true, transcript_revision: 7 }));
   assert.equal(hist.messages[0].role, 'user', 'agent_id null + display_text = user event');
   assert.equal(hist.messages[0].text, 'hi');
   assert.equal(hist.messages[1].role, 'assistant');
   assert.equal(hist.messages[1].attachments[0].name, 'a.png');
-  assert.equal(hist.messages.length, 8, 'empty/placeholder/not-ready/hidden/state widget events skipped');
+  assert.equal(hist.messages.length, 10, 'empty/placeholder/not-ready/hidden/state widget events skipped; anchor+selector folded into one row');
   assert.equal(hist.messages[2].text, '选项摘要文本');
   assert.equal(hist.messages[2].kind, '', 'widget text renders as ordinary message, no fake card');
   assert.ok(hist.messages.every((m) => m.kind !== 'widget'));
@@ -3981,10 +3988,15 @@ await test('muse api script: borrowed-connection list/history/send/decide/delete
   assert.deepEqual(hist.messages[4].approval.options, ['继续', '停止']);
   assert.equal(hist.messages[4].text, '继续吗？', 'question title kept when display_text empty');
   assert.equal(hist.messages[4].approval.selected, '继续', 'selected state mapped');
-  assert.deepEqual(hist.messages.slice(5).map((m) => m.id), ['a-compact', 'a-next', 'a-choice'],
+  assert.deepEqual(hist.messages.slice(5).map((m) => m.id), ['a-compact', 'a-next', 'a-choice', 'a-anchor', 'a-orphan'],
     'chat_events server order preserved (same-minute/no-ts never re-sorted)');
   assert.deepEqual(hist.messages[7].approval.options, ['来一轮性能优化'],
     'single-option quick-reply card extracted, not dropped');
+  assert.equal(hist.messages[8].text, '三个方案已列好，选一个：', 'inline widget anchor token never shown');
+  assert.deepEqual(hist.messages[8].approval.options, ['方案 A', '方案 B', '方案 C'], 'selector event folded into the text row');
+  assert.equal(hist.messages[8].approval.messageId, 'a-sel', 'decide still addresses the widget event');
+  assert.equal(hist.messages[9].text, '结果见下。', 'orphan anchor stripped');
+  assert.equal(hist.messages[9].approval, null);
   assert.equal(hist.hasMore, true);
   const act = await run({ op: 'activity' }, () => ({}));
   assert.equal(act.busy, true);
