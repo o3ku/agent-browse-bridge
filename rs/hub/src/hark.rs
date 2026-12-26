@@ -815,13 +815,25 @@ async fn spawn_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, hea
 
 async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, heal: Arc<crate::heal::HealState>,
     trigger_count: u64, op: &str) -> Value {
+    if health.lock().recovery_running {
+        // See muse::run_debugger_recovery: wait for the running recovery, then judge by the page
+        // (2026-12-26 09:45: two callers converged on the same page; the loser failed the op while the
+        // winner revived it 2 s later).
+        let t0 = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if !health.lock().recovery_running || t0.elapsed() >= std::time::Duration::from_secs(45) { break; }
+        }
+        let probe_js = ctx.pages.render_with("hark/api", &[("req", json!({"op": "ping"}).to_string())]).unwrap_or_default();
+        let ok = ctx.browse.eval_timeout(&ctx.tab_id, &probe_js, 8_000).await.ok()
+            .and_then(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()).into())
+            .is_some_and(|s| !s.contains("\"error\""));
+        return json!({"recovered": ok, "stage": "joined", "reload": false,
+            "error": if ok { Value::Null } else { json!({"code": "recovery_running", "message": "another recovery just ran; page still not up"}) }});
+    }
     {
         let mut h = health.lock();
         let now = std::time::Instant::now();
-        if h.recovery_running {
-            return json!({"recovered": false, "skipped": true, "stage": "already_running",
-                "error": {"code": "recovery_running", "message": "debugger recovery already running"}});
-        }
         if h.last_recovery.is_some_and(|t| now.duration_since(t) < HARK_RECOVERY_COOLDOWN) {
             return json!({"recovered": false, "skipped": true, "stage": "cooldown",
                 "error": {"code": "recovery_cooldown", "message": "debugger recovery cooldown"}});

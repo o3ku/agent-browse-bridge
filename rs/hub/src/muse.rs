@@ -1018,6 +1018,23 @@ fn command_outcome(v: &Value, method: &str) -> &'static str {
 /// can fold it into the original error without losing it.
 async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>,
     reason: &str, trigger_count: u64, op: &str, landing: bool) -> Value {
+    if health.lock().recovery_running {
+        // Another op is recovering this page right now (2026-12-26 09:45: the landing boot and an open
+        // converged on the same never-created page; the loser failed the open with "恢复中" while the
+        // winner revived the page 2 s later). Wait for it, then judge by the page.
+        (ctx.log)(format!("op=debugger_recovery site={} muse_op={} reason={} trigger_count={} result=waiting stage=already_running", ctx.site, op, reason, trigger_count));
+        let t0 = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if !health.lock().recovery_running || t0.elapsed() >= std::time::Duration::from_secs(45) { break; }
+        }
+        let probe_js = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 3_000}).to_string())]).unwrap_or_default();
+        let ok = ctx.browse.eval_timeout(&ctx.tab_id, &probe_js, 8_000).await.ok()
+            .and_then(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()).into())
+            .is_some_and(|s| !s.contains("never-created") && !s.contains("\"error\""));
+        return json!({"recovered": ok, "stage": "joined", "reload": false,
+            "error": if ok { Value::Null } else { json!({"code": "recovery_running", "message": "another recovery just ran; page still not up"}) }});
+    }
     {
         let mut h = health.lock();
         let now = std::time::Instant::now();
@@ -1029,11 +1046,6 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         } else {
             h.last_debugger_recovery.is_some_and(|t| now.duration_since(t) < RECOVERY_COOLDOWN)
         };
-        if h.recovery_running {
-            (ctx.log)(format!("op=debugger_recovery site={} muse_op={} reason={} trigger_count={} result=skipped stage=already_running", ctx.site, op, reason, trigger_count));
-            return json!({"recovered": false, "skipped": true, "stage": "already_running",
-                "error": {"code": "recovery_running", "message": "debugger recovery already running"}});
-        }
         if on_cooldown {
             (ctx.log)(format!("op=debugger_recovery site={} muse_op={} reason={} trigger_count={} result=skipped stage=cooldown", ctx.site, op, reason, trigger_count));
             return json!({"recovered": false, "skipped": true, "stage": "cooldown",
