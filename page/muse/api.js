@@ -498,7 +498,11 @@
     const ids = Array.isArray(chat.messageIds) ? chat.messageIds : [];
     const tap = window.__abMuseTap;
     const deltas = tap ? Object.values(tap.lastDelta).map((d) => `${d.id}:${d.seq}`).join(',') : '';
-    return `${ids.length}|${ids[ids.length - 1] || ''}|${chat.isStreaming ? 1 : 0}|${deltas}`;
+    // `r2|` = chat_events -> messages mapping revision. The hub's `unchanged` shortcut compares this
+    // signature with the one a transcript was built under: bump it whenever the mapping changes, or
+    // rows built by the old mapping (2026-12-26: raw [[hatch_widget]] tokens, split selector rows)
+    // stay cached on both sides until the thread gets a new message.
+    return `r2|${ids.length}|${ids[ids.length - 1] || ''}|${chat.isStreaming ? 1 : 0}|${deltas}`;
   };
   // Choice options live inside the presentation/widget payload
   // (data.widget.options / data.options / elements[].options ...),
@@ -694,6 +698,8 @@
         // chat event. Attach that event's options to the text message — one row, text + card,
         // like the page — and never show the raw token (it is muse's placeholder, not ours).
         const ANCHOR = /\[\[hatch_widget:([^\]]*)\]\]/g;
+        const stripAnchor = (t) => (t || '').replace(ANCHOR, '').replace(/[ \t]+\n/g, '\n').trim();
+        const body_ = (m) => (m.text || '').trim();
         for (let i = 0; i < messages.length; i++) {
           const m = messages[i];
           if (!/\[\[hatch_widget:/.test(m.text || '')) continue;
@@ -703,16 +709,25 @@
           for (let j = i + 1; j < Math.min(messages.length, i + 3); j++) {
             const c = messages[j];
             if (c.role !== m.role) break;
-            if (!c.approval) { if ((c.text || '').trim()) break; continue; }
+            if (!c.approval) { if (body_(c)) break; continue; }
             if (anchorId && c.widgetId && c.widgetId !== anchorId) continue;
             m.approval = c.approval;
-            if (!m.approval.summary && c.text) m.approval.summary = c.text;
-            // The card event carries only the question/title: fold it in. A card with
-            // substantial text of its own stays as its own row (text + card).
-            const own = (c.text || '').trim();
-            if (!own || own === m.approval.summary || own.length <= 80) messages.splice(j, 1);
+            // muse repeats the whole message as the widget's title/question: that is not a card
+            // caption. Keep a caption only when it is a short question of the card's own.
+            const cap = stripAnchor(m.approval.summary || c.text);
+            const body = body_(m);
+            m.approval.summary = (cap && cap !== body && !body.startsWith(cap) && cap.length <= 160) ? cap : '';
+            // The card event carries only the question/title: fold it in. A card with substantial
+            // text of its own stays as its own row (text + card).
+            const own = stripAnchor(c.text);
+            if (!own || own === cap || own === body || body.startsWith(own) || own.length <= 80) messages.splice(j, 1);
             break;
           }
+        }
+        // A card built elsewhere (standalone selector event) must not show the token either.
+        for (const m of messages) if (m.approval) {
+          m.approval.summary = stripAnchor(m.approval.summary);
+          if (m.approval.summary && m.approval.summary === body_(m)) m.approval.summary = ''; // caption == message text: no caption
         }
         const hasMore = !!(r && (r.has_more || r.hasMore || r.has_older));
         return JSON.stringify({ messages, hasMore, sessionId });

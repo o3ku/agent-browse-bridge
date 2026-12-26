@@ -1874,7 +1874,7 @@
 
   // ---- transcript ----
   const convEl = $('#conv');
-  const txKey = (t) => `agent_bridge_tx13_${t.site}_${idOfTask(t) || t.name}`; // tx13: tx12 could hold Main chat messages cached under a side chat (empty-url tab resolved as Main) // v11: messages carry reactions/replyTo and kind 'widget'; v10 caches lack them and would render those messages plain until refreshed. v10: kind/title (document cards). v9: 64-bit id hashes (v8 was 32-bit), older caches never overlap -> the merge would double every message
+  const txKey = (t) => `agent_bridge_tx14_${t.site}_${idOfTask(t) || t.name}`; // tx13: tx12 could hold Main chat messages cached under a side chat (empty-url tab resolved as Main) // v11: messages carry reactions/replyTo and kind 'widget'; v10 caches lack them and would render those messages plain until refreshed. v10: kind/title (document cards). v9: 64-bit id hashes (v8 was 32-bit), older caches never overlap -> the merge would double every message
   let tx = { messages: [], hasMoreOlder: true, showing: true, loading: false, stick: true };
   // Last message id seen per chat (persisted): returning to a chat draws an unread divider after it.
   const seenMap = (() => { try { const v = JSON.parse(localStorage.getItem('agent_bridge_seen') || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } })();
@@ -1904,7 +1904,8 @@
   const cachePut = (t) => localStorage.setItem(txKey(t), JSON.stringify({ messages: tx.messages.slice(-300), hasMoreOlder: tx.hasMoreOlder, at: Date.now() }));
   const cacheGet = (t) => { try { return JSON.parse(localStorage.getItem(txKey(t)) || 'null'); } catch { return null; } };
   // One-time: forget transcripts cached under an older id scheme (see txKey).
-  if (!localStorage.getItem('agent_bridge_tx13_purged')) { Object.keys(localStorage).filter((k) => /^agent_bridge_tx(?:[0-9]|1[0-2])_/.test(k)).forEach((k) => localStorage.removeItem(k)); localStorage.setItem('agent_bridge_tx13_purged', '1'); }
+  // tx14 (2026-12-26): transcript rows built by the old muse mapping (raw [[hatch_widget]] tokens, split selector rows) must not be served from cache.
+  if (!localStorage.getItem('agent_bridge_tx14_purged')) { Object.keys(localStorage).filter((k) => /^agent_bridge_tx(?:[0-9]|1[0-3])_/.test(k)).forEach((k) => localStorage.removeItem(k)); localStorage.setItem('agent_bridge_tx14_purged', '1'); }
   function renderTx() {
     if (!selected) return;
     const t = selected;
