@@ -814,9 +814,14 @@
       case 'delete': {
         const sessionId = str(req.sessionId);
         if (!sessionId) throw new Error('muse api: delete needs sessionId');
-        const r = await call('session.delete', { session_id: sessionId });
-        if (!r || typeof r !== 'object' || r.deleted !== true) {
-          throw new Error(`muse api: session.delete 未确认删除（result top keys: ${topKeys(r)}）`);
+        // The page's own delete (2026-12-26 bundle): cancel an active run first, then
+        // session.delete {method:"/api/session/delete", session_id} — without the `method` echo the
+        // gateway answers "`method` must be `/api/session/delete`" (what the hub showed until v0.3.160).
+        try { await call('chat.cancel', { session_id: sessionId }); } catch { /* nothing running */ }
+        const r = await call('session.delete', { method: '/api/session/delete', session_id: sessionId });
+        const ok = !!r && typeof r === 'object' && (r.deleted === true || r.ok === true);
+        if (!ok) {
+          throw new Error(`muse api: session.delete 未确认删除（result: ${typeof r === 'object' && r ? JSON.stringify(r).slice(0, 200) : String(r)}）`);
         }
         return JSON.stringify({ deleted: true, sessionId: str(r.session_id, sessionId) });
       }
