@@ -4530,6 +4530,14 @@ await test('debugger recovery: narrow trigger, CDP wake, reload, detach, cooldow
   r = await tabs.recoverRuntime(params('probe-ok'), {});
   assert.equal(r.skipped, true);
   assert.equal(adapter.dbg('attach').length, 1, 'cooldown prevents attach storm');
+  // A document-level navigation of the claimed tab resets that cooldown (2026-12-26: back-to-back hub
+  // navigations left the second page never-created for up to a minute); an in-flight recovery is kept.
+  assert.equal(tabs.debugger.resetRecoveryCooldown('muse'), true, 'navigation clears the cooldown');
+  r = await tabs.recoverRuntime(params('probe-ok'), {});
+  assert.equal(r.recovered, true, 'post-landing boot runs right after a navigation');
+  assert.equal(adapter.dbg('attach').length, 2);
+  r = await tabs.recoverRuntime(params('probe-ok'), {});
+  assert.equal(r.skipped, true, 'cooldown re-armed after the recovery');
 
   // Unsupported CDP commands are recorded, recovery continues to
   // attached reload + second probe.

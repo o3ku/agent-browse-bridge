@@ -550,6 +550,16 @@ export class DebuggerSessions {
     return entry.promise;
   }
 
+  // A document-level navigation gives the page a fresh runtime situation: the 60 s cooldown that guards
+  // against attach storms on a frozen tab must not block the hub's post-landing boot. 2026-12-26: two hub
+  // navigations <60 s apart — the second page sat never-created for up to a minute because this cooldown
+  // answered `skipped` in 14 ms. Never clears an in-flight recovery (single-flight stays).
+  resetRecoveryCooldown(site) {
+    const existing = this.runtimeRecoveries.get(site);
+    if (existing?.promise) return false;
+    return this.runtimeRecoveries.delete(site);
+  }
+
   logRecovery(site, tabId, r, ms) {
     const cmd = (method) => {
       const hits = (r.commands || []).filter((c) => c.method === method);

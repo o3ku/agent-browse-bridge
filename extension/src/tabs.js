@@ -806,6 +806,9 @@ export class TabManager {
     for (const [site, id] of [...this.claims]) {
       if (id === tabId) {
         this.sendEvent('tab', { site, tabId, change: 'navigated', url });
+        // New document = new runtime situation: the recovery cooldown must not block the post-landing
+        // boot (see debugger.resetRecoveryCooldown). Same-document (pushState) keeps it.
+        if (!sameDocument) this.debugger.resetRecoveryCooldown(site);
         if (siteForUrl(url) !== site) {
           // Navigated off-site: the claim no longer points at this site.
           await this.dropClaim(site, tabId);
