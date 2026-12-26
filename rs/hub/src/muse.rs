@@ -74,7 +74,7 @@ const FAST_FAIL_BREAKER_STREAK: u64 = 3;
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(200), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(60), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
@@ -200,7 +200,9 @@ impl MuseAdapter {
                 return Ok(self.stale_poll_value(&op));
             }
         }
-        if runtime_never_created(&msg) && self.nav.landed_within(45_000) {
+        // The never-created marker needs page age > 8 s; a history call 3 s after landing answers the
+        // generic "gateway runtime not found" instead (2026-12-26 10:58) — right after a landing both mean boot.
+        if (runtime_never_created(&msg) || runtime_not_found(&msg)) && self.nav.landed_within(45_000) {
             // The page is already fresh (a hub navigation just landed): another reload changes nothing
             // about the early state, it only spends ~20 s and the reload window (2026-12-26: muse open →
             // never-created → reload → still never-created → debugger, 90 s with cooldowns). Straight to
@@ -209,8 +211,10 @@ impl MuseAdapter {
             // still be creating its runtime: wait for it (≤8 s) instead of booting under it.
             let seq = self.nav.landed_count();
             let recovery = if self.nav.landed_within(12_000) {
+                // Right after a landing the app may still be hydrating (≈1 s); then boot at once — the
+                // recovery reloads under attach anyway, and a boot already running is joined, not raced.
                 let (ctx, health, heal) = (self.ctx.clone(), self.health.clone(), self.heal.clone());
-                match tokio::spawn(async move { landing_wait_and_boot(ctx, health, heal, std::time::Duration::from_secs(3), seq).await }).await {
+                match tokio::spawn(async move { landing_wait_and_boot(ctx, health, heal, std::time::Duration::from_millis(1_000), seq).await }).await {
                     Ok(v) => v,
                     Err(e) => json!({"recovered": false, "stage": "task", "error": {"code": "task_failed", "message": e.to_string()}}),
                 }
@@ -1172,8 +1176,10 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
 async fn landing_wait_and_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>, wait: std::time::Duration, landing_seq: u64) -> Value {
     let t0 = std::time::Instant::now();
     loop {
-        let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 2_000}).to_string())]).unwrap_or_default();
-        match ctx.browse.eval_timeout(&ctx.tab_id, &probe, 6_000).await {
+        // waitMs 500: only the runtime state matters here (never-created is explicit); a 2 s wait per poll made the
+        // "3 s" boot wait take 7 s (2026-12-26 10:51 trace).
+        let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 500}).to_string())]).unwrap_or_default();
+        match ctx.browse.eval_timeout(&ctx.tab_id, &probe, 4_000).await {
             Ok(v) => {
                 let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
                 if !s.contains("never-created") && !s.contains("\"error\"") { return json!({"recovered": true, "stage": "app-booted"}); }

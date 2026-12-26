@@ -285,15 +285,12 @@
   // Fail fast with the marker so the hub reloads once (60 s
   // cooldown) and retries. Wakeable idle-release (INIT function or
   // state/runtime prepare/start hooks) is excluded by hasWakeHooks.
-  const neverCreated = () => {
-    const init = window.__HATCH_GATEWAY_INIT__;
-    let age = 0;
-    try { age = performance.now(); } catch { age = 0; }
-    return !!init && typeof init === 'object'
-      && typeof document !== 'undefined' && document.readyState === 'complete'
-      && age > 8000
-      && !hasWakeHooks();
-  };
+  const ageOfPage = () => { try { return performance.now(); } catch { return 0; } };
+  const earlyState = () => { const init = window.__HATCH_GATEWAY_INIT__; return !!init && typeof init === 'object'; };
+  const neverCreated = () => earlyState()
+    && typeof document !== 'undefined' && document.readyState === 'complete'
+    && ageOfPage() > 8000
+    && !hasWakeHooks();
   let nudged = false;
   const nudgePage = () => {
     if (nudged) return; nudged = true;
@@ -309,6 +306,12 @@
         nudgePage();
         if (neverCreated()) {
           throw new Error('muse api: gateway runtime not found (runtimeState=never-created; ' + diagPage() + '; hub reload required)');
+        }
+        // A hidden (background) tab right after a landing never creates the runtime by itself (2026-12-26:
+        // every landing stayed never-created until the hub's debugger boot); polling 6 s here only delays
+        // that boot. Same marker, so the hub boots immediately instead of waiting the op budget.
+        if (document.visibilityState === 'hidden' && ageOfPage() > 1500 && earlyState() && !hasWakeHooks()) {
+          throw new Error('muse api: gateway runtime not found (runtimeState=never-created; ' + diagPage() + '; hidden tab, hub boot required)');
         }
         if (Date.now() - t0 >= ms) throw e;
         // Idle-released runtime will not reappear by polling alone:
