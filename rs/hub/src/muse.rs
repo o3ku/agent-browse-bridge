@@ -1860,7 +1860,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ab-muse-create-fail-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = AdapterContext {
-            bus: None, browse: Arc::new(browse), pages: crate::pages::Pages::load(&dir).unwrap(),
+            bus: None, browse: Arc::new(browse), pages: crate::pages::Pages::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../page")).unwrap(),
             group: "g".into(), browser: None, site: "muse".into(), tab_id: "muse".into(),
             log: Arc::new(|_| {}),
         };
