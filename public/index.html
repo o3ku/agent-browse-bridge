@@ -1540,7 +1540,7 @@
       toast('已发送停止');
       awaiting.delete(chatKeyOf(t));
       loadStatus(true); readTx();
-    } catch (e) { toast('停止失败：' + e.message, 'error'); b.disabled = false; b.innerHTML = STOP_ICON; b.title = '停止当前回复'; }
+    } catch (e) { toast('停止失败：' + friendlyError(e), 'error'); b.disabled = false; b.innerHTML = STOP_ICON; b.title = '停止当前回复'; }
   };
 
   // No top chat tab bar (April, 2026-12-24): the sidebar is the only
@@ -1845,7 +1845,7 @@
       setTimeout(() => { if (t && t.site) loadTasks(true); }, 20000);
       if (t && t.name) selectTask({ site, name: t.name, url: t.url });
       else if (name) { /* hark may not echo the created task; the refreshed list shows it */ }
-    } catch (e) { toast('新建失败：' + e.message, 'error'); }
+    } catch (e) { toast('新建失败：' + friendlyError(e), 'error'); }
   }
   async function manage(t, action, extra) {
     try {
@@ -1856,7 +1856,7 @@
       if ((action === 'archive' || action === 'delete') && selected && sameTask(selected, t)) showOverview();
       if (selected && selected.site === t.site && selected.name === t.name && action !== 'rename') showOverview();
       await loadTasks(true);
-    } catch (e) { toast('失败：' + e.message, 'error'); }
+    } catch (e) { toast('失败：' + friendlyError(e), 'error'); }
   }
   function dialog(build) {
     const back = document.createElement('div'); back.className = 'dlg-back';
@@ -2306,7 +2306,7 @@
       const saveName = cdName ? decodeURIComponent(cdName) : fileName;
       if (inline) window.open(url, '_blank'); else { const a = document.createElement('a'); a.href = url; a.download = saveName; document.body.appendChild(a); a.click(); a.remove(); }
       setTimeout(() => URL.revokeObjectURL(url), 60000);
-    } catch (e) { toast('获取失败：' + e.message, 'error'); }
+    } catch (e) { toast('获取失败：' + friendlyError(e), 'error'); }
     finally { if (btn) btn.disabled = false; }
   }
   // [merge-tx]
@@ -2410,7 +2410,7 @@
       if (!healed && /不一致|没有任务|not found|未落到|仍未显示/.test(e.message)) { await healStaleTab(t, prevSelected, prevTx); return; }
       // Failure must never strand the UI on 正在切换： restore the previous
       // selection + content and say what happened.
-      toast('打开「' + t.name + '」失败：' + e.message, 'error');
+      toast('打开「' + t.name + '」失败：' + friendlyError(e), 'error');
       if (prevSelected && !sameTask(prevSelected, t)) {
         switchComposerDraft(t, prevSelected);
         selected = prevSelected; tx = prevTx; tx.opening = false;
@@ -2565,7 +2565,7 @@
       if (selected !== me || tx !== myTx) return;
       tx.showing = r.showing; mergeTx(r.messages); tx.hasMoreOlder = r.hasMoreOlder; cachePut(me);
     }
-    catch (e) { toast('加载更早消息失败：' + e.message); }
+    catch (e) { toast('加载更早消息失败：' + friendlyError(e)); }
     finally { myTx.loading = false; if (tx === myTx) renderTx(); }
   }
   // Copy with a verified result: navigator.clipboard can resolve yet write nothing when the document is not focused.
@@ -2575,6 +2575,27 @@
     let ok = false; try { ok = document.execCommand('copy'); } catch {}
     ta.remove(); return ok;
   };
+  // Hub/page errors as something a person can act on. The raw text stays in the log pane (诊断 → 日志);
+  // the toast says what happened and whether anything is needed from the user.
+  const FRIENDLY = [
+    [/页面正在恢复|重新加载\/启动中|正在恢复|recovering/i, '页面正在恢复，几秒后自动重试，不用操作'],
+    [/interrupted by navigation|target closed|正在切换/i, '页面刚切换过，正在自动重试'],
+    [/Noise|gateway|reconnect attempts exhausted|WebSocket reconnecting|网关/i, 'muse 页面与网关的连接断了，正在自动恢复（通常几秒）'],
+    [/not_connected|专用扩展未连接|扩展未连接/i, '浏览器扩展未连接：确认扩展已加载并已配对（设置 → 专用扩展）'],
+    [/attention required|cloudflare/i, '站点拦截了当前网络出口（Cloudflare）：在浏览器里打开该站点确认，或换代理节点后再试'],
+    [/showing error page|chrome-error|错误页|站点打不开|ERR_|net::/i, '站点打不开（网络或代理问题），hub 会自动重载重试'],
+    [/请求超时|timed out|timeout|超时/i, '等待页面响应超时，正在自动重试'],
+    [/正忙|busy/i, '上一个操作还在进行，稍等再试'],
+    [/unknown session op|没有任务|not in the transcript/i, '会话列表已变化，请刷新后再试'],
+  ];
+  function friendlyError(e) {
+    const raw = String(e && e.message || e || '').trim();
+    const hit = FRIENDLY.find(([re]) => re.test(raw));
+    if (!hit) return raw;
+    addLog({ ts: Date.now(), level: 'warn', message: '错误原文：' + raw.slice(0, 300) });
+    return hit[1];
+  }
+  try { window.__abFriendlyError = friendlyError; } catch { /* diagnostics/test hook only */ }
   const toastLive = new Map(); // key -> {el, n, timer}; identical toasts merge into one ×n banner
   const toast = (m, kind) => {
     const key = (kind || '') + '\n' + m;
@@ -2739,7 +2760,7 @@
       if (backHere) saveComposerDraft(target);
       draftStore.mergeFailed(target, t, files);
       if (backHere) restoreComposerDraft(target);
-      toast('发送失败：' + e.message + (backHere ? '' : '（草稿已保存到「' + target.name + '」）'), 'error');
+      toast('发送失败：' + friendlyError(e) + (backHere ? '' : '（草稿已保存到「' + target.name + '」）'), 'error');
     } finally { sending = false; paintSending(); }
   };
   $('#sendBtn').onclick = send;
@@ -3297,7 +3318,7 @@
         await loadExt(true);
         try { const g = await api('GET', '/api/config'); cfg = g.config; renderForm(); } catch (_) {}
         renderSites();
-      } catch (e) { toast('改名失败：' + e.message, 'error'); }
+      } catch (e) { toast('改名失败：' + friendlyError(e), 'error'); }
       finally { siteBusy = false; renderSites(); }
     } });
   }
