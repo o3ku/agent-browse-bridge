@@ -67,6 +67,7 @@ struct MuseHealth {
     breaker_until: Option<std::time::Instant>,
     last_runtime_reload: Option<std::time::Instant>,
     last_debugger_recovery: Option<std::time::Instant>,
+    last_debugger_recovery_failure: Option<std::time::Instant>,
     /// Last post-landing boot recovery (own short cooldown: every full navigation of muse needs it).
     last_landing_recovery: Option<std::time::Instant>,
     /// Landing count the last boot ran for: a new landing may boot again at once (2026-12-26 10:29: a
@@ -85,6 +86,7 @@ struct MuseHealth {
 
 const EVAL_TIMEOUT_RECOVERY_THRESHOLD: u64 = 3;
 const RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+const RECOVERY_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
 /// A hub navigation just landed and the runtime never came up: the debugger boot may repeat this often.
 const LANDING_RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 const RECONNECT_GRACE_SECS: u64 = 60;
@@ -282,8 +284,11 @@ impl MuseAdapter {
                         }
                     };
                 }
-                if recovery["recovered"].as_bool() != Some(true) {
-                    // Debugger could not revive it: conventional reload, then retry reads once.
+                if recovery_verdict_allows_reload(&recovery) {
+                    // Debugger could not revive it: conventional reload, then retry reads once. A failed
+                    // post-attach settle ping is left for the next explicit operation to reassess, and a
+                    // recovery skipped on cooldown/failure backoff is no verdict at all: reloading on a skip
+                    // would turn the 300 s failure backoff into a reload every 60 s (claim window).
                     (self.ctx.log)(format!("{}: debugger 未恢复 gateway，reload 页面自愈后重试 {}", self.ctx.site, op));
                     if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
                         (self.ctx.log)(format!("{}: gateway reload 失败：{re}", self.ctx.site));
@@ -533,9 +538,9 @@ impl MuseAdapter {
         let mut h = self.health.lock();
         h.timeout_streak = 0;
         h.fast_fail_streak = 0;
-        h.disconnected_beats = 0;
+        update_disconnected_beats(op, v, &mut h.disconnected_beats);
         h.last_success = Some(std::time::Instant::now());
-        h.breaker_until = None;
+        if ping_success_clears_breaker(op, v) { h.breaker_until = None; }
         if op == "activity" { h.last_activity = Some(v.clone()); }
         if op == "probe" { h.last_probe = Some(v.clone()); }
     }
@@ -544,7 +549,6 @@ impl MuseAdapter {
         let mut h = self.health.lock();
         h.timeout_streak = 0;
         h.fast_fail_streak = 0;
-        h.disconnected_beats = 0;
         h.last_success = Some(std::time::Instant::now());
         h.breaker_until = None;
     }
@@ -861,21 +865,9 @@ impl SiteAdapter for MuseAdapter {
             // requests queued before Noise connected". One conventional reload per window, like
             // runtime-never-created; the next heartbeat re-checks.
             let beats = { let mut h = self.health.lock(); h.disconnected_beats = h.disconnected_beats.saturating_add(1); h.disconnected_beats };
-            if state != "connecting" && self.claim_runtime_reload() {
-                if beats >= 2 {
-                    // Second disconnected beat in a row after a recovery in between: the page's client has
-                    // given up reconnecting (attempts exhausted); only a document reload brings it back.
-                    // Background: a heartbeat never waits, and the user's page is reloaded only when it is
-                    // already unable to reach the gateway at all.
-                    (self.ctx.log)(format!("{}: muse gateway connectionState={} 连续 {beats} 次，reload 页面（后台）", self.ctx.site, state));
-                    let b = self.ctx.browse.clone(); let tab = self.ctx.tab_id.clone(); let site = self.ctx.site.clone(); let log = self.ctx.log.clone();
-                    tokio::spawn(async move { if let Err(re) = b.reload(&tab).await { log(format!("{site}: heartbeat gateway reload 失败：{re}")); } });
-                } else {
-                    // Debugger recovery (focus emulation) revives the link in ~1 s with the document intact;
-                    // the conventional reload is the fallback the api path takes if a recovery fails.
-                    (self.ctx.log)(format!("{}: muse gateway connectionState={}，debugger 恢复（后台）", self.ctx.site, state));
-                    self.spawn_debugger_recovery("runtime_never_created_after_reload", 1, "heartbeat");
-                }
+            if state != "connecting" {
+                (self.ctx.log)(format!("{}: muse gateway connectionState={}，debugger 恢复（后台）", self.ctx.site, state));
+                self.spawn_debugger_recovery("runtime_never_created_after_reload", beats, "heartbeat");
             }
             bail!("muse gateway disconnected (connectionState={state})");
         }
@@ -1433,6 +1425,38 @@ fn breaker_ms_for_streak(streak: u64) -> u64 {
     }
 }
 
+/// Parse the page script's ping payload and accept only an explicit connected=true.
+fn muse_ping_connected(raw: &Value) -> bool {
+    let value = match raw.as_str() {
+        Some(text) => match serde_json::from_str::<Value>(text) { Ok(value) => value, Err(_) => return false },
+        None => raw.clone(),
+    };
+    value.get("connected").and_then(Value::as_bool) == Some(true)
+}
+
+fn recovery_settled(recovered: bool, ping: Option<&Value>) -> bool {
+    recovered && ping.is_some_and(muse_ping_connected)
+}
+
+fn update_disconnected_beats(op: &str, ping: &Value, beats: &mut u64) {
+    if op == "ping" && muse_ping_connected(ping) { *beats = 0; }
+}
+
+fn ping_success_clears_breaker(op: &str, ping: &Value) -> bool {
+    op != "ping" || muse_ping_connected(ping)
+}
+
+/// The Noise-fallback reload runs only on a real "could not revive" verdict: a recovery that was
+/// skipped on cooldown/failure backoff, or whose post-attach settle ping failed, must not reload the
+/// page (a skip is no verdict; a settle failure is reassessed by the next explicit operation).
+fn recovery_verdict_allows_reload(recovery: &Value) -> bool {
+    recovery["recovered"].as_bool() != Some(true) && !matches!(recovery["stage"].as_str(), Some("settle" | "cooldown"))
+}
+
+fn recovery_failure_backoff_active(last_failure: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last_failure.is_some_and(|t| now.duration_since(t) < RECOVERY_FAILURE_BACKOFF)
+}
+
 fn recovery_error_text(v: &Value) -> String {
     let code = v["error"]["code"].as_str().unwrap_or("unknown");
     let message = v["error"]["message"].as_str().unwrap_or("no detail");
@@ -1466,8 +1490,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         }
         let probe_js = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 3_000}).to_string())]).unwrap_or_default();
         let ok = ctx.browse.eval_timeout(&ctx.tab_id, &probe_js, 8_000).await.ok()
-            .and_then(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()).into())
-            .is_some_and(|s| !s.contains("never-created") && !s.contains("\"error\""));
+            .as_ref().is_some_and(muse_ping_connected);
         return json!({"recovered": ok, "stage": "joined", "reload": false,
             "error": if ok { Value::Null } else { json!({"code": "recovery_running", "message": "another recovery just ran; page still not up"}) }});
     }
@@ -1477,7 +1500,8 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         // Post-landing boots have their own short gate: every full navigation of muse leaves the runtime
         // uncreated until the debugger ladder runs (2026-12-26), so the 60 s general cooldown must not
         // strand the user after a switch.
-        let on_cooldown = if landing {
+        let failed_recently = !landing && recovery_failure_backoff_active(h.last_debugger_recovery_failure, now);
+        let on_cooldown = failed_recently || if landing {
             // Once per landing: a newer document (counter moved) may boot immediately.
             h.last_landing_recovery.is_some_and(|t| now.duration_since(t) < LANDING_RECOVERY_COOLDOWN) && h.last_landing_seq == landing_seq
         } else {
@@ -1514,11 +1538,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
             Ok(()) => ctx.browse.eval_timeout(&ctx.tab_id, &probe(8_000), 12_000).await.ok(),
             Err(_) => None,
         };
-        let ok = probed.is_some_and(|p| {
-            let s = p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string());
-            let val: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
-            val.is_object() && val.get("error").is_none()
-        });
+        let ok = probed.as_ref().is_some_and(muse_ping_connected);
         v = json!({"recovered": ok, "stage": "reload", "attach": "not_needed", "commands": [], "probes": [{"ok": ok}],
             "reload": true, "detach": "not_needed", "tab": {},
             "error": if ok { Value::Null } else { json!({"code": "reload_not_enough", "message": format!("reload 后探针仍失败：{}", reloaded.err().map(|e| e.to_string()).unwrap_or_else(|| "ping 未返回".into()))}) }});
@@ -1548,7 +1568,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
             }
         };
     }
-    let recovered = v["recovered"].as_bool() == Some(true);
+    let mut recovered = v["recovered"].as_bool() == Some(true);
     if recovered {
         // Settle before anyone touches the page: right after the debugger detaches, muse's app re-evaluates
         // its hidden state and rebuilds the runtime object for a second or two (2026-12-26 12:10: the next
@@ -1556,21 +1576,29 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         // cooldown). Joiners wait for recovery_running, so they settle too.
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
         let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 2_000}).to_string())]).unwrap_or_default();
-        let settled = ctx.browse.eval_timeout(&ctx.tab_id, &probe, 6_000).await.ok()
-            .and_then(|p| p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string()).into())
-            .is_some_and(|s| !s.contains("never-created") && !s.contains("\"error\""));
-        if !settled { (ctx.log)(format!("op=debugger_recovery site={} muse_op={} stage=settle result=runtime_gone_again", ctx.site, op)); }
+        let settled_ping = ctx.browse.eval_timeout(&ctx.tab_id, &probe, 6_000).await.ok();
+        recovered = recovery_settled(recovered, settled_ping.as_ref());
+        if !recovered {
+            v["recovered"] = json!(false);
+            v["stage"] = json!("settle");
+            v["error"] = json!({"code": "runtime_gone_again", "message": "settle ping did not report connected=true"});
+            (ctx.log)(format!("op=debugger_recovery site={} muse_op={} stage=settle result=runtime_gone_again", ctx.site, op));
+        }
     }
     {
         let mut h = health.lock();
         h.recovery_running = false;
         if recovered {
             h.timeout_streak = 0;
+            h.last_debugger_recovery_failure = None;
             h.breaker_until = None;
-        } else if let Some(last) = if landing { h.last_landing_recovery } else { h.last_debugger_recovery } {
-            // Stay in breaker until the cooldown ends: no eval storm
-            // against a page recovery just failed to revive.
-            h.breaker_until = Some(last + if landing { LANDING_RECOVERY_COOLDOWN } else { RECOVERY_COOLDOWN });
+        } else {
+            if !landing { h.last_debugger_recovery_failure = Some(std::time::Instant::now()); }
+            if let Some(last) = if landing { h.last_landing_recovery } else { h.last_debugger_recovery } {
+                // Stay in breaker until the cooldown ends: no eval storm
+                // against a page recovery just failed to revive.
+                h.breaker_until = Some(last + if landing { LANDING_RECOVERY_COOLDOWN } else { RECOVERY_COOLDOWN });
+            }
         }
     }
     // State propagation (April 2026-12-25 22:04): recovery cleared
@@ -1622,8 +1650,7 @@ async fn landing_wait_and_boot(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 500}).to_string())]).unwrap_or_default();
         match ctx.browse.eval_timeout(&ctx.tab_id, &probe, 4_000).await {
             Ok(v) => {
-                let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-                if !s.contains("never-created") && !s.contains("\"error\"") { return json!({"recovered": true, "stage": "app-booted"}); }
+                if muse_ping_connected(&v) { return json!({"recovered": true, "stage": "app-booted"}); }
             }
             Err(_) => {}
         }
@@ -1664,6 +1691,59 @@ mod tests {
     fn side(id: &str, name: &str) -> Task {
         Task { id: id.into(), name: name.into(), kind: TaskKind::Side, url: Some(format!("https://muse.ai/thread/{id}")) }
     }
+    #[test]
+    fn ping_health_requires_structured_connected_true() {
+        assert!(muse_ping_connected(&json!({"connected": true})));
+        assert!(muse_ping_connected(&json!(r#"{"connected":true,"ok":true}"#)));
+        assert!(!muse_ping_connected(&json!({"connected": false})));
+        assert!(!muse_ping_connected(&json!({"message": "connected true"})));
+        assert!(!muse_ping_connected(&json!(r#"prefix {"connected":true}"#)));
+        assert!(!muse_ping_connected(&Value::Null));
+
+        let mut beats = 3;
+        update_disconnected_beats("ping", &json!({"connected": false}), &mut beats);
+        assert_eq!(beats, 3, "disconnected ping must preserve consecutive count");
+        update_disconnected_beats("ping", &json!(r#"{"connected":true}"#), &mut beats);
+        assert_eq!(beats, 0, "healthy ping clears consecutive count");
+        beats = 2;
+        update_disconnected_beats("activity", &json!({"connected": true}), &mut beats);
+        assert_eq!(beats, 2, "only a healthy ping resets the ping count");
+        assert!(!ping_success_clears_breaker("ping", &json!({"connected": false})));
+        assert!(ping_success_clears_breaker("ping", &json!({"connected": true})));
+        assert!(ping_success_clears_breaker("activity", &json!({})));
+    }
+
+    #[test]
+    fn debugger_recovery_requires_connected_ping_after_settle() {
+        assert!(recovery_settled(true, Some(&json!({"connected": true}))));
+        assert!(recovery_settled(true, Some(&json!(r#"{"connected":true}"#))));
+        assert!(!recovery_settled(true, Some(&json!({"connected": false}))));
+        assert!(!recovery_settled(true, Some(&json!({"error": "runtime gone"}))));
+        assert!(!recovery_settled(true, None));
+        assert!(!recovery_settled(false, Some(&json!({"connected": true}))));
+    }
+
+    #[test]
+    fn failed_recovery_backoff_is_distinct_and_bounded() {
+        let now = std::time::Instant::now();
+        assert!(!recovery_failure_backoff_active(None, now));
+        assert!(recovery_failure_backoff_active(Some(now - std::time::Duration::from_secs(299)), now));
+        assert!(!recovery_failure_backoff_active(Some(now - std::time::Duration::from_secs(300)), now));
+    }
+
+    #[test]
+    fn noise_fallback_reload_needs_a_real_failure_verdict() {
+        // A recovery skipped on cooldown/failure backoff is no verdict: reloading on it would turn the
+        // 300 s failure backoff into a document reload every 60 s claim window.
+        assert!(!recovery_verdict_allows_reload(&json!({"recovered": true, "stage": "probe"})));
+        assert!(!recovery_verdict_allows_reload(&json!({"recovered": false, "skipped": true, "stage": "cooldown"})));
+        assert!(!recovery_verdict_allows_reload(&json!({"recovered": false, "stage": "settle", "error": {"code": "runtime_gone_again"}})));
+        // Real failures still take the explicit conventional-reload ladder.
+        assert!(recovery_verdict_allows_reload(&json!({"recovered": false, "stage": "request", "attach": "failed"})));
+        assert!(recovery_verdict_allows_reload(&json!({"recovered": false, "stage": "task"})));
+        assert!(recovery_verdict_allows_reload(&json!({"recovered": false})));
+    }
+
     #[test]
     fn open_binds_by_id_without_navigation() {
         // v0.3.109 regression: open navigated the page, the gateway
