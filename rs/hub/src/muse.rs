@@ -45,6 +45,15 @@ pub struct MuseAdapter {
     /// composer (real input, attachments included) instead of chat.stream, whose attachment params are
     /// unobserved.
     composer_files: Mutex<Vec<String>>,
+    /// sessions.list `updated_at_ms` per session id (refreshed on every list): the cheap change stamp
+    /// that lets `read_transcript` answer an idle thread from `tx_cache` instead of a full chat.history.
+    session_stamps: Arc<Mutex<std::collections::HashMap<String, i64>>>,
+    /// When sessions.list last refreshed the stamps; a cache hit older than 20 s triggers a background
+    /// list refresh so a reply that started and ended between two activity polls shows within ~20 s.
+    stamps_at: Arc<Mutex<Option<std::time::Instant>>>,
+    stamps_refreshing: Arc<std::sync::atomic::AtomicBool>,
+    /// Last transcript per (session id, history limit) with the stamp it was fetched under.
+    tx_cache: Mutex<std::collections::HashMap<(String, usize), (Vec<TranscriptMessage>, bool, i64)>>,
 }
 
 #[derive(Default)]
@@ -87,10 +96,17 @@ const FAST_FAIL_BREAKER_STREAK: u64 = 3;
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(60), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()), composer_files: Mutex::new(Vec::new()) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(60), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()), composer_files: Mutex::new(Vec::new()), session_stamps: Arc::new(Mutex::new(std::collections::HashMap::new())), stamps_at: Arc::new(Mutex::new(None)), stamps_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx_cache: Mutex::new(std::collections::HashMap::new()) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
+    }
+    /// After our own write the transcript changed before sessions.list has the new `updated_at_ms`:
+    /// drop the cached transcript so the next read fetches (and re-caches under the new stamp).
+    async fn invalidate_tx_cache(&self) {
+        if let Some(id) = self.addressed_session_id().await {
+            self.tx_cache.lock().retain(|(sid, _), _| *sid != id);
+        }
     }
     /// Real-input send through the composer (attachments included). Typed without submitting, the box is
     /// verified, Enter is pressed on it; the sent message is then found in a fresh history by its text
@@ -691,6 +707,25 @@ impl MuseAdapter {
     }
 }
 
+/// Background sessions.list that only refreshes the change stamps (the console's cached reads depend on
+/// them; the task-list snapshot itself refreshes on its own, slower cadence). Single-flight via `guard`.
+async fn refresh_stamps(ctx: AdapterContext, stamps: Arc<Mutex<std::collections::HashMap<String, i64>>>, at: Arc<Mutex<Option<std::time::Instant>>>, guard: Arc<std::sync::atomic::AtomicBool>) {
+    let expr = ctx.pages.render_with("muse/api", &[("req", json!({"op": "list"}).to_string())]).unwrap_or_default();
+    let v = ctx.browse.eval_timeout(&ctx.tab_id, &expr, 8_000).await.ok();
+    let parsed = v.as_ref().and_then(|v| serde_json::from_str::<Value>(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()).as_str()).ok());
+    if let Some(val) = parsed {
+        if val.get("error").is_none() {
+            let mut m = std::collections::HashMap::new();
+            for sess in val["sessions"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(st)) = (sess["id"].as_str(), sess["updatedAtMs"].as_i64().filter(|t| *t > 0)) { m.insert(id.to_string(), st); }
+            }
+            *stamps.lock() = m;
+            *at.lock() = Some(std::time::Instant::now());
+        }
+    }
+    guard.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[async_trait]
 impl SiteAdapter for MuseAdapter {
     fn site(&self) -> &SiteId { &self.ctx.site }
@@ -860,8 +895,10 @@ impl SiteAdapter for MuseAdapter {
         let v = self.api(json!({"op": "list"})).await?;
         let mut tasks = vec![Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) }];
         let mut seen = std::collections::HashSet::new();
+        let mut stamps = std::collections::HashMap::new();
         for sess in v["sessions"].as_array().cloned().unwrap_or_default() {
             let Some(id) = sess["id"].as_str().filter(|i| !i.is_empty()) else { continue };
+            if let Some(stamp) = sess["updatedAtMs"].as_i64().filter(|t| *t > 0) { stamps.insert(id.to_string(), stamp); }
             if sess["archived"].as_bool() == Some(true) { continue; }
             if sess["isPrimary"].as_bool() == Some(true) { continue; }
             let title = sess["title"].as_str().unwrap_or("").trim().to_string();
@@ -871,6 +908,8 @@ impl SiteAdapter for MuseAdapter {
             let name = if title.is_empty() { id.to_string() } else { title };
             tasks.push(Task { id: id.to_string(), name, kind: TaskKind::Side, url: Some(url) });
         }
+        *self.session_stamps.lock() = stamps;
+        *self.stamps_at.lock() = Some(std::time::Instant::now());
         Ok(tasks)
     }
 
@@ -909,6 +948,7 @@ impl SiteAdapter for MuseAdapter {
         if !self.composer_files.lock().is_empty() {
             let r = self.composer_send(text).await;
             self.composer_files.lock().clear();
+            self.invalidate_tx_cache().await;
             return r;
         }
         let act = self.activity().await.unwrap_or_default();
@@ -925,8 +965,10 @@ impl SiteAdapter for MuseAdapter {
             bail!("muse: chat.stream 未返回 message_id，发送结果未知（不要重发，先看转录确认）");
         }
         // History ids are hash_id(native id); report in that space.
+        self.invalidate_tx_cache().await;
         Ok(Some(hash_id(mid)))
     }
+
 
     async fn read_state(&self, user_text: &str, boundary: Option<&AskBoundary>, sent_id: Option<&str>) -> Result<PageState> {
         // history_messages is a fresh gateway fetch every call (no
@@ -991,12 +1033,41 @@ impl SiteAdapter for MuseAdapter {
 
     async fn settle_navigation(&self, timeout_ms: u64) -> bool { self.nav.settle(timeout_ms).await }
 
+    /// Console reads are polled every few seconds; each one was a full chat.history (0.5–1.4 s on long
+    /// threads, and it held the eval lane). An idle thread whose sessions.list `updated_at_ms` has not moved
+    /// since the last fetch answers from `tx_cache` (2026-12-27). While the thread is busy (a reply is
+    /// streaming) every read is fresh, so the console still sees the text grow.
     async fn read_transcript(&self) -> Result<Transcript> {
+        let limit = *self.history_limit.lock();
+        let session = self.addressed_session_id().await.or_else(|| self.bound().as_ref().and_then(task_identity));
+        let busy = self.health.lock().last_activity.as_ref().and_then(|a| a["busy"].as_bool()).unwrap_or(false);
+        if let (Some(id), Some(stamp)) = (session.clone(), session.as_ref().and_then(|id| self.session_stamps.lock().get(id).copied())) {
+            if !busy {
+                if let Some((messages, has_more, cached_stamp)) = self.tx_cache.lock().get(&(id.clone(), limit)) {
+                    if *cached_stamp == stamp {
+                        // Stamps go stale between task-list refreshes (idle TTL ~30 s): refresh them in the
+                        // background every 20 s while the console keeps polling, single-flight.
+                        let aged = self.stamps_at.lock().map(|t| t.elapsed() > std::time::Duration::from_secs(20)).unwrap_or(true);
+                        if aged && !self.stamps_refreshing.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tokio::spawn(refresh_stamps(self.ctx.clone(), self.session_stamps.clone(), self.stamps_at.clone(), self.stamps_refreshing.clone()));
+                        }
+                        return Ok(Transcript { messages: messages.clone(), has_more_older: *has_more });
+                    }
+                }
+            }
+        }
         let (messages, has_more) = self.history_messages().await?;
         // chat.history limit is the only paging knob observed so far;
         // a full page back means older may exist.
-        let full = messages.len() >= *self.history_limit.lock();
-        Ok(Transcript { messages, has_more_older: has_more || full })
+        let full = messages.len() >= limit;
+        let has_more_older = has_more || full;
+        if let Some(id) = session {
+            let stamp = self.session_stamps.lock().get(&id).copied().unwrap_or(0);
+            // Stamp 0 = unknown (list not fetched yet): cache under a key that never matches a real stamp
+            // is pointless, so only cache when the stamp is known.
+            if stamp > 0 { self.tx_cache.lock().insert((id, limit), (messages.clone(), has_more_older, stamp)); }
+        }
+        Ok(Transcript { messages, has_more_older })
     }
 
     async fn load_older(&self) -> Result<bool> {
@@ -1090,6 +1161,7 @@ impl SiteAdapter for MuseAdapter {
         if v["messageId"].as_str().unwrap_or("").is_empty() {
             bail!("muse: decide 的 chat.stream 未返回 message_id，结果未知（不要重复点，先看转录确认）");
         }
+        self.invalidate_tx_cache().await;
         Ok(label)
     }
 
