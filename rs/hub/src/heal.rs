@@ -24,7 +24,12 @@ use std::time::{Duration, Instant};
 /// `chrome.scripting.executeScript` on a tab that shows the browser's own error page.
 pub fn is_error_page(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
+    // Cloudflare's block/challenge page (2026-12-27 08:20: hark.com "Attention Required! | Cloudflare" after
+    // the proxy exit changed; the page's own API fetch answered 403 with that HTML). A reload picks up a
+    // new exit / a passed challenge; the same rate limit as chrome-error pages applies.
     m.contains("showing error page") || m.contains("chromewebdata") || m.contains("chrome-error://")
+        || (m.contains("<html") && (m.contains("cloudflare") || m.contains("no-js ie6 oldie")))
+        || m.contains("attention required! | cloudflare")
 }
 
 /// The extension does not know `recover_runtime` for this site (hark: 0.4.37+).
