@@ -829,18 +829,30 @@ impl SiteAdapter for MuseAdapter {
             let result = ctx.browse.recover_runtime(&tab, "ext_reconnect", 1, &probe(4_000), &probe(8_000), MUSE_KEEP_ATTACHED_MS, true).await;
             match result {
                 Ok(v) => {
-                    let recovered = v["recovered"].as_bool() == Some(true);
+                    let candidate = v["recovered"].as_bool() == Some(true);
                     let tab_active = v["stage"].as_str() == Some("tab_active");
                     // Dedupe only what actually happened: a cooldown skip must not swallow the retry a second
                     // handshake (extension auto-reload) brings 4 s later.
-                    if recovered || tab_active { health.lock().last_reconnect_attach = Some(std::time::Instant::now()); }
-                    (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result={} stage={} attach={} detach={} ms={}",
+                    if candidate || tab_active { health.lock().last_reconnect_attach = Some(std::time::Instant::now()); }
+                    // Same settle the ladder applies (2026-12-27 night): the extension's probe only says the runtime
+                    // object exists; only a structured connected=true ping after settling is a recovery, and the
+                    // breaker/failure backoff clear on that verdict alone. A settle failure here does not arm the
+                    // backoff: the next heartbeat runs the ladder with its own bookkeeping.
+                    let settled = if candidate { settle_after_attach(&ctx).await } else { None };
+                    let recovered = recovery_settled(candidate, settled);
+                    if candidate && !recovered {
+                        (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect stage=settle result=runtime_gone_again pings={}", ctx.site, SETTLE_PING_GAPS_MS.len()));
+                    }
+                    let stage = if recovered { "probe" } else if candidate { "settle" } else { v["stage"].as_str().unwrap_or("") };
+                    (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result={} stage={} attach={} detach={} settle={} ms={}",
                         ctx.site, if recovered { "recovered" } else if v["skipped"].as_bool() == Some(true) { "skipped" } else { "failed" },
-                        v["stage"].as_str().unwrap_or(""), v["attach"].as_str().unwrap_or(""), v["detach"].as_str().unwrap_or(""), t0.elapsed().as_millis()));
+                        stage, v["attach"].as_str().unwrap_or(""), v["detach"].as_str().unwrap_or(""),
+                        settled.map(|i| (i + 1).to_string()).unwrap_or_else(|| "-".into()), t0.elapsed().as_millis()));
                     if recovered {
-                        { let mut h = health.lock(); h.timeout_streak = 0; h.breaker_until = None; }
-                        // Same settle the ladder gives: the page rebuilds its runtime object for a second after attach.
-                        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                        let mut h = health.lock();
+                        h.timeout_streak = 0;
+                        h.breaker_until = None;
+                        h.last_debugger_recovery_failure = None;
                     }
                 }
                 Err(e) => (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result=failed stage=request ms={} err={}", ctx.site, t0.elapsed().as_millis(), e)),
@@ -1434,8 +1446,36 @@ fn muse_ping_connected(raw: &Value) -> bool {
     value.get("connected").and_then(Value::as_bool) == Some(true)
 }
 
-fn recovery_settled(recovered: bool, ping: Option<&Value>) -> bool {
-    recovered && ping.is_some_and(muse_ping_connected)
+fn recovery_settled(recovered: bool, settle: Option<usize>) -> bool {
+    recovered && settle.is_some()
+}
+
+/// Sleep before each settle ping after a successful debugger probe (ms). Pings start at ~1.5 s and the last
+/// one is done by ~11 s, inside the 15 s join window: with the tab kept attached, muse's gateway took longer
+/// than a single 1.5 s ping to reconnect in every cycle observed on 2026-12-27 night.
+const SETTLE_PING_GAPS_MS: [u64; 3] = [1_500, 2_000, 3_000];
+/// Each settle ping's own wait for the gateway snapshot (page script `waitMs`).
+const SETTLE_PING_WAIT_MS: u64 = 1_500;
+
+/// Index of the first settle ping that reported connected=true; none did -> None.
+fn settle_verdict(pings: &[bool]) -> Option<usize> {
+    pings.iter().position(|&ok| ok)
+}
+
+/// Patient settle after the debugger attached: one structured ping per SETTLE_PING_GAPS_MS, stopping at the
+/// first connected=true. Returns the settling ping's index, or None when the gateway never came back — a real
+/// failure, unlike a single early ping that only caught the gateway still connecting.
+async fn settle_after_attach(ctx: &AdapterContext) -> Option<usize> {
+    let probe = ctx.pages.render_with("muse/api",
+        &[("req", json!({"op": "ping", "waitMs": SETTLE_PING_WAIT_MS}).to_string())]).unwrap_or_default();
+    let mut pings = Vec::with_capacity(SETTLE_PING_GAPS_MS.len());
+    for gap in SETTLE_PING_GAPS_MS {
+        tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+        let ok = ctx.browse.eval_timeout(&ctx.tab_id, &probe, 6_000).await.ok().as_ref().is_some_and(muse_ping_connected);
+        pings.push(ok);
+        if ok { break; }
+    }
+    settle_verdict(&pings)
 }
 
 fn update_disconnected_beats(op: &str, ping: &Value, beats: &mut u64) {
@@ -1570,19 +1610,22 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
     }
     let mut recovered = v["recovered"].as_bool() == Some(true);
     if recovered {
-        // Settle before anyone touches the page: right after the debugger detaches, muse's app re-evaluates
-        // its hidden state and rebuilds the runtime object for a second or two (2026-12-26 12:10: the next
-        // probe 4 s later saw "runtime not found" and asked for a second boot the extension refused on
-        // cooldown). Joiners wait for recovery_running, so they settle too.
-        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-        let probe = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 2_000}).to_string())]).unwrap_or_default();
-        let settled_ping = ctx.browse.eval_timeout(&ctx.tab_id, &probe, 6_000).await.ok();
-        recovered = recovery_settled(recovered, settled_ping.as_ref());
-        if !recovered {
-            v["recovered"] = json!(false);
-            v["stage"] = json!("settle");
-            v["error"] = json!({"code": "runtime_gone_again", "message": "settle ping did not report connected=true"});
-            (ctx.log)(format!("op=debugger_recovery site={} muse_op={} stage=settle result=runtime_gone_again", ctx.site, op));
+        // Settle before anyone touches the page: right after the debugger attaches, muse's app re-evaluates
+        // its hidden state and rebuilds the runtime object (2026-12-26 12:10: the next probe 4 s later saw
+        // "runtime not found"), and with the tab kept attached its gateway can still be "connecting" at 1.5 s
+        // (2026-12-27 night: 3/3 cycles failed a single 1.5 s settle yet were connected by the next heartbeat).
+        // A successful debugger probe is therefore only a candidate: patient structured pings decide.
+        // Joiners wait for recovery_running, so they settle too.
+        let settled = settle_after_attach(&ctx).await;
+        recovered = recovery_settled(recovered, settled);
+        match settled {
+            Some(i) => (ctx.log)(format!("op=debugger_recovery site={} muse_op={} stage=settle result=connected ping={}", ctx.site, op, i + 1)),
+            None => {
+                v["recovered"] = json!(false);
+                v["stage"] = json!("settle");
+                v["error"] = json!({"code": "runtime_gone_again", "message": format!("{} settle pings, none reported connected=true", SETTLE_PING_GAPS_MS.len())});
+                (ctx.log)(format!("op=debugger_recovery site={} muse_op={} stage=settle result=runtime_gone_again pings={}", ctx.site, op, SETTLE_PING_GAPS_MS.len()));
+            }
         }
     }
     {
@@ -1714,13 +1757,26 @@ mod tests {
     }
 
     #[test]
-    fn debugger_recovery_requires_connected_ping_after_settle() {
-        assert!(recovery_settled(true, Some(&json!({"connected": true}))));
-        assert!(recovery_settled(true, Some(&json!(r#"{"connected":true}"#))));
-        assert!(!recovery_settled(true, Some(&json!({"connected": false}))));
-        assert!(!recovery_settled(true, Some(&json!({"error": "runtime gone"}))));
+    fn debugger_recovery_requires_a_connected_settle_ping() {
+        // The settle verdict is fed by muse_ping_connected (structured connected=true only) ...
+        assert!(muse_ping_connected(&json!(r#"{"connected":true,"ok":true}"#)));
+        assert!(!muse_ping_connected(&json!({"connected": false, "connectionState": "error"})));
+        assert!(!muse_ping_connected(&json!({"error": "runtime gone"})));
+        assert!(!muse_ping_connected(&Value::Null));
+        // ... and settles on the FIRST connected ping, whichever it is (patient settle, 2026-12-27 night:
+        // a single 1.5 s ping failed 3/3 cycles that the next heartbeat found healthy).
+        assert_eq!(settle_verdict(&[true]), Some(0));
+        assert_eq!(settle_verdict(&[false, true]), Some(1));
+        assert_eq!(settle_verdict(&[false, false, true]), Some(2));
+        assert_eq!(settle_verdict(&[false, false, false]), None, "no connected ping within the window is a real failure");
+        assert_eq!(settle_verdict(&[]), None);
+        assert!(recovery_settled(true, Some(0)));
+        assert!(recovery_settled(true, Some(2)));
         assert!(!recovery_settled(true, None));
-        assert!(!recovery_settled(false, Some(&json!({"connected": true}))));
+        assert!(!recovery_settled(false, Some(0)), "a connected ping without a successful probe is no recovery");
+        // Schedule stays inside the 15 s join window even with every ping waiting its full waitMs.
+        let worst: u64 = SETTLE_PING_GAPS_MS.iter().sum::<u64>() + SETTLE_PING_WAIT_MS * SETTLE_PING_GAPS_MS.len() as u64;
+        assert!(SETTLE_PING_GAPS_MS.first().copied() == Some(1_500) && worst <= 12_000, "worst-case settle {worst} ms");
     }
 
     #[test]
