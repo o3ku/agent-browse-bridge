@@ -1210,7 +1210,7 @@ impl SiteAdapter for MuseAdapter {
         let on_new = |u: &str| u.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').ends_with("/thread/new");
         let new_id = |u: &str| crate::types::url_identity(u).filter(|id| *id != "new");
         // Every thread that exists before a single character is typed.
-        let known: Vec<Task> = self.list_tasks().await.unwrap_or_default();
+        let known: Vec<Task> = self.list_tasks().await?;
         let url = self.base().url().await?;
         if !on_new(&url) {
             self.ctx.browse.click(&tab, "[data-testid=\"hatch-chat-compose\"]").await?;
@@ -1754,6 +1754,80 @@ mod tests {
         assert!(validate_decide(&current, "cur", "方案 A").is_ok(), "current-round card decidable");
         assert!(validate_decide(&current, "old", "方案 A").is_err());
     }
+    #[tokio::test]
+    async fn muse_create_aborts_before_ui_when_task_list_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let eval_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_eval_count = eval_count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body_start;
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else { return };
+                    if n == 0 { return; }
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        body_start = pos + 4;
+                        break;
+                    }
+                }
+                let headers = String::from_utf8_lossy(&request[..body_start]);
+                let content_len = headers.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()).flatten()
+                }).unwrap_or(0);
+                while request.len() < body_start + content_len {
+                    let Ok(n) = stream.read(&mut buf).await else { return };
+                    if n == 0 { return; }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let body: Value = serde_json::from_slice(&request[body_start..body_start + content_len]).unwrap();
+                let name = body["name"].as_str().unwrap_or("");
+                let value = match name {
+                    "tabs" if body["arguments"]["action"] == "list" => json!({"tabs": []}),
+                    "tabs" => json!({"ok": true}),
+                    "eval" => {
+                        if server_eval_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                            json!({"connected": true})
+                        } else {
+                            json!({"error": "sessions.list unavailable"})
+                        }
+                    }
+                    _ => json!({"ok": true}),
+                };
+                let response = json!({"structuredContent": value}).to_string();
+                let wire = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", response.len(), response);
+                let _ = stream.write_all(wire.as_bytes()).await;
+            }
+        });
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let traced = calls.clone();
+        let browse = crate::browse::Browse::with_trace(
+            format!("http://{addr}"), String::new(), None, false, Arc::new(|_| {}),
+            Some(Arc::new(move |name, _, _, _, _| traced.lock().push(name.to_string()))),
+        );
+        let dir = std::env::temp_dir().join(format!("ab-muse-create-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = AdapterContext {
+            bus: None, browse: Arc::new(browse), pages: crate::pages::Pages::load(&dir).unwrap(),
+            group: "g".into(), browser: None, site: "muse".into(), tab_id: "muse".into(),
+            log: Arc::new(|_| {}),
+        };
+        let a = MuseAdapter::new(ctx);
+        let err = a.create_task("must not send").await.unwrap_err().to_string();
+        assert!(err.contains("sessions.list unavailable"), "{err}");
+        let calls = calls.lock();
+        assert!(!calls.iter().any(|n| n == "click" || n == "fill" || n == "press"), "unexpected page UI action: {calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn muse_create_goes_through_the_page_ui() {
         let dir = std::env::temp_dir().join(format!("ab-muse-caps-{}", std::process::id()));
