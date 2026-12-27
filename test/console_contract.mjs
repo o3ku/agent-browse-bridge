@@ -347,6 +347,7 @@ ok(sess.includes('frequent_switching_never_crosses_content')
       sameTask: H.sameTask, uploadAllowed: H.uploadAllowed,
       renderPending() {}, updateComposer() {}, dropThumb() {}, paintSending() {},
       renderTx() {}, readTx() {}, loadStatus() {},
+      friendlyError: (e) => String(e?.message || e || ''),
       toast: (...a) => env.toasts.push(a), toasts: [],
       awaiting: new Map(), chatKeyOf: (t) => `web:${t.site}:${t.name}`,
       api: async () => ({}), apiForm: async () => ({}),
@@ -496,6 +497,7 @@ ok(sess.includes('frequent_switching_never_crosses_content')
     const render = (selected, att) => new Function('env',
       `with (env) { ${renderCode}\nreturn renderAttachment; }`)({
       selected, downloadAllowed: H.downloadAllowed,
+      fmtAttSize: (n) => (Number.isFinite(n) && n > 0) ? (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB') : '',
       document: { createElement: () => el() },
       fetchAttachment() {}, openLightbox() {},
     })(att);

@@ -20,6 +20,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Tags do not trigger ci.yml, so releases must run its gates here too.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check JavaScript syntax
+        run: node scripts/check-js.mjs
+
+      - name: Extension mock-hub tests
+        run: node extension/test/mock-hub.mjs
+
+      - name: Console basic-flow contract tests
+        run: node test/console_contract.mjs
+
+      - name: install.ps1 syntax
+        shell: powershell
+        run: |
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$null, [ref]$errs)
+          if ($errs -and $errs.Count) { $errs | ForEach-Object { Write-Host $_.Message }; exit 1 }
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -27,6 +48,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rs/hub -> target
+
+      - name: cargo check
+        working-directory: rs/hub
+        run: cargo check --locked
+
+      - name: cargo test
+        working-directory: rs/hub
+        run: cargo test --locked
 
       - name: Build (release)
         working-directory: rs/hub
