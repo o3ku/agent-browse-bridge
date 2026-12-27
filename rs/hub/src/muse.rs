@@ -632,6 +632,11 @@ impl MuseAdapter {
         }
         req
     }
+    async fn write_scope(&self, op: &str) -> Result<Value> {
+        let bound = self.bound();
+        let page_url = if bound.is_none() { self.base().url().await.unwrap_or_default() } else { String::new() };
+        write_scope(bound.as_ref(), &page_url, op)
+    }
     /// Session id history/send address: the bound task when open_task
     /// ran (Main -> None, api.js resolves the primary session), else
     /// whatever thread the page itself shows.
@@ -957,10 +962,8 @@ impl SiteAdapter for MuseAdapter {
         }
         let act = self.activity().await.unwrap_or_default();
         if let Some(b) = &act.blocked { bail!("muse: 无法发送——{b}"); }
-        // Address the bound session explicitly. Main: no sessionId,
-        // api.js resolves the primary session.
-        let mut req = json!({"op": "send", "text": text});
-        if let Some(id) = self.addressed_session_id().await { req["sessionId"] = json!(id); }
+        let mut req = self.write_scope("send").await?;
+        req["text"] = json!(text);
         let v = self.api_write(req).await?;
         // chat.stream result is definitive (message_id); no composer
         // polling, and no retry that could double-send.
@@ -1109,8 +1112,7 @@ impl SiteAdapter for MuseAdapter {
     /// the thread; address the id explicitly anyway.
     async fn stop(&self) -> Result<()> {
         self.ensure_ready().await?;
-        let mut req = json!({ "op": "stop" });
-        if let Some(id) = self.addressed_session_id().await { req["sessionId"] = json!(id); }
+        let req = self.write_scope("stop").await?;
         let v = self.api_write(req).await?;
         if v["cancelled"].as_bool() == Some(false) { bail!("muse: chat.cancel 返回 cancelled=false（没有进行中的生成）"); }
         Ok(())
@@ -1156,11 +1158,8 @@ impl SiteAdapter for MuseAdapter {
         validate_decide(&msgs, _message_id, &label)?;
         // Observed widget-option flow sends the option text via
         // chat.stream; do exactly that, addressed to this session.
-        let mut req = json!({"op": "decide", "text": label});
-        if task.kind != TaskKind::Main {
-            let id = task_identity(task).ok_or_else(|| anyhow::anyhow!("muse: 任务「{}」没有 thread id，无法 decide", task.name))?;
-            req["sessionId"] = json!(id);
-        }
+        let mut req = write_scope(Some(task), "", "decide")?;
+        req["text"] = json!(label);
         let v = self.api_write(req).await?;
         if v["messageId"].as_str().unwrap_or("").is_empty() {
             bail!("muse: decide 的 chat.stream 未返回 message_id，结果未知（不要重复点，先看转录确认）");
@@ -1365,8 +1364,25 @@ fn normalize_open(task: &Task) -> Result<Task> {
     Ok(Task { id: id.clone(), name: task.name.clone(), kind: TaskKind::Side, url: Some(format!("https://muse.ai/thread/{id}")) })
 }
 
-/// Session id to address given the bound task (None bound = page URL).
-/// Bound Main -> None (api.js resolves the primary session_id).
+/// Build an explicit write scope. Main is a marker (the page resolves its
+/// real session id); side targets must have a concrete id.
+fn write_scope(bound: Option<&Task>, page_url: &str, op: &str) -> Result<Value> {
+    match bound {
+        Some(task) if task.kind == TaskKind::Main => Ok(json!({ "op": op, "main": true })),
+        Some(task) => {
+            let id = task_identity(task).ok_or_else(|| anyhow::anyhow!(
+                "muse: 任务「{}」没有 thread id，无法{}", task.name, op))?;
+            Ok(json!({ "op": op, "sessionId": id }))
+        }
+        None => match url_identity(page_url) {
+            Some(id) => Ok(json!({ "op": op, "sessionId": id })),
+            None if crate::util::url_host(page_url).as_deref() == Some("muse.ai") => Ok(json!({ "op": op, "main": true })),
+            None => bail!("muse: 无法确定写入目标（{}），已中止", op),
+        }
+    }
+}
+
+/// Session id to address for reads (Bound Main -> None, resolved page-side).
 fn addressed_id(bound: Option<&Task>, page_url: &str) -> Option<String> {
     match bound {
         Some(t) if t.kind == TaskKind::Main => None,
@@ -1664,7 +1680,9 @@ mod tests {
     }
     #[test]
     fn open_main_and_unbound_addressing() {
-        let main = Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) };
+        let main = Task {
+            id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()),
+        };
         let bound = normalize_open(&main).unwrap();
         // Bound Main addresses primary even if the page shows a thread.
         assert_eq!(addressed_id(Some(&bound), "https://muse.ai/thread/abc"), None);
@@ -1673,6 +1691,32 @@ mod tests {
         assert_eq!(addressed_id(None, "https://muse.ai/thread/abc").as_deref(), Some("abc"));
         assert_eq!(addressed_id(None, HOME), None);
     }
+    #[test]
+    fn write_scope_requires_an_explicit_target_and_preserves_main() {
+        let side_task = side("thread-1", "Thread");
+        assert_eq!(
+            write_scope(Some(&side_task), "", "send").unwrap(),
+            json!({"op":"send","sessionId":"thread-1"})
+        );
+        let missing_side = Task {
+            id: "Thread".into(), name: "Thread".into(), kind: TaskKind::Side, url: None,
+        };
+        assert!(write_scope(Some(&missing_side), "", "send").is_err());
+        let main = Task {
+            id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()),
+        };
+        assert_eq!(
+            write_scope(Some(&main), "https://muse.ai/thread/other", "stop").unwrap(),
+            json!({"op":"stop","main":true})
+        );
+        assert_eq!(
+            write_scope(None, "https://muse.ai/thread/page-id", "decide").unwrap(),
+            json!({"op":"decide","sessionId":"page-id"})
+        );
+        assert_eq!(write_scope(None, HOME, "send").unwrap(), json!({"op":"send","main":true}));
+        assert!(write_scope(None, "https://example.com/", "send").is_err());
+    }
+
     #[test]
     fn never_created_marker_gates_reload_retry() {
         // April 2026-12-25 14:42: INIT config object, activeRuntime

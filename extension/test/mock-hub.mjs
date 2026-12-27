@@ -4117,13 +4117,38 @@ await test('muse api script: borrowed-connection list/history/send/decide/delete
   assert.equal(calls[0][1].session_id, 's1');
   assert.equal(calls[0][1].timezone, 'Asia/Shanghai');
   assert.equal(calls[0][1].message_hint_id, 'hint-uuid-1');
-  // Send to Main resolves the primary session_id first.
+  // Explicit Main scope resolves the primary session_id first.
   calls.length = 0;
-  const sendMain = await run({ op: 'send', text: 'hi main' }, (name) => name === 'sessions.list'
+  const sendMain = await run({ op: 'send', text: 'hi main', main: true }, (name) => name === 'sessions.list'
     ? { sessions: [{ session_id: 'main-1', is_primary: true, is_thread: false }] }
     : { channel: 'web', is_thread: false, message_id: 'mm1', session_id: 'main-1' });
   assert.equal(sendMain.sessionId, 'main-1');
   assert.equal(calls[1][1].session_id, 'main-1');
+  // Missing write scope fails closed; only an explicit Main marker resolves primary.
+  for (const req of [
+    { op: 'send', text: 'unsafe' },
+    { op: 'decide', text: 'unsafe' },
+    { op: 'stop' },
+  ]) {
+    calls.length = 0;
+    const result = await run(req, (name) => name === 'sessions.list'
+      ? { sessions: [{ session_id: 'main-1', is_primary: true, is_thread: false }] }
+      : {});
+    assert.match(result.error, /needs sessionId.*explicit main:true/);
+    assert.equal(calls.length, 0, `${req.op} without a target must not call the gateway`);
+  }
+  calls.length = 0;
+  const stopSide = await run({ op: 'stop', sessionId: 's2' }, (name, params) => {
+    assert.equal(params.session_id, 's2');
+    return { cancelled: true };
+  });
+  assert.equal(stopSide.cancelled, true);
+  assert.equal(calls[0][0], 'chat.cancel');
+  calls.length = 0;
+  const stopMain = await run({ op: 'stop', main: true }, (name, params) => name === 'sessions.list'
+    ? { sessions: [{ session_id: 'main-1', is_primary: true, is_thread: false }] }
+    : (assert.equal(params.session_id, 'main-1'), { cancelled: true }));
+  assert.equal(stopMain.cancelled, true);
   // Create is CLOSED (issue #12 review): error before any gateway
   // call, so no chat.stream can land on Main unrecallably.
   calls.length = 0;

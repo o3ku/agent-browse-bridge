@@ -452,6 +452,14 @@
     if (!primary) throw new Error('muse api: sessions.list has no primary (Main) session');
     return primary.id;
   };
+  // Only an explicit Main scope may resolve the page's primary session.
+  // Missing side-thread ids must fail closed rather than silently write Main.
+  const writeSessionId = async (req, op) => {
+    const sessionId = str(req.sessionId);
+    if (sessionId) return sessionId;
+    if (req.main === true) return primarySessionId();
+    throw new Error(`muse api: ${op} needs sessionId (or explicit main:true)`);
+  };
   // Session the page itself shows (store activity, else /thread/<id>).
   const pageSessionId = (st) => {
     const fromStore = str(st && st.activity && st.activity.currentChatSessionId);
@@ -820,7 +828,7 @@
       case 'send': {
         const text = str(req.text);
         if (!text.trim()) throw new Error('muse api: send text is empty（附件发送方法未确认，muse 暂不支持只发附件）');
-        const sessionId = req.sessionId || await primarySessionId();
+        const sessionId = await writeSessionId(req, 'send');
         return JSON.stringify(await stream(text, sessionId));
       }
       case 'create':
@@ -832,14 +840,13 @@
         // send the option text exactly as the composer path did.
         const text = str(req.text);
         if (!text.trim()) throw new Error('muse api: decide option is empty');
-        const sessionId = req.sessionId || await primarySessionId();
+        const sessionId = await writeSessionId(req, 'decide');
         return JSON.stringify(await stream(text, sessionId));
       }
       case 'stop': {
         // Page bundle: chat.cancel {session_id} → {cancelled}; the page calls it before deleting a side
         // chat and for its own stop button. No `method` echo.
-        const sessionId = str(req.sessionId) || await primarySessionId();
-        if (!sessionId) throw new Error('muse api: stop needs sessionId');
+        const sessionId = await writeSessionId(req, 'stop');
         const r = await call('chat.cancel', { session_id: sessionId });
         return JSON.stringify({ ok: true, cancelled: !(r && typeof r === 'object' && r.cancelled === false) });
       }
