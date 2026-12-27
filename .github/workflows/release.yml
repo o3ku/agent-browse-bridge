@@ -18,10 +18,10 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Tags do not trigger ci.yml, so releases must run its gates here too.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
 
@@ -94,7 +94,7 @@ jobs:
           # Windows runners have no `zip`; PowerShell's Compress-Archive is always there.
           powershell -NoProfile -Command "Compress-Archive -Path dist\\* -DestinationPath \"agent-bridge-${VER}-windows-x86_64.zip\" -Force"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: agent-bridge-${{ steps.ver.outputs.version }}-windows-x86_64
           path: dist/
