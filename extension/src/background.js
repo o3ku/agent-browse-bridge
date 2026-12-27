@@ -139,7 +139,12 @@ const connection = new HubConnection({
       });
     }
   },
-  onDisconnected: () => { tabs.abortAllUploads().catch((e) => log(e.message)); },
+  onDisconnected: () => {
+    tabs.abortAllUploads().catch((e) => log(e.message));
+    // Permanent debugger keeps get a bounded grace: a hub restart reconnects within seconds and nothing
+    // detaches; a hub that stays away does not leave the automation banner on forever.
+    try { tabs.hubDisconnected(); } catch (e) { log(e.message); }
+  },
   createSocket: (url) => new WebSocket(url),
   handlers,
   log: (msg) => logEvent('warn', 'connection', msg),

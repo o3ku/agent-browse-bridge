@@ -122,7 +122,7 @@
 | `eval` | `{site, expression}` | `{value}` | 120 s | 视脚本而定，hub 按调用点判定 |
 | `navigate` | `{site, url}` | `{url}`（提交后的 URL） | 30 s | 是 |
 | `reload` | `{site}` | `{url}` | 30 s | 是 |
-| `recover_runtime` | `{site:"muse"|"hark", reason, triggerCount, probeExpression, probeAfterReloadExpression, keepAttachedMs?, skipIfActive?}` | 结构化恢复结果（见语义细节；`keepAttachedMs>0` 且恢复成功时 `detach:"kept_attached"`；`skipIfActive:true`（0.4.42）遇到 `tab.active` 直接 `{skipped:true, stage:"tab_active"}`，不附着、不占冷却） | 45 s | 否（单飞+60 s 冷却防风暴，不自动重发） |
+| `recover_runtime` | `{site:"muse"|"hark", reason, triggerCount, probeExpression, probeAfterReloadExpression, keepAttachedMs?, skipIfActive?}` | 结构化恢复结果（见语义细节；`keepAttachedMs>0` 且恢复成功时 `detach:"kept_attached"`；`keepAttachedMs >= 2147483647`（0.4.46，hub 常量 `KEEP_PERMANENT_MS`）= 永久保持：直到 claim 结束/标签页关闭/用户取消横幅或 DevTools 接管/Hub 断开 2 分钟（`KEEP_HUB_GONE_MS`），结果多出 `keepPermanent:true`；旧扩展按 30 分钟窗口处理；`skipIfActive:true`（0.4.42）遇到 `tab.active` 直接 `{skipped:true, stage:"tab_active"}`，不附着、不占冷却；0.4.46 起用户聚焦 claim 标签页不再 detach） | 45 s | 否（单飞+60 s 冷却防风暴，不自动重发） |
 | `snapshot` | `{site, maxItems?: 200, within?: <selector>}` | `{outline}`（AX outline + ref，格式见 §4.1） | 60 s | 是 |
 | `click` | `{site, ref? \| selector?}` | `{via?: "dom"}` | 60 s | **否** |
 | `press` | `{site, ref? \| selector?, key}` | `{}` | 30 s | **否** |

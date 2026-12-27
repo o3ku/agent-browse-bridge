@@ -25,6 +25,15 @@ export const EXT_RECONNECT_COOLDOWN_MS = 10_000;
 export const RUNTIME_RECOVERY_REASONS = new Set([RUNTIME_RECOVERY_REASON, EVAL_TIMEOUT_RECOVERY_REASON, STARTUP_RECOVERY_REASON, EXT_RECONNECT_REASON]);
 export const RUNTIME_RECOVERY_COOLDOWN_MS = 60_000;
 export const recoveryCooldownMs = (reason) => reason === EXT_RECONNECT_REASON ? EXT_RECONNECT_COOLDOWN_MS : RUNTIME_RECOVERY_COOLDOWN_MS;
+// keepAttachedMs (recover_runtime, hub muse adapter): 0 = detach when idle; a window in ms = stay attached
+// with focus emulation on at most that long (cap KEEP_WINDOW_MAX_MS); >= KEEP_PERMANENT_MS = permanent
+// (ext 0.4.46, 2026-12-28): the session stays until the claim ends, the tab goes, the user cancels the
+// automation banner or DevTools takes over, or the hub has been gone for KEEP_HUB_GONE_MS. The user chose
+// the permanent banner over the layout jitter of an attach/detach cycle every keep window.
+export const KEEP_PERMANENT_MS = 2_147_483_647; // INT32_MAX: survives the JSON/hub round trip, far above any window
+export const KEEP_WINDOW_MAX_MS = 30 * 60_000;
+export const KEEP_HUB_GONE_MS = 2 * 60_000;
+export const keepIsPermanent = (keepAttachedMs) => Math.max(0, Number(keepAttachedMs) || 0) >= KEEP_PERMANENT_MS;
 const ATTACH_TIMEOUT_MS = 4_000; // bounded attach (idea: anomalyco/browse, MIT)
 
 const REF_RE = /^(e\d+|a\d+|f[0-9a-f]+)$/;
@@ -145,6 +154,7 @@ export class DebuggerSessions {
   armIdle(session) {
     this.clearIdle(session);
     if (!session.attached || session.inFlight > 0) return;
+    if (session.keepAttachedUntil === Infinity) return; // permanent keep (KEEP_PERMANENT_MS): nothing expires it here
     const now = this.now();
     const keep = session.keepAttachedUntil > now ? session.keepAttachedUntil - now : 0;
     session.idleTimer = this.timers.setTimeout(() => {
@@ -156,17 +166,35 @@ export class DebuggerSessions {
 
   /// After a hub reconnect (hub restart, extension reload): the hub's `attached` list is rebuilt from
   /// attach events only, so a kept session that survived the restart (no new attach event) looked
-  /// detached. Replay the current state once per connection (0.4.45).
+  /// detached. Replay the current state once per connection (0.4.45). A session whose permanent keep was
+  /// put on the hub-gone grace timer gets the permanent keep back: the hub is here, so the grace is moot
+  /// even if its reconnect recovery is skipped (tab_active) or on cooldown (0.4.46).
   reportAttached(reason = 'handshake_state') {
     for (const session of this.sessions.values()) {
       if (session.attached && !session.closing && !session.dead) {
+        if (session.keepPermanent && session.keepAttachedUntil !== Infinity) {
+          session.keepAttachedUntil = Infinity;
+          this.armIdle(session);
+        }
         this.sendEvent('attach', { site: session.site, attached: true, reason, tabId: session.tabId });
       }
     }
   }
 
-  /// Detach the current session of a site if attached (e.g. the user focused the tab: the page is
-  /// visible now and keeps its runtime by itself; the automation banner can go).
+  /// Hub connection dropped: a permanent keep must not outlive a hub that is not coming back. The grace
+  /// is far longer than a hub restart (~3 s to reconnect); a hub that returns restores the keep in
+  /// reportAttached, one that does not sees the session detach as keep_attached_expired.
+  hubDisconnected() {
+    for (const session of this.sessions.values()) {
+      if (session.attached && !session.closing && !session.dead && session.keepPermanent && session.keepAttachedUntil === Infinity) {
+        session.keepAttachedUntil = this.now() + KEEP_HUB_GONE_MS;
+        this.armIdle(session);
+      }
+    }
+  }
+
+  /// Detach the current session of a site if attached (claim ended, tab gone, navigation off-site).
+  /// The user focusing the claimed tab no longer detaches (0.4.46): the session is meant to stay.
   async detachSite(site, reason) {
     const session = this.sessions.get(site);
     if (session?.attached) await this.detachSession(session, reason);
@@ -323,8 +351,10 @@ export class DebuggerSessions {
       inFlight: 0,
       idleTimer: null,
       // Hub asked to keep this tab attached after a recovery (focus emulation stays on: muse's app
-      // tears its runtime down again in a hidden tab the moment the debugger leaves, 2026-12-26).
+      // tears its runtime down again in a hidden tab the moment the debugger leaves, 2026-12-26). A window
+      // ends at keepAttachedUntil; keepPermanent (0.4.46) means keepAttachedUntil === Infinity instead.
       keepAttachedUntil: 0,
+      keepPermanent: false,
     };
     this.sessions.set(site, session);
     // Requests that began before this session existed (including the
@@ -730,18 +760,26 @@ export class DebuggerSessions {
     } finally {
       // keepAttachedMs (hub, muse): a recovered hidden tab loses its runtime again as soon as the debugger
       // leaves (2026-12-26: recovered -> detached -> "runtime not found" 4 s later). Keep the session
-      // attached with focus emulation on for the requested window (cap 30 min); any request re-arms the
-      // idle timer from the window's end, the user focusing the tab or a navigation detaches at once.
-      const keepMs = Math.min(30 * 60_000, Math.max(0, Number(opts.keepAttachedMs) || 0));
+      // attached with focus emulation on for the requested window (cap KEEP_WINDOW_MAX_MS), or permanently
+      // when the hub asks for KEEP_PERMANENT_MS (0.4.46). Window: any debugger request re-arms the idle
+      // timer from the window's end; permanent: only the claim ending, the tab going, the user canceling /
+      // DevTools, or KEEP_HUB_GONE_MS without a hub (see hubDisconnected).
+      const wantedKeepMs = Math.max(0, Number(opts.keepAttachedMs) || 0);
+      // Permanent is sticky: a session already kept permanently (hub reconnect with an older keep value)
+      // is never downgraded to a window; only hubDisconnected/detach end it.
+      const permanent = keepIsPermanent(wantedKeepMs) || session?.keepAttachedUntil === Infinity;
+      const keepMs = permanent ? KEEP_PERMANENT_MS : Math.min(KEEP_WINDOW_MAX_MS, wantedKeepMs);
       // A session that was already attached (kept by an earlier recovery, attachment surviving a hub
       // restart) gets its window extended instead of being left to the idle timer (0.4.44: the reconnect
       // re-attach found the old session, "reused" it and left_attached_idle → detached 8 s later).
       const keep = result.recovered && keepMs > 0 && session && focusEnabled && (createdAttach || reusedAttach)
         && this.sessions.get(site) === session && session.attached && !session.closing && !session.dead;
       if (keep) {
-        session.keepAttachedUntil = Math.max(session.keepAttachedUntil || 0, this.now() + keepMs);
+        session.keepAttachedUntil = permanent ? Infinity : Math.max(session.keepAttachedUntil || 0, this.now() + keepMs);
+        session.keepPermanent = permanent;
         result.detach = 'kept_attached';
         result.keepAttachedMs = keepMs;
+        result.keepPermanent = permanent;
         this.armIdle(session);
       } else {
       if (session && focusEnabled && this.sessions.get(site) === session && session.attached) {

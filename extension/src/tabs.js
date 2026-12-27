@@ -106,6 +106,12 @@ export class TabManager {
     return this.debugger.abortAllUploads();
   }
 
+  /// Hub connection dropped: uploads abort at once; a permanent debugger keep gets a bounded grace so
+  /// it never outlives a hub that is not coming back (debugger.js KEEP_HUB_GONE_MS).
+  hubDisconnected() {
+    this.debugger.hubDisconnected();
+  }
+
   // muse gateway keepalive poke (SW 10 s interval + 1 min alarm): background/unfocused,
   // the muse page releases its gateway runtime (activeRuntime null)
   // and hub calls fail until the user focuses the window. The page
@@ -764,7 +770,7 @@ export class TabManager {
 
   // User manually focused a muse/hark tab that is not the claim: tell the
   // hub so it can take over that tab (multi-tab semantics: one claim per
-  // site, manual focus wins). Claim tab activation is a no-op.
+  // site, manual focus wins). Claim tab activation is a no-op (the session stays, see below).
   async onTabActivated(tabId) {
     this.scheduleTabs();
     try {
@@ -773,9 +779,10 @@ export class TabManager {
       if (!site) return;
       await this.loadState();
       if (this.claims.get(site) === tabId) {
-        // The user is looking at the claimed page: it keeps its runtime by itself now, so a kept-attached
-        // debugger session (recover_runtime keepAttachedMs) can go — and its automation banner with it.
-        await this.debugger.detachSite(site, 'tab_active').catch(() => {});
+        // The user is looking at the claimed page. Its debugger session stays (0.4.46, hub's permanent
+        // keep): detaching here removed the automation banner for as long as the user looked and put it
+        // back with the next recovery — the attach/detach cycle shifts the page layout, which the user
+        // prefers the permanent banner over.
         return;
       }
       this.sendEvent('tab', { site, tabId, change: 'activated', url: tab.url });

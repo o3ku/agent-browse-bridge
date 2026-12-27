@@ -90,9 +90,14 @@ const RECOVERY_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_
 /// A hub navigation just landed and the runtime never came up: the debugger boot may repeat this often.
 const LANDING_RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 const RECONNECT_GRACE_SECS: u64 = 60;
-/// After a debugger recovery on muse: keep the tab attached (focus emulation on) this long. Edge shows its
-/// "controlled by automated test software" bar meanwhile; the user opening the tab detaches at once.
-const MUSE_KEEP_ATTACHED_MS: u64 = 600_000;
+/// After a debugger recovery on muse: keep the tab attached (focus emulation on) — permanently (2026-12-28,
+/// user decision: the "controlled by automated test software" bar staying is preferred over the layout
+/// jitter of an attach/detach cycle every window; a 10 min window produced a deterministic drop + re-attach
+/// every ~12 min, 3/3 cycles on 2026-12-27 night). Extension 0.4.46 reads >= KEEP_PERMANENT_MS as "until the
+/// claim ends / tab goes / user cancels or DevTools / hub gone 2 min"; an older extension caps it to its 30
+/// min window. Only the claim ending, the tab going, the user canceling the bar or DevTools end it early.
+pub const KEEP_PERMANENT_MS: u64 = 2_147_483_647;
+const MUSE_KEEP_ATTACHED_MS: u64 = KEEP_PERMANENT_MS;
 /// Poll ops that fail fast this many times in a row open the breaker (same backoff curve as timeouts).
 const FAST_FAIL_BREAKER_STREAK: u64 = 3;
 
@@ -844,9 +849,9 @@ impl SiteAdapter for MuseAdapter {
                         (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect stage=settle result=runtime_gone_again pings={}", ctx.site, SETTLE_PING_GAPS_MS.len()));
                     }
                     let stage = if recovered { "probe" } else if candidate { "settle" } else { v["stage"].as_str().unwrap_or("") };
-                    (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result={} stage={} attach={} detach={} settle={} ms={}",
+                    (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result={} stage={} attach={} detach={} keep={} settle={} ms={}",
                         ctx.site, if recovered { "recovered" } else if v["skipped"].as_bool() == Some(true) { "skipped" } else { "failed" },
-                        stage, v["attach"].as_str().unwrap_or(""), v["detach"].as_str().unwrap_or(""),
+                        stage, v["attach"].as_str().unwrap_or(""), v["detach"].as_str().unwrap_or(""), keep_label(&v),
                         settled.map(|i| (i + 1).to_string()).unwrap_or_else(|| "-".into()), t0.elapsed().as_millis()));
                     if recovered {
                         let mut h = health.lock();
@@ -1497,6 +1502,12 @@ fn recovery_failure_backoff_active(last_failure: Option<std::time::Instant>, now
     last_failure.is_some_and(|t| now.duration_since(t) < RECOVERY_FAILURE_BACKOFF)
 }
 
+/// keep= field of the recovery log: permanent (0.4.46 sentinel), window (bounded keepAttachedMs) or none.
+fn keep_label(v: &Value) -> &'static str {
+    if v["keepPermanent"].as_bool() == Some(true) { "permanent" }
+    else if v["keepAttachedMs"].as_u64().is_some_and(|ms| ms > 0) { "window" }
+    else { "-" }
+}
 fn recovery_error_text(v: &Value) -> String {
     let code = v["error"]["code"].as_str().unwrap_or("unknown");
     let message = v["error"]["message"].as_str().unwrap_or("no detail");
@@ -1663,7 +1674,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         _ => "unknown".to_string(),
     };
     (ctx.log)(format!(
-        "op=debugger_recovery site={} muse_op={} reason={} trigger_count={} result={} stage={} attach={} lifecycle={} focus={} reload={} probe={} detach={} discarded={} frozen={} active={} lastAccessed={} ms={}{}",
+        "op=debugger_recovery site={} muse_op={} reason={} trigger_count={} result={} stage={} attach={} lifecycle={} focus={} reload={} probe={} detach={} keep={} discarded={} frozen={} active={} lastAccessed={} ms={}{}",
         ctx.site, op, reason, trigger_count,
         if recovered { "recovered" } else if v["skipped"].as_bool() == Some(true) { "skipped" } else { "failed" },
         v["stage"].as_str().unwrap_or(""),
@@ -1672,7 +1683,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         command_outcome(&v, "Emulation.setFocusEmulationEnabled"),
         v["reload"].as_bool().unwrap_or(false),
         if v["probes"].as_array().is_some_and(|a| a.iter().any(|p| p["ok"].as_bool() == Some(true))) { "ok" } else { "failed" },
-        v["detach"].as_str().unwrap_or(""),
+        v["detach"].as_str().unwrap_or(""), keep_label(&v),
         field("discarded"), field("frozen"), field("active"), field("lastAccessed"),
         t0.elapsed().as_millis(),
         v["error"]["code"].as_str().map(|c| format!(" error_code={c}")).unwrap_or_default(),

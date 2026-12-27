@@ -19,7 +19,7 @@ import { HubConnection } from '../src/connection.js';
 import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tabs.js';
 import { createChromeAdapter } from '../src/chrome-adapter.js';
 import { METHOD_TIMEOUTS_MS, PROTO_VERSION, backoffMs, detectBrowserKind, addressOfHubUrl, hubUrlFromAddress, hubUrlFromHostPort, pairingKeyOfHubUrl, parseHubUrl, validBrowserId } from '../src/protocol.js';
-import { axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
+import { KEEP_PERMANENT_MS, axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
 import { LogBook, redactSecrets } from '../src/logbook.js';
 
 const flush = async () => {
@@ -512,7 +512,7 @@ function makeExtension({ hub, adapter, config, timers, now, logs, logEvents, ret
     // simulate an SW recycle of the same browser.
     loadRetryState: async () => retryStore.state || null,
     saveRetryState: async (state) => { retryStore.state = state; },
-    onDisconnected: () => { tabs.abortAllUploads().catch(() => {}); },
+    onDisconnected: () => { tabs.abortAllUploads().catch(() => {}); tabs.hubDisconnected(); },
     randomId: () => 'req-test-1',
     createSocket: hub.createSocket,
     handlers: tabs.handlers(),
@@ -4675,7 +4675,7 @@ await test('debugger recovery: narrow trigger, CDP wake, reload, detach, cooldow
 });
 
 
-await test('recover_runtime keepAttachedMs: a recovered hidden tab stays attached (focus emulation on) until the window ends or the user opens the tab', async () => {
+await test('recover_runtime keepAttachedMs: a recovered hidden tab stays attached (focus emulation on) until the window ends; permanent keep (0.4.46) survives tab activation and hub reconnects', async () => {
   const timers = new FakeTimers();
   const adapter = new FakeAdapter([{ id: 61, url: 'https://muse.ai/', lastAccessed: 1 }]);
   const events = [];
@@ -4723,14 +4723,39 @@ await test('recover_runtime keepAttachedMs: a recovered hidden tab stays attache
   assert.ok(adapter.dbgAttached.has(61), 'extended window keeps the session attached past the first end');
   await timers.advance(10_000); await flush(); // past the extended end (10 s + 20 s)
   assert.ok(!adapter.dbgAttached.has(61), 'detached when the extended window expires');
-  // Again, then the user opens the tab: detach at once (the page is visible, keeps its runtime itself).
+  // 0.4.46: the user opening the tab no longer detaches (the hub asks for a permanent keep: the user
+  // prefers the permanent automation bar over the layout jitter of attach/detach cycles).
   await timers.advance(60_000);
   r = await tabs.recoverRuntime({ ...params, keepAttachedMs: 600_000 }, {});
   assert.equal(r.detach, 'kept_attached');
   assert.ok(adapter.dbgAttached.has(61));
   await tabs.onTabActivated(61);
   await flush();
-  assert.ok(!adapter.dbgAttached.has(61), 'tab activated -> debugger released');
+  assert.ok(adapter.dbgAttached.has(61), 'tab activated -> session stays (0.4.46)');
+  await timers.advance(601_000); await flush();
+  assert.ok(!adapter.dbgAttached.has(61), 'a window keep still ends at its window');
+  // Permanent keep (hub sentinel KEEP_PERMANENT_MS): no window, no 30 min cap, user opening the tab is a no-op.
+  await timers.advance(60_000);
+  r = await tabs.recoverRuntime({ ...params, keepAttachedMs: KEEP_PERMANENT_MS }, {});
+  assert.equal(r.detach, 'kept_attached');
+  assert.equal(r.keepPermanent, true, 'result reports the permanent keep');
+  assert.equal(r.keepAttachedMs, KEEP_PERMANENT_MS);
+  await timers.advance(31 * 60_000); await flush();
+  assert.ok(adapter.dbgAttached.has(61), 'permanent keep: still attached after 31 min (past the old cap)');
+  await tabs.onTabActivated(61); await flush();
+  assert.ok(adapter.dbgAttached.has(61), 'permanent keep: the user opening the tab does not detach');
+  // Hub gone: a bounded grace (KEEP_HUB_GONE_MS) replaces the permanent keep — far longer than a hub
+  // restart; the hub returning (handshake replay) restores it for good.
+  tabs.hubDisconnected();
+  await timers.advance(119_000); await flush();
+  assert.ok(adapter.dbgAttached.has(61), 'hub gone < grace: still attached');
+  tabs.debugger.reportAttached('handshake_state');
+  await timers.advance(31 * 60_000); await flush();
+  assert.ok(adapter.dbgAttached.has(61), 'hub back -> permanent keep restored');
+  // Hub gone for good: the grace ends the session, no orphaned automation bar.
+  tabs.hubDisconnected();
+  await timers.advance(121_000); await flush();
+  assert.ok(!adapter.dbgAttached.has(61), 'hub gone past the grace -> detached (keep_attached_expired)');
   // A failed recovery never keeps the attach.
   await timers.advance(60_000);
   adapter.dbgErrors.set('Page.setWebLifecycleState', new Error('nope'));
