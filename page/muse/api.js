@@ -512,6 +512,9 @@
       pendingApprovals: pending,
       currentSessionId,
       currentRouteKey: routeKey,
+      // Diagnostics: the gateway link as the page sees it (console 标签页表).
+      connectionState: str((snapshotNow() || {}).connectionState),
+      connected: (snap0 => snap0 && typeof snap0.isConnected === 'boolean' ? snap0.isConnected : null)(snapshotNow()),
     };
   };
   const sigOf = () => {

@@ -154,6 +154,17 @@ export class DebuggerSessions {
     }, Math.max(this.idleDetachMs, keep));
   }
 
+  /// After a hub reconnect (hub restart, extension reload): the hub's `attached` list is rebuilt from
+  /// attach events only, so a kept session that survived the restart (no new attach event) looked
+  /// detached. Replay the current state once per connection (0.4.45).
+  reportAttached(reason = 'handshake_state') {
+    for (const session of this.sessions.values()) {
+      if (session.attached && !session.closing && !session.dead) {
+        this.sendEvent('attach', { site: session.site, attached: true, reason, tabId: session.tabId });
+      }
+    }
+  }
+
   /// Detach the current session of a site if attached (e.g. the user focused the tab: the page is
   /// visible now and keeps its runtime by itself; the automation banner can go).
   async detachSite(site, reason) {

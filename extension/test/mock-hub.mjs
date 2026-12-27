@@ -4672,6 +4672,10 @@ await test('recover_runtime keepAttachedMs: a recovered hidden tab stays attache
   assert.equal(r.detach, 'kept_attached');
   assert.equal(r.keepAttachedMs, 12_000);
   assert.ok(adapter.dbgAttached.has(61), 'still attached');
+  // 0.4.45: after a reconnect the kept session is reported to the hub again (attach event replay).
+  { const events = []; const orig = tabs.debugger.sendEvent; tabs.debugger.sendEvent = (t, p) => { events.push([t, p]); return true; };
+    tabs.debugger.reportAttached('handshake_state'); tabs.debugger.sendEvent = orig;
+    assert.deepEqual(events.filter((e) => e[0] === 'attach').map((e) => [e[1].site, e[1].attached, e[1].reason]), [['muse', true, 'handshake_state']]); }
   const focusCmds = adapter.dbg('Emulation.setFocusEmulationEnabled');
   assert.equal(focusCmds[focusCmds.length - 1].enabled, true, 'focus emulation left on while kept attached');
   await timers.advance(9_000);

@@ -1250,7 +1250,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["caps"]["muse"], json!({"create": true, "stop": true, "rename": true,
-            "archive": true, "unarchive": false, "del": true, "upload": false, "download": true}), "{body}");
+            "archive": true, "unarchive": false, "del": true, "upload": true, "download": true}), "{body}");
         assert_eq!(body["caps"]["hark"], json!({"create": true, "stop": false, "rename": true,
             "archive": true, "unarchive": false, "del": true, "upload": true, "download": true}), "{body}");
         // SWR staleness fields per site (issue #13 items 1/2).

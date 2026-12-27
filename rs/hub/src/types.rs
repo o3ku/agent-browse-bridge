@@ -211,12 +211,17 @@ pub struct Activity {
     pub known: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
+    /// Diagnostics (muse): the gateway link as the page reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting: Option<String>,
 }
 fn default_true() -> bool { true }
 impl Default for Activity {
-    fn default() -> Self { Activity { text: String::new(), busy: false, known: false, blocked: None, awaiting: None } }
+    fn default() -> Self { Activity { text: String::new(), busy: false, known: false, blocked: None, connection_state: None, connected: None, awaiting: None } }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

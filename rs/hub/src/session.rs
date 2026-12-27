@@ -1318,7 +1318,7 @@ mod stress_tests {
                 if let Some(e) = &st.activity_error { bail!("{e}"); }
                 if st.eval_down { bail!("eval: timeout: timed out after 3500 ms waiting for page (eval)"); }
                 if st.offline { bail!("not_connected: extension offline"); }
-                (st.activity_delay_ms, Activity { text: st.activity_text.clone(),
+                (st.activity_delay_ms, Activity { connection_state: None, connected: None, text: st.activity_text.clone(),
                     busy: !st.activity_text.is_empty(), known: true, ..Default::default() }) };
             if delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
             Ok(act)

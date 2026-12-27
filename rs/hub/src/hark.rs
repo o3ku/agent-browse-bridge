@@ -484,6 +484,7 @@ impl SiteAdapter for HarkAdapter {
         let status = id.as_ref().and_then(|i| v["statuses"][i].as_str());
         let busy = status.is_some_and(|s| !s.is_empty() && s != "idle");
         Ok(Activity {
+            connection_state: None, connected: None,
             text: if busy { status.unwrap_or("").to_string() } else { String::new() },
             busy, known: v["statuses"].is_object(),
             blocked: None, awaiting: None,
@@ -537,7 +538,7 @@ impl SiteAdapter for HarkAdapter {
         let busy = status.is_some_and(|s| !s.is_empty() && s != "idle");
         Ok(Probe {
             task: bound,
-            activity: Activity { text: if busy { status.unwrap_or("").to_string() } else { String::new() }, busy, known: v["statuses"].is_object(), blocked: None, awaiting: None },
+            activity: Activity { connection_state: None, connected: None, text: if busy { status.unwrap_or("").to_string() } else { String::new() }, busy, known: v["statuses"].is_object(), blocked: None, awaiting: None },
             signature: status_signature(id.as_deref(), status.unwrap_or(""), &v["unread"]),
         })
     }

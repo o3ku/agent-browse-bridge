@@ -671,6 +671,8 @@ impl MuseAdapter {
                 Some(a @ ("choice" | "approval")) => Some(a.to_string()),
                 _ => None,
             },
+            connection_state: v["connectionState"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+            connected: v["connected"].as_bool(),
         }
     }
     async fn history_messages(&self) -> Result<(Vec<TranscriptMessage>, bool)> {
@@ -802,8 +804,10 @@ impl SiteAdapter for MuseAdapter {
         let health = self.health.clone();
         let tab = self.ctx.tab_id.clone();
         tokio::spawn(async move {
-            // register + claim both report the reconnection: one attach per 15 s is enough.
-            if health.lock().last_reconnect_attach.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15)) {
+            // register + claim both report the reconnection: one attach per handshake.
+            // 3 s covers register+claim of one handshake; an extension auto-reload re-handshakes ~4 s later
+            // with every attachment gone (the SW restarted) and must get its own attach.
+            if health.lock().last_reconnect_attach.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3)) {
                 (ctx.log)(format!("{}: 扩展重新连接；刚恢复过，不重复附着", ctx.site));
                 return;
             }

@@ -148,6 +148,8 @@ const connection = new HubConnection({
     tabs.setPolicy(welcome?.policy);
     // hello succeeded: the first tabs event triggers hub claim allocation.
     tabs.sendTabs(true).catch((e) => log(`tabs 上报失败：${e.message}`));
+    // A kept debugger session that survived the reconnect emits no new attach event: tell the hub once.
+    try { tabs.debugger.reportAttached('handshake_state'); } catch (e) { log(`attach 上报失败：${e && e.message || e}`); }
     ensureSiteTabs().catch((e) => log(e.message));
     // Reconnect health check (once per SW lifetime per site; healthy
     // => no debugger attach). Claim usually beats this and wins.

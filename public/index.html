@@ -961,7 +961,7 @@
   <h3>Hub</h3>
   <div id="relay" class="mono">…</div>
   <h3>标签页</h3>
-  <table id="tabs"><thead><tr><th>标签页</th><th>标签组</th><th>选项</th><th>地址</th><th></th></tr></thead><tbody></tbody></table>
+  <table id="tabs"><thead><tr><th>标签页</th><th>标签组</th><th>选项</th><th>页面</th><th>地址</th><th></th></tr></thead><tbody></tbody></table>
   <div class="diag">
     <div class="pane"><div class="ph">日志<button class="ghost sm" id="clearLogs" title="清空这里的显示（Hub 日志文件不受影响）">清空</button></div><div class="tabpane" id="logs"></div></div>
     <div class="pane"><div class="ph">调用记录<button class="ghost sm" id="clearTraces" title="清空这里的显示">清空</button></div><div class="tabpane" id="traces"></div></div>
@@ -1839,6 +1839,10 @@
       const t = await api('POST', '/api/session/create', { site, name });
       toast('✅ 已新建会话');
       await loadTasks(true);
+      // muse names a new thread itself a few seconds after the first exchange (the console showed the
+      // first message's first 40 chars until the next manual refresh); pick the real title up.
+      setTimeout(() => { if (t && t.site) loadTasks(true); }, 8000);
+      setTimeout(() => { if (t && t.site) loadTasks(true); }, 20000);
       if (t && t.name) selectTask({ site, name: t.name, url: t.url });
       else if (name) { /* hark may not echo the created task; the refreshed list shows it */ }
     } catch (e) { toast('新建失败：' + e.message, 'error'); }
@@ -3043,7 +3047,15 @@
           const claimed = t.claimed !== undefined ? !!t.claimed : !!(siteKey || t.group);
           const isConsole = String(t.url || '').startsWith(location.origin);
           const where = [siteKey || t.group || '', t.browser || ''].filter(Boolean).join(' · ') || '—';
-          return `<tr class="${claimed ? 'site' : ''}"><td class="mono">${claimed ? `<span class="tag im" title="Hub 管理的站点标签页${siteKey ? '（' + esc(siteKey) + '）' : ''}">站点</span> ` : ''}${esc(id)}</td><td class="mono">${esc(where)}</td><td class="hint">${esc(optLabel(t))}</td><td class="mono url">${esc(String(t.url || '').replace(/^https?:\/\//, '').slice(0, 80))}${isConsole ? ' <span class="tag">控制台</span>' : ''}</td><td>${claimed ? '' : `<button class="ghost sm" data-close="${esc(id)}" data-close-browser="${esc(t.browser || '')}" title="在浏览器里关闭这个标签页">关闭</button>`}</td></tr>`; }).join('') || `<tr><td colspan=5 class="hint">${esc(s.tabs?.error || '无')}</td></tr>`);
+          // 页面列：站点标签页的网关状态 + debugger 附着（muse 隐藏页靠它维持连接）
+          const fam = siteKey.split('@')[0];
+          const act = siteKey && s.activity && s.activity[siteKey] ? s.activity[siteKey] : null;
+          const gw = act && act.connection_state ? esc(act.connection_state) : (act && act.connected === false ? 'disconnected' : '');
+          const gwColor = gw && !/^(connected|ok)$/.test(gw) && act && act.connected === false ? ' style="color:var(--warn)"' : '';
+          const attachedFams = new Set((s.relay?.browsers || []).flatMap((b) => b.attached || []));
+          const dbg = fam ? (attachedFams.has(fam) ? '<span class="hint" title="debugger 已附着（隐藏标签页保持连接）">debugger ✓</span>' : '<span class="hint" title="debugger 未附着">debugger —</span>') : '';
+          const pageCell = siteKey ? `<td class="mono">${gw ? `<span${gwColor} title="网关连接状态">gw ${gw}</span> · ` : ''}${dbg}</td>` : '<td></td>';
+          return `<tr class="${claimed ? 'site' : ''}"><td class="mono">${claimed ? `<span class="tag im" title="Hub 管理的站点标签页${siteKey ? '（' + esc(siteKey) + '）' : ''}">站点</span> ` : ''}${esc(id)}</td><td class="mono">${esc(where)}</td><td class="hint">${esc(optLabel(t))}</td>${pageCell}<td class="mono url">${esc(String(t.url || '').replace(/^https?:\/\//, '').slice(0, 80))}${isConsole ? ' <span class="tag">控制台</span>' : ''}</td><td>${claimed ? '' : `<button class="ghost sm" data-close="${esc(id)}" data-close-browser="${esc(t.browser || '')}" title="在浏览器里关闭这个标签页">关闭</button>`}</td></tr>`; }).join('') || `<tr><td colspan=6 class="hint">${esc(s.tabs?.error || '无')}</td></tr>`);
         if (tabsChanged) for (const b of document.querySelectorAll('#tabs button[data-close]')) b.onclick = async () => { b.disabled = true; try { const n = Number(b.dataset.close); await api('POST', '/api/tabs/close', { tab: Number.isFinite(n) && b.dataset.close !== '' ? n : b.dataset.close, ...(b.dataset.closeBrowser ? { browser: b.dataset.closeBrowser } : {}) }); b.textContent = '已关闭'; loadStatus(true); } catch (e) { b.disabled = false; b.textContent = '失败：' + e.message; } }; }
       const ckey = JSON.stringify([s.sites, s.current || {}, s.currentStale || {}, s.blocked || {}, s.activity || {}, s.authRequired || {}, s.caps || {}, !!s.relay?.connected, (s.relay?.browsers || []).map((b) => [b.id, b.connected, b.sites])]);
       if (ckey !== lastCurrentKey) { lastCurrentKey = ckey; renderTasks(); if (selected) renderTx(); }
