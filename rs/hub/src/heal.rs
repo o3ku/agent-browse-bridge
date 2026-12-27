@@ -37,12 +37,18 @@ pub fn is_unknown_method(msg: &str) -> bool { msg.contains("unknown_method") }
 
 pub const ERROR_PAGE_RELOAD_EVERY: Duration = Duration::from_secs(30);
 pub const FREEZE_RELOAD_EVERY: Duration = Duration::from_secs(60);
+/// muse: the gateway stayed down through a verified-failed debugger recovery and a sustained "error" state
+/// (2026-12-28): one controlled document reload per window, however long the outage lasts — a network
+/// outage must not turn into a reload every other minute.
+pub const EXHAUSTED_RELOAD_EVERY: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub struct HealState {
     last_error_page_reload: Mutex<Option<Instant>>,
-    error_page_busy: Mutex<bool>,
+    error_page_busy: Arc<Mutex<bool>>,
     last_freeze_reload: Mutex<Option<Instant>>,
+    last_exhausted_reload: Mutex<Option<Instant>>,
+    exhausted_reload_busy: Arc<Mutex<bool>>,
 }
 
 impl HealState {
@@ -58,7 +64,7 @@ impl HealState {
         if *busy { return None; }
         if !claim(&self.last_error_page_reload, ERROR_PAGE_RELOAD_EVERY) { return None; }
         *busy = true;
-        Some(ErrorPageGuard { state: self.clone() })
+        Some(ErrorPageGuard { busy: self.error_page_busy.clone() })
     }
 
     /// Background single-flight heal for poll/heartbeat callers: reload + document wait in a spawned task
@@ -96,13 +102,23 @@ impl HealState {
     /// True when this caller may perform the freeze reload (one per window per site).
     pub fn claim_freeze_reload(&self) -> bool { claim(&self.last_freeze_reload, FREEZE_RELOAD_EVERY) }
 
+    /// Claim the muse gateway-exhausted reload (one per EXHAUSTED_RELOAD_EVERY, one at a time; the guard
+    /// clears `busy` on drop so a cancelled caller never wedges the site).
+    pub fn begin_exhausted_reload(self: &Arc<Self>) -> Option<ErrorPageGuard> {
+        let mut busy = self.exhausted_reload_busy.lock();
+        if *busy { return None; }
+        if !claim(&self.last_exhausted_reload, EXHAUSTED_RELOAD_EVERY) { return None; }
+        *busy = true;
+        Some(ErrorPageGuard { busy: self.exhausted_reload_busy.clone() })
+    }
+
     /// A reload was attempted recently: the message says so instead of retrying.
     pub fn error_page_reload_recent(&self) -> bool {
         self.last_error_page_reload.lock().is_some_and(|t| t.elapsed() < ERROR_PAGE_RELOAD_EVERY)
     }
 }
 /// Clears `error_page_busy` when dropped (see `HealState::begin_error_page_reload`).
-pub struct ErrorPageGuard { state: Arc<HealState> }
+pub struct ErrorPageGuard { busy: Arc<Mutex<bool>> }
 
 /// Runs a cleanup closure when dropped (even on cancellation). Used for the adapters' `recovery_running`
 /// flag: a recovery awaited inside a poll future that the hub drops at its 4 s cap must not leave the
@@ -118,7 +134,7 @@ impl Drop for OnDrop {
 }
 
 impl Drop for ErrorPageGuard {
-    fn drop(&mut self) { *self.state.error_page_busy.lock() = false; }
+    fn drop(&mut self) { *self.busy.lock() = false; }
 }
 
 fn claim(slot: &Mutex<Option<Instant>>, every: Duration) -> bool {

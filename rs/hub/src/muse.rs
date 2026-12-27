@@ -82,6 +82,11 @@ struct MuseHealth {
     last_reconnect_attach: Option<std::time::Instant>,
     last_activity: Option<Value>,
     last_probe: Option<Value>,
+    /// First disconnected heartbeat (any state) of the current outage; a healthy ping clears it. Sustained
+    /// long enough with a verified-failed recovery, the gateway has given up: one controlled reload.
+    unhealthy_since: Option<std::time::Instant>,
+    /// tab.active as the last recovery saw it: a page the user is looking at is never reloaded in the background.
+    last_tab_active: Option<bool>,
 }
 
 const EVAL_TIMEOUT_RECOVERY_THRESHOLD: u64 = 3;
@@ -100,6 +105,11 @@ pub const KEEP_PERMANENT_MS: u64 = 2_147_483_647;
 const MUSE_KEEP_ATTACHED_MS: u64 = KEEP_PERMANENT_MS;
 /// Poll ops that fail fast this many times in a row open the breaker (same backoff curve as timeouts).
 const FAST_FAIL_BREAKER_STREAK: u64 = 3;
+/// muse gateway disconnected this long (connecting or error) while a debugger recovery has already been
+/// verified failed, in state "error" (not still "connecting"): the page's client has given up and the
+/// debugger is attached anyway (permanent keep), so one controlled document reload is the only thing left.
+/// 120 s keeps the 2026-12-27 21:33 episode (healthy again 60 s after the failed recovery) untouched.
+const GATEWAY_EXHAUSTED_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
@@ -544,6 +554,7 @@ impl MuseAdapter {
         h.timeout_streak = 0;
         h.fast_fail_streak = 0;
         update_disconnected_beats(op, v, &mut h.disconnected_beats);
+        if op == "ping" && muse_ping_connected(v) { h.unhealthy_since = None; }
         h.last_success = Some(std::time::Instant::now());
         if ping_success_clears_breaker(op, v) { h.breaker_until = None; }
         if op == "activity" { h.last_activity = Some(v.clone()); }
@@ -881,10 +892,32 @@ impl SiteAdapter for MuseAdapter {
             // itself: 2026-12-26 00:07, ten minutes after a page reload every op still answered "Too many
             // requests queued before Noise connected". One conventional reload per window, like
             // runtime-never-created; the next heartbeat re-checks.
-            let beats = { let mut h = self.health.lock(); h.disconnected_beats = h.disconnected_beats.saturating_add(1); h.disconnected_beats };
+            let now = std::time::Instant::now();
+            let (beats, unhealthy_for, failure_verified, tab_active) = {
+                let mut h = self.health.lock();
+                h.disconnected_beats = h.disconnected_beats.saturating_add(1);
+                let since = *h.unhealthy_since.get_or_insert(now);
+                (h.disconnected_beats, now.duration_since(since), h.last_debugger_recovery_failure.is_some(), h.last_tab_active)
+            };
             if state != "connecting" {
                 (self.ctx.log)(format!("{}: muse gateway connectionState={}，debugger 恢复（后台）", self.ctx.site, state));
                 self.spawn_debugger_recovery("runtime_never_created_after_reload", beats, "heartbeat");
+            }
+            // Gateway given up (permanent keep: the debugger is attached, a recovery cannot do more): one
+            // controlled background reload — only on a page nobody is looking at, after a verified-failed
+            // recovery, sustained error, and at most once per EXHAUSTED_RELOAD_EVERY.
+            if exhaustion_reload_allowed(&state, unhealthy_for, failure_verified, tab_active) {
+                if let Some(_guard) = self.heal.begin_exhausted_reload() {
+                    (self.ctx.log)(format!("op=page_reload site={} muse_op=heartbeat reason=gateway_exhausted result=start unhealthy_ms={}", self.ctx.site, unhealthy_for.as_millis()));
+                    let b = self.ctx.browse.clone(); let tab = self.ctx.tab_id.clone(); let site = self.ctx.site.clone(); let log = self.ctx.log.clone();
+                    let guard = _guard;
+                    tokio::spawn(async move {
+                        let _g = guard;
+                        if let Err(re) = b.reload(&tab).await { log(format!("op=page_reload site={site} muse_op=heartbeat reason=gateway_exhausted result=failed err={re}")); }
+                        else { log(format!("op=page_reload site={site} muse_op=heartbeat reason=gateway_exhausted result=ok")); }
+                    });
+                    self.health.lock().unhealthy_since = None;
+                }
             }
             bail!("muse gateway disconnected (connectionState={state})");
         }
@@ -1498,6 +1531,13 @@ fn recovery_verdict_allows_reload(recovery: &Value) -> bool {
     recovery["recovered"].as_bool() != Some(true) && !matches!(recovery["stage"].as_str(), Some("settle" | "cooldown"))
 }
 
+/// Controlled reload after a gateway outage: the page's client reports "error" (has given up, not still
+/// retrying), the outage has lasted GATEWAY_EXHAUSTED_AFTER, a debugger recovery already failed its
+/// verified settle, and the user is not looking at the tab (None = unknown -> no reload).
+fn exhaustion_reload_allowed(state: &str, unhealthy_for: std::time::Duration, failure_verified: bool, tab_active: Option<bool>) -> bool {
+    state == "error" && unhealthy_for >= GATEWAY_EXHAUSTED_AFTER && failure_verified && tab_active == Some(false)
+}
+
 fn recovery_failure_backoff_active(last_failure: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     last_failure.is_some_and(|t| now.duration_since(t) < RECOVERY_FAILURE_BACKOFF)
 }
@@ -1642,6 +1682,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
     {
         let mut h = health.lock();
         h.recovery_running = false;
+        h.last_tab_active = v["tab"]["active"].as_bool();
         if recovered {
             h.timeout_streak = 0;
             h.last_debugger_recovery_failure = None;
@@ -1796,6 +1837,26 @@ mod tests {
         assert!(!recovery_failure_backoff_active(None, now));
         assert!(recovery_failure_backoff_active(Some(now - std::time::Duration::from_secs(299)), now));
         assert!(!recovery_failure_backoff_active(Some(now - std::time::Duration::from_secs(300)), now));
+
+    }
+
+    #[test]
+    fn exhausted_gateway_reload_is_gated() {
+        let s = |secs: u64| std::time::Duration::from_secs(secs);
+        // Needs: error (not connecting), sustained >= 120 s, a verified-failed recovery, tab not active.
+        assert!(exhaustion_reload_allowed("error", s(120), true, Some(false)));
+        assert!(exhaustion_reload_allowed("error", s(600), true, Some(false)));
+        assert!(!exhaustion_reload_allowed("connecting", s(600), true, Some(false)), "still retrying: never reload under the client");
+        assert!(!exhaustion_reload_allowed("error", s(119), true, Some(false)), "21:33-style episode healthy at 60 s stays untouched");
+        assert!(!exhaustion_reload_allowed("error", s(600), false, Some(false)), "no verified failure yet: the recovery ladder goes first");
+        assert!(!exhaustion_reload_allowed("error", s(600), true, Some(true)), "the user is looking at the page");
+        assert!(!exhaustion_reload_allowed("error", s(600), true, None), "unknown tab state: fail closed");
+        // Independent rate limit: one per EXHAUSTED_RELOAD_EVERY, guard clears busy on drop.
+        let heal = std::sync::Arc::new(crate::heal::HealState::new());
+        let g = heal.begin_exhausted_reload().expect("first claim");
+        assert!(heal.begin_exhausted_reload().is_none(), "busy while the first reload runs");
+        drop(g);
+        assert!(heal.begin_exhausted_reload().is_none(), "inside the window after the first");
     }
 
     #[test]
