@@ -382,6 +382,10 @@
   const IDEMPOTENT = /^(sessions\.list|sessions\.get|chat\.history)$/;
   const callOnce = async (name, params, timeoutMs) => {
     const snap = await waitSnapshot();
+    // A snapshot that is already in "error" has given up (2026-12-28): the request would only queue until the timeout.
+    if (str(snap.connectionState) === 'error') {
+      throw new Error(`muse api: ${name} failed fast (connectionState=error isConnected=${String(snap.isConnected)}; gateway gave up, hub reload required)`);
+    }
     tapEvents(snap);
     // expectedGatewayTargetKey: the page passes it; mirror when known.
     const opts = {};
