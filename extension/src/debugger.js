@@ -10,6 +10,27 @@
 // The outline format and click-point logic are ported from the removed CDP
 // driver's ax_outline()/click_backend() (rs/hub/src/cdp.rs before v0.3.65),
 // so the hub adapters' ref_of regexes keep working unchanged.
+//
+// Navigation race (P0-6): a claim check only proves the tab was on-site at
+// that instant; the tab can navigate off-site between a probe and the
+// irreversible CDP action that follows it (mousePressed / insertText /
+// setFileInputFiles), and the attach would happily act on the foreign
+// page. Defence in depth, all keyed by tabId + navigation generation:
+//   1. noteNavigation() runs synchronously in the navigation event
+//      handler (onBeforeNavigate / tabs.onUpdated url / onCommitted):
+//      every document navigation bumps the tab's generation and clears
+//      refs; an off-site navigation additionally marks the session dead,
+//      rejects its pending CDP sends and starts the detach in the same
+//      tick — no awaited claim cleanup is on the critical path.
+//   2. Each primitive captures the generation when it starts and
+//      re-validates (session still current + generation unchanged + tab
+//      URL still the target site, via assertNavCurrent) immediately
+//      before its irreversible action and before snapshot returns.
+// In-site document navigation keeps the attach (protocol §6, recovery
+// reload and keepAttached depend on it) and rebinds the session to the
+// new generation; only the in-flight operation aborts. Same-document
+// (pushState) navigation bumps nothing: it cannot leave the origin and
+// backendDOMNodeIds stay valid.
 
 import { ExtError, siteForUrl } from './protocol.js';
 
@@ -60,6 +81,9 @@ export class DebuggerSessions {
     this.idleDetachMs = DEFAULT_IDLE_DETACH_MS;
     this.runtimeRecoveries = new Map(); // site -> {promise, startedAt}
     this.sessions = new Map(); // site -> session (attached or attaching)
+    // tabId -> {gen, url, at}: document-navigation generation (P0-6, see
+    // noteNavigation). Entries are pruned when the tab is removed.
+    this.navGenerations = new Map();
     this.detaching = new Map(); // tabId -> Set of in-flight self-initiated detaches
     this.attachingTabs = new Map(); // tabId -> Set of in-flight attach promises
     // tabId -> queue of expected onDetach echoes from our own detach
@@ -304,7 +328,14 @@ export class DebuggerSessions {
             throw e;
           }
           if (this.sessions.get(site) === existing && existing.attached
-            && !existing.closing && !existing.dead) return existing;
+            && !existing.closing && !existing.dead) {
+            // Rebind to the current generation: an in-site navigation
+            // while idle already cleared refs and updated this in
+            // noteNavigation; a missed report is caught by the URL
+            // recheck above, so adopting the current gen is safe here.
+            existing.navGeneration = this.navGeneration(tabId);
+            return existing;
+          }
           continue;
         }
         if (!existing.attached && !existing.closing && !existing.dead) {
@@ -341,6 +372,10 @@ export class DebuggerSessions {
     const session = {
       site,
       tabId,
+      // Navigation generation this session is bound to (P0-6): bumped by
+      // noteNavigation on document navigation; off-site kills the
+      // session instead of rebinding it.
+      navGeneration: this.navGeneration(tabId),
       attached: false,
       attaching: null,
       closing: false, // detachSession requested while attaching
@@ -809,6 +844,142 @@ export class DebuggerSessions {
     }
   }
 
+  // ---- navigation generation (P0-6) ----
+
+  navGeneration(tabId) {
+    return this.navGenerations.get(tabId)?.gen || 0;
+  }
+
+  // Synchronous navigation bookkeeping, called from the background glue
+  // (via TabManager) in the event handler itself — before any await, so
+  // an operation that resumes after this tick always sees the bump.
+  // phase: 'before' (webNavigation.onBeforeNavigate, earliest, target URL
+  // known before the document is replaced), 'updated' (tabs.onUpdated
+  // url change) or 'committed' (webNavigation.onCommitted, final URL
+  // after redirects). 'before' and 'committed' always bump: an operation
+  // that captured the generation between them is mid-navigation and must
+  // abort at its irreversible step. 'updated' is the redundant middle
+  // report of a navigation already counted (or about to commit), so a
+  // same-URL 'updated' within 1 s of the last bump does not bump again —
+  // otherwise a late onUpdated landing after onCommitted would abort
+  // operations that legitimately started on the settled document. A
+  // same-URL reload still bumps via its 'before'/'committed' reports.
+  // Same-document (pushState) navigation bumps nothing (see header).
+  //
+  // Off-site: the session is invalidated in this same tick (dead flag,
+  // refs cleared, pending CDP sends rejected, detach started) rather
+  // than waiting for the async claim cleanup in TabManager.dropClaim,
+  // which is what left the probe->press window open. The attach event
+  // keeps the existing 'release' reason dropClaim used for off-site
+  // navigation, so the hub protocol does not change.
+  // Returns {generation, bumped}.
+  noteNavigation(tabId, url, { sameDocument = false, phase = 'updated' } = {}) {
+    if (sameDocument) return { generation: this.navGeneration(tabId), bumped: false };
+    const prev = this.navGenerations.get(tabId);
+    const now = this.now();
+    const redundantUpdate = phase === 'updated' && prev
+      && prev.url === url && now - prev.at < 1_000;
+    let entry = prev;
+    if (!redundantUpdate) {
+      entry = { gen: (prev?.gen || 0) + 1, url, at: now };
+      this.navGenerations.set(tabId, entry);
+    }
+    for (const session of [...this.sessions.values()]) {
+      if (session.tabId !== tabId) continue;
+      if (siteForUrl(url) !== session.site) {
+        this.killSessionForNavigation(session);
+      } else if (!redundantUpdate) {
+        // In-site: attach survives (§6 / recovery reload / keepAttached),
+        // refs die with the old document, session rebinds to the new gen.
+        session.refs.clear();
+        session.navGeneration = entry.gen;
+      }
+    }
+    return { generation: entry.gen, bumped: !redundantUpdate };
+  }
+
+  // Mark a session unusable *now* and start its detach. detachSession's
+  // synchronous prologue (closing=true, map removal and detach IPC when
+  // not still attaching) runs before this returns; the dead flag and
+  // pending-send rejection cover the still-attaching case, whose
+  // completion validation then self-detaches instead of resurrecting.
+  killSessionForNavigation(session) {
+    session.refs.clear();
+    session.dead = true;
+    session.deadReason = 'navigated_off_site';
+    this.rejectPendingSends(session, 'navigated_off_site');
+    this.clearIdle(session);
+    this.detachSession(session, 'release').catch(() => {});
+  }
+
+  // Tab closed: same synchronous invalidation, and the generation entry
+  // goes with the tab (a recycled tabId must not inherit it).
+  onTabRemoved(tabId) {
+    for (const session of [...this.sessions.values()]) {
+      if (session.tabId !== tabId) continue;
+      session.refs.clear();
+      session.dead = true;
+      session.deadReason = 'tab_gone';
+      this.rejectPendingSends(session, 'tab_gone');
+      this.clearIdle(session);
+      // Detach/event stay with TabManager.dropClaim ('tab_gone' reason);
+      // only the invalidation has to be synchronous here.
+    }
+    this.navGenerations.delete(tabId);
+  }
+
+  navAbortError(session, what) {
+    return new ExtError('tab_gone',
+      `claimed tab for ${session.site} navigated during ${what}; aborted before acting on the new page`);
+  }
+
+  // Re-validate immediately before an irreversible action (or before
+  // returning a snapshot): the session must still be the current one for
+  // its site, the tab's navigation generation must not have moved since
+  // the operation captured it, and the tab URL must still belong to the
+  // site. The URL read is the only await; the generation/session checks
+  // run again synchronously after it, and callers dispatch their CDP
+  // action with no further await in between, so no navigation event can
+  // interleave between the final check and the dispatch being initiated.
+  // An off-site URL found here (navigation event missed or not yet
+  // delivered) kills the session on the spot, same as noteNavigation.
+  async assertNavCurrent(session, generation, what) {
+    const checkSync = () => {
+      if (this.sessions.get(session.site) !== session || !session.attached
+        || session.closing || session.dead) {
+        throw this.navAbortError(session, what);
+      }
+      if (this.navGeneration(session.tabId) !== generation) {
+        throw this.navAbortError(session, what);
+      }
+    };
+    checkSync();
+    if (typeof this.adapter.getTab === 'function') {
+      const tab = await this.adapter.getTab(session.tabId).catch(() => null);
+      if (!tab || siteForUrl(tab.url) !== session.site) {
+        if (tab) this.noteNavigation(session.tabId, tab.url, { phase: 'updated' });
+        throw this.navAbortError(session, what);
+      }
+    }
+    checkSync();
+  }
+
+  // assertNavCurrent without a debugger session (cross-machine upload
+  // commit acts through page eval, not CDP): generation + URL only.
+  async assertTabNavCurrent(site, tabId, generation, what) {
+    const abort = () => new ExtError('tab_gone',
+      `claimed tab for ${site} navigated during ${what}; aborted before acting on the new page`);
+    if (this.navGeneration(tabId) !== generation) throw abort();
+    if (typeof this.adapter.getTab === 'function') {
+      const tab = await this.adapter.getTab(tabId).catch(() => null);
+      if (!tab || siteForUrl(tab.url) !== site) {
+        if (tab) this.noteNavigation(tabId, tab.url, { phase: 'updated' });
+        throw abort();
+      }
+    }
+    if (this.navGeneration(tabId) !== generation) throw abort();
+  }
+
   // ---- target resolution (explicit ref | selector, protocol §4) ----
 
   // Ref lookup happens before any attach: a ref from a detached session is
@@ -922,6 +1093,12 @@ export class DebuggerSessions {
     const request = this.beginRequest(site);
     try {
       const session = await this.ensureAttached(site, tabId);
+      // Capture after attach: navigation during attach either killed the
+      // session (off-site) or settled on a document this snapshot then
+      // reads consistently. Navigation after this point aborts below
+      // instead of returning the new page's outline / installing refs
+      // that point into it.
+      const generation = this.navGeneration(tabId);
       const withinBackend = within ? await this.selectorBackend(session, within) : null;
       let tree;
       try {
@@ -929,6 +1106,7 @@ export class DebuggerSessions {
       } catch (e) {
         throw classifyDebuggerFailure(e);
       }
+      await this.assertNavCurrent(session, generation, 'snapshot');
       const { outline, refs } = axOutline(tree?.nodes || [], maxItems, withinBackend);
       if (within && !outline) {
         // The selector matched a DOM node that is not in the AX tree
@@ -949,14 +1127,17 @@ export class DebuggerSessions {
     const target = this.targetOf(params);
     const request = this.beginRequest(site);
     try {
+      // Captured before target resolution: a ref/backend resolved against
+      // one document must not be pressed into the next one.
+      const generation = this.navGeneration(tabId);
       const { session, backend } = await this.resolveTarget(site, tabId, target);
-      return await this.clickBackend(session, backend, target);
+      return await this.clickBackend(session, backend, target, generation);
     } finally {
       this.endRequest(request);
     }
   }
 
-  async clickBackend(session, backend, target) {
+  async clickBackend(session, backend, target, generation) {
     // getBoxModel returns viewport coordinates: an off-screen row yields
     // out-of-viewport points and dispatchMouseEvent clicks empty space
     // while still reporting ok. Scroll first, then verify (old cdp.rs).
@@ -969,7 +1150,7 @@ export class DebuggerSessions {
         throw new ExtError('not_actionable', 'element is hidden (no box model)');
       }
       if (/no node with given id/i.test(e?.message || '')) throw nodeGoneError(target);
-      return this.domClick(session, backend); // CDP failure: DOM fallback
+      return this.domClick(session, backend, generation); // CDP failure: DOM fallback
     }
     const quad = model?.model?.content;
     if (!Array.isArray(quad) || quad.length !== 8) {
@@ -987,7 +1168,7 @@ export class DebuggerSessions {
     try {
       viewport = await this.viewportSize(session);
     } catch {
-      return this.domClick(session, backend);
+      return this.domClick(session, backend, generation);
     }
     if (!clickPointOnScreen(x, y, viewport.w, viewport.h)) {
       throw new ExtError('not_actionable', `element is hidden (click point ${Math.round(x)},${Math.round(y)} outside viewport ${viewport.w}x${viewport.h})`);
@@ -997,7 +1178,7 @@ export class DebuggerSessions {
     try {
       probe = await this.callOnNode(session, backend, CLICK_PROBE, [x, y]);
     } catch {
-      return this.domClick(session, backend);
+      return this.domClick(session, backend, generation);
     }
     if (probe === 'hidden') throw new ExtError('not_actionable', 'element is hidden (not visible)');
     if (probe === 'disabled') throw new ExtError('not_actionable', 'element is covered by its disabled state');
@@ -1006,15 +1187,21 @@ export class DebuggerSessions {
     // Trusted click. DOM fallback only if no press was attempted: a
     // mousePressed dispatch that reports failure may still have pressed
     // (the error can surface after the event landed), so falling back
-    // then could double-click. Mark the attempt before dispatching.
-    let pressAttempted = false;
+    // then could double-click.
     try {
       await this.send(session, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
-      pressAttempted = true;
+    } catch {
+      return this.domClick(session, backend, generation);
+    }
+    // Irreversible step: re-validate generation + site URL after the
+    // probe/move awaits, with no await between this check and the
+    // mousePressed dispatch below (P0-6). A navigation abort here must
+    // not fall back to a DOM click on the new page.
+    await this.assertNavCurrent(session, generation, 'click');
+    try {
       await this.send(session, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
       await this.send(session, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
     } catch (e) {
-      if (!pressAttempted) return this.domClick(session, backend);
       throw classifyDebuggerFailure(e);
     }
     return {}; // via is only present for the DOM fallback (protocol §4)
@@ -1024,7 +1211,12 @@ export class DebuggerSessions {
   // fires on hidden elements (and the fallback paths above reach here
   // precisely when the trusted probe could not run). Covered is fine —
   // bypassing coverage is the fallback's point — hidden/disabled is not.
-  async domClick(session, backend) {
+  // The fallback click is just as irreversible as mousePressed, so it
+  // gets the same navigation re-validation first (P0-6) — several
+  // fallback paths are reached precisely because navigation rejected
+  // the pending probe send.
+  async domClick(session, backend, generation) {
+    await this.assertNavCurrent(session, generation, 'click');
     let result;
     try {
       result = await this.callOnNode(session, backend, DOM_CLICK);
@@ -1061,6 +1253,7 @@ export class DebuggerSessions {
     const target = this.targetOf(params, { required: false });
     const request = this.beginRequest(site);
     try {
+      const generation = this.navGeneration(tabId);
       let session;
       if (target.ref || (target.selector && target.selector !== 'body')) {
         let resolved = null;
@@ -1084,6 +1277,9 @@ export class DebuggerSessions {
         // No target, or selector "body": never focus (protocol §4).
         session = await this.ensureAttached(site, tabId);
       }
+      // keyDown (Enter above all) is irreversible on whatever page now
+      // holds focus: same navigation re-validation as click (P0-6).
+      await this.assertNavCurrent(session, generation, 'press');
       await this.dispatchKey(session, spec);
       return {};
     } finally {
@@ -1121,6 +1317,7 @@ export class DebuggerSessions {
     }
     const request = this.beginRequest(site);
     try {
+      const generation = this.navGeneration(tabId);
       const { session, backend } = await this.resolveTarget(site, tabId, target);
       let probe;
       try {
@@ -1147,6 +1344,10 @@ export class DebuggerSessions {
         throw new ExtError('not_actionable', 'target is hidden (could not focus)');
       }
       if (force) {
+        // selectAll + Backspace deletes existing content: irreversible,
+        // so it gets the navigation re-validation too (P0-6), not just
+        // the insertText below.
+        await this.assertNavCurrent(session, generation, 'fill');
         // force replaces existing content (relay/old-driver semantics):
         // select all + Backspace before inserting, or a retry after a
         // failed fill would send old text + new text together.
@@ -1156,8 +1357,12 @@ export class DebuggerSessions {
         } catch (e) {
           throw classifyDebuggerFailure(e);
         }
+        await this.assertNavCurrent(session, generation, 'fill');
         await this.dispatchKey(session, keySpec('Backspace'));
       }
+      // Irreversible step: text goes into whatever holds focus now, so
+      // re-validate after the probe/focus awaits (P0-6).
+      await this.assertNavCurrent(session, generation, 'fill');
       try {
         // Multi-line values go in verbatim (protocol §4).
         await this.send(session, 'Input.insertText', { text: value });
@@ -1165,6 +1370,7 @@ export class DebuggerSessions {
         throw classifyDebuggerFailure(e);
       }
       if (submit) {
+        await this.assertNavCurrent(session, generation, 'fill');
         // Enter on the focused element: keyDown carries text "\r" (§4).
         await this.dispatchKey(session, keySpec('Enter'));
       }
@@ -1188,12 +1394,15 @@ export class DebuggerSessions {
     }
     const request = this.beginRequest(site);
     try {
+      const generation = this.navGeneration(tabId);
       const session = await this.ensureAttached(site, tabId);
       let nodeId = await this.querySelector(session, selector);
       if (!nodeId) {
         // hark creates its file input on demand: click the attach button
         // (MAIN world eval, no extra attach) and look again, mirroring
-        // the old CDP driver. Hub callers never pre-click.
+        // the old CDP driver. Hub callers never pre-click. The button
+        // click itself must not land on a page navigated to mid-upload.
+        await this.assertNavCurrent(session, generation, 'upload');
         await this.adapter.executeScript(tabId, ATTACH_BUTTON_CLICK).catch((e) => {
           this.log(`upload 点附件按钮失败：${e.message}`);
         });
@@ -1201,6 +1410,10 @@ export class DebuggerSessions {
         nodeId = await this.querySelector(session, selector);
       }
       if (!nodeId) throw new ExtError('invalid_params', `selector not found: ${selector}`);
+      // Irreversible step (and the widest window: selector resolution
+      // plus the 800 ms attach-button wait above): re-validate
+      // generation + site URL before handing local paths to the page.
+      await this.assertNavCurrent(session, generation, 'upload');
       try {
         // The browser process reads the local paths directly; file content
         // never crosses the extension or the WebSocket (protocol §4).
@@ -1368,9 +1581,15 @@ export class DebuggerSessions {
     }
     const request = this.beginRequest(site);
     try {
+      // Generation captured at commit start (begin/chunk legitimately
+      // span time; the assembly itself dies with its document). Assign
+      // is the irreversible step, guarded like setFileInputFiles.
+      const generation = this.navGeneration(tabId);
       // Same on-demand input handling as upload(): hark creates its file
       // input only after the attach button is clicked.
-      const assign = () => this.pageEval(tabId,
+      const assign = async () => {
+        await this.assertTabNavCurrent(site, tabId, generation, 'upload_commit');
+        return this.pageEval(tabId,
         `(() => { const u = window.__abUpload && window.__abUpload[${JSON.stringify(params.uploadId)}];`
         + `if (!u) return 'lost';`
         + `const input = document.querySelector(${JSON.stringify(st.selector)});`
@@ -1382,8 +1601,10 @@ export class DebuggerSessions {
         + `input.dispatchEvent(new Event('change', { bubbles: true }));`
         + `delete window.__abUpload[${JSON.stringify(params.uploadId)}];`
         + `return 'ok'; })()`);
+      };
       let r = await assign();
       if (r === 'no-input') {
+        await this.assertTabNavCurrent(site, tabId, generation, 'upload_commit');
         await this.adapter.executeScript(tabId, ATTACH_BUTTON_CLICK).catch((e) => {
           this.log(`upload 点附件按钮失败：${e.message}`);
         });

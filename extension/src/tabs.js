@@ -657,7 +657,7 @@ export class TabManager {
   // may report the URL before commit, and injecting then would land in
   // the dying document.
   async onDocumentCommitted(tabId, url) {
-    await this.onTabNavigated(tabId, url);
+    await this.onTabNavigated(tabId, url, { phase: 'committed' });
     await this.loadState();
     for (const [site, id] of this.claims) {
       if (id === tabId && siteForUrl(url) === site) {
@@ -708,11 +708,12 @@ export class TabManager {
     // Clear claim and mark before detaching/stopping: a queued observer
     // inject re-checking the claim then cannot install into this tab,
     // prune cannot close the page mid-release (no mark), and the
-    // removeTab-triggered onTabRemoved cannot double-emit.
-    if (this.claims.get(site) === tabId) {
-      this.claims.delete(site);
-      await this.saveClaims();
-    }
+    // removeTab-triggered onTabRemoved cannot double-emit. The claim may
+    // already be gone from the map (synchronously invalidated by a
+    // navigation event, P0-6); persist either way so storage cannot
+    // resurrect it on the next SW start.
+    if (this.claims.get(site) === tabId) this.claims.delete(site);
+    await this.saveClaims();
     await this.unmark(tabId);
     // Ending a claim ends its debugger session too (refs die with it, §6),
     // and stops the page observer unless the tab itself is closing (§5).
@@ -772,6 +773,10 @@ export class TabManager {
   // Called by the adapter glue for tab lifecycle changes. Returns nothing;
   // claim-tab close/navigation also emits the `tab` event (§5).
   async onTabRemoved(tabId) {
+    // Synchronous debugger invalidation first (P0-6): an in-flight
+    // primitive must see the session dead before its next await resumes,
+    // not after the async claim cleanup below.
+    this.debugger.onTabRemoved(tabId);
     // Not awaited: the forget queues behind any in-flight inject, which
     // may be waiting on document_idle; claim cleanup must not wait on it.
     this.observerInBackground(this.forgetObserver(tabId));
@@ -811,7 +816,70 @@ export class TabManager {
     } catch { /* tab gone mid-activation */ }
   }
 
-  async onTabNavigated(tabId, url, { sameDocument = false } = {}) {
+  // Synchronous claim invalidation for an off-site document navigation
+  // (P0-6): drop the claim from the in-memory map in the event handler
+  // tick, so a primitive resuming after this point cannot pass a claim
+  // check against it. Persistence, unmarking, observer stop and the
+  // `tab closed` event stay with the async dropClaim cleanup. Returns
+  // the site whose claim was dropped, or null (not a claim tab, still
+  // on-site, or claims not loaded yet after an SW restart — the async
+  // path rechecks after loadState in that case).
+  invalidateClaimSync(tabId, url) {
+    for (const [site, id] of this.claims) {
+      if (id === tabId && siteForUrl(url) !== site) {
+        this.claims.delete(site);
+        return site;
+      }
+    }
+    return null;
+  }
+
+  // Async half of an off-site navigation whose claim/session were
+  // already invalidated synchronously: report it, clear the recovery
+  // cooldown, and run the regular claim cleanup exactly once.
+  async finishOffSiteNavigation(site, tabId, url) {
+    this.sendEvent('tab', { site, tabId, change: 'navigated', url });
+    this.debugger.resetRecoveryCooldown(site);
+    await this.dropClaim(site, tabId);
+    this.scheduleTabs();
+  }
+
+  // webNavigation.onBeforeNavigate (background glue, frame 0): the
+  // earliest navigation signal, target URL known before the document is
+  // replaced. Generation bump + session kill + claim invalidation all
+  // happen synchronously in this tick (P0-6); only the claim cleanup is
+  // async. A navigation that is then canceled (user stops it, server
+  // error) still drops the claim/session — fail-closed, the hub
+  // re-claims from the tabs event and the next primitive re-attaches.
+  async onBeforeNavigate(tabId, url) {
+    this.debugger.noteNavigation(tabId, url, { phase: 'before' });
+    const droppedSite = this.invalidateClaimSync(tabId, url);
+    if (droppedSite) {
+      await this.finishOffSiteNavigation(droppedSite, tabId, url);
+      return;
+    }
+    // Claim may only exist in storage (SW just restarted on this very
+    // event): recheck once loaded. In-site navigations need nothing
+    // here — onUpdated/onCommitted report them as before.
+    await this.loadState();
+    const lateSite = this.invalidateClaimSync(tabId, url);
+    if (lateSite) await this.finishOffSiteNavigation(lateSite, tabId, url);
+  }
+
+  async onTabNavigated(tabId, url, { sameDocument = false, phase = 'updated' } = {}) {
+    // Synchronous prologue (P0-6), before dedupe and before any await:
+    // bump the navigation generation, clear refs / kill an off-site
+    // session, and drop an off-site claim from the map. Dedupe below
+    // only merges the hub `tab` event, never this invalidation — a
+    // same-document (pushState) report may have landed first and kept
+    // refs, and the document navigation deduped against it still
+    // replaced the document those refs pointed into (noteNavigation
+    // bumps for it because the pushState report recorded no entry).
+    // Same-document navigation itself bumps nothing: backendDOMNodeIds
+    // stay valid, and muse/hark switch threads that way constantly —
+    // invalidating there would stale_ref legitimate snap->click flows.
+    this.debugger.noteNavigation(tabId, url, { sameDocument, phase });
+    const droppedSite = sameDocument ? null : this.invalidateClaimSync(tabId, url);
     // tabs.onUpdated and webNavigation.onCommitted both report the same
     // document navigation; emit one `tab` event for it.
     const now = this.now();
@@ -822,20 +890,17 @@ export class TabManager {
     }
     const recent = this.recentNav.get(tabId);
     if (recent && recent.url === url && now - recent.at < 1000) {
-      // Dedupe the event, never the ref invalidation: a same-document
-      // (pushState) report may have landed first and kept refs, and the
-      // document navigation deduped against it still replaced the
-      // document those refs pointed into.
-      if (!sameDocument) this.debugger.invalidateRefs(tabId);
       this.scheduleTabs();
+      // A deduped report can still be the first to see the claim
+      // off-site (claims loaded between reports): cleanup still runs.
+      if (droppedSite) await this.finishOffSiteNavigation(droppedSite, tabId, url);
       return;
     }
     this.recentNav.set(tabId, { url, at: now });
-    // Refs die on document navigation (§6); same-document (pushState)
-    // navigation keeps backendDOMNodeIds valid, and muse/hark switch
-    // threads that way constantly — invalidating there would stale_ref
-    // legitimate snap->click flows.
-    if (!sameDocument) this.debugger.invalidateRefs(tabId);
+    if (droppedSite) {
+      await this.finishOffSiteNavigation(droppedSite, tabId, url);
+      return;
+    }
     await this.loadState();
     for (const [site, id] of [...this.claims]) {
       if (id === tabId) {
@@ -844,7 +909,9 @@ export class TabManager {
         // boot (see debugger.resetRecoveryCooldown). Same-document (pushState) keeps it.
         if (!sameDocument) this.debugger.resetRecoveryCooldown(site);
         if (siteForUrl(url) !== site) {
-          // Navigated off-site: the claim no longer points at this site.
+          // Navigated off-site, claim only visible after loadState
+          // (SW restart): the claim no longer points at this site.
+          this.claims.delete(site);
           await this.dropClaim(site, tabId);
         } else {
           await this.mark(tabId, site, url);

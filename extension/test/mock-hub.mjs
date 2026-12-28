@@ -278,6 +278,7 @@ class FakeAdapter {
     this.dbgDetachGate = null; // optional promise gating detach IPC
     this.dbgExtraTargets = []; // extra getTargets() entries (reconcile)
     this.dbgErrors = new Map(); // method -> Error (unsupported CDP etc.)
+    this.dbgHooks = new Map(); // method -> fn(params), run inside debuggerSend (mid-operation navigation, P0-6)
     this.evalCalls = []; // [tabId, expression]
     this.selectAllCalls = [];
     this.axNodes = defaultAxNodes();
@@ -392,6 +393,8 @@ class FakeAdapter {
   }
   async debuggerSend(tabId, method, params = {}) {
     this.dbgCalls.push([method, params]);
+    const hook = this.dbgHooks.get(method);
+    if (hook) await hook(params);
     if (this.dbgErrors.has(method)) throw this.dbgErrors.get(method);
     switch (method) {
       case 'DOM.enable':
@@ -1943,6 +1946,192 @@ await test('debugger_busy, external detach, release/navigation/tab-gone reasons'
   await tabs.onTabRemoved(11);
   await flush();
   assert.deepEqual(attachEvents().at(-1), { site: 'muse', attached: false, reason: 'tab_gone' });
+  connection.stop();
+});
+
+await test('P0-6: off-site navigation mid-operation aborts before the irreversible CDP action', async () => {
+  const { adapter, req, attachEvents, tabs, connection } = await makeStage3();
+  // Simulate the browser navigating the claim tab off-site at an exact
+  // point inside an operation: tab URL flips and onBeforeNavigate fires
+  // (its synchronous prologue must invalidate claim + session at once).
+  const navOffSite = () => {
+    adapter.tabs.get(11).url = 'https://example.com/';
+    void tabs.onBeforeNavigate(11, 'https://example.com/');
+  };
+  const onceHook = (method, fn) => adapter.dbgHooks.set(method, (params) => {
+    adapter.dbgHooks.delete(method);
+    fn(params);
+  });
+  const reset = async () => {
+    adapter.tabs.get(11).url = 'https://muse.ai/thread/1';
+    await req('claim', { site: 'muse', tabId: 11 });
+    await req('snapshot', { site: 'muse' });
+  };
+  const presses = () => adapter.dbg('Input.dispatchMouseEvent').filter((p) => p.type === 'mousePressed').length;
+
+  // Click: navigation between probe and mousePressed.
+  await reset();
+  onceHook('Runtime.callFunctionOn', navOffSite); // the click probe
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'tab_gone', 'click aborted after off-site navigation');
+  assert.equal(presses(), 0, 'no mousePressed on the foreign page');
+  assert.deepEqual(adapter.domClicks, [], 'no DOM fallback click either');
+  await flush();
+  assert.ok(!adapter.dbgAttached.has(11), 'session detached after off-site navigation');
+  assert.equal(tabs.claims.get('muse'), undefined, 'claim dropped');
+  assert.deepEqual(attachEvents().at(-1), { site: 'muse', attached: false, reason: 'release' });
+
+  // Click probe itself rejected by the navigation kill: the DOM
+  // fallback path must not click the foreign page.
+  await reset();
+  onceHook('Runtime.callFunctionOn', () => { navOffSite(); throw new Error('probe boom'); });
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'tab_gone', 'DOM fallback aborted after off-site navigation');
+  assert.deepEqual(adapter.domClicks, []);
+  assert.equal(presses(), 0);
+
+  // Fill: navigation between focus and insertText.
+  await reset();
+  const inserts = adapter.dbg('Input.insertText').length;
+  onceHook('DOM.focus', navOffSite);
+  await assert.rejects(req('fill', { site: 'muse', selector: '#composer', value: 'secret' }),
+    (e) => e.code === 'tab_gone', 'fill aborted after off-site navigation');
+  assert.equal(adapter.dbg('Input.insertText').length, inserts, 'no insertText on the foreign page');
+
+  // Upload: navigation between selector resolution and setFileInputFiles.
+  await reset();
+  const fileSets = adapter.dbg('DOM.setFileInputFiles').length;
+  onceHook('DOM.querySelector', navOffSite);
+  await assert.rejects(req('upload', { site: 'muse', files: ['/tmp/a.png'] }),
+    (e) => e.code === 'tab_gone', 'upload aborted after off-site navigation');
+  assert.equal(adapter.dbg('DOM.setFileInputFiles').length, fileSets, 'no files handed to the foreign page');
+
+  // Press: navigation between focus and keyDown.
+  await reset();
+  const keys = adapter.dbg('Input.dispatchKeyEvent').length;
+  onceHook('DOM.focus', navOffSite);
+  await assert.rejects(req('press', { site: 'muse', selector: '#composer', key: 'Enter' }),
+    (e) => e.code === 'tab_gone', 'press aborted after off-site navigation');
+  assert.equal(adapter.dbg('Input.dispatchKeyEvent').length, keys, 'no keyDown on the foreign page');
+
+  // Snapshot: navigation while the AX tree is in flight; the foreign
+  // page's outline must not be returned and no refs installed.
+  adapter.tabs.get(11).url = 'https://muse.ai/thread/1';
+  await req('claim', { site: 'muse', tabId: 11 });
+  let releaseGate;
+  adapter.axGate = new Promise((r) => { releaseGate = r; });
+  const pending = req('snapshot', { site: 'muse' });
+  await flush();
+  navOffSite();
+  releaseGate();
+  adapter.axGate = null;
+  await assert.rejects(pending, (e) => e.code === 'tab_gone',
+    'snapshot aborted after off-site navigation');
+  await flush();
+  assert.ok(!adapter.dbgAttached.has(11));
+
+  // Navigation while the attach IPC itself is in flight: the attach
+  // must not resurrect a session on the foreign page or leak.
+  adapter.tabs.get(11).url = 'https://muse.ai/thread/1';
+  await req('claim', { site: 'muse', tabId: 11 });
+  let releaseAttach;
+  adapter.dbgAttachGate = new Promise((r) => { releaseAttach = r; });
+  const attaching = req('snapshot', { site: 'muse' });
+  await flush();
+  navOffSite();
+  adapter.dbgAttachGate = null;
+  releaseAttach();
+  await assert.rejects(attaching, (e) => e.code === 'tab_gone',
+    'attach aborted after off-site navigation');
+  await flush();
+  assert.ok(!adapter.dbgAttached.has(11), 'no leaked attach on the foreign page');
+  assert.equal(tabs.debugger.sessions.get('muse'), undefined);
+  connection.stop();
+});
+
+await test('P0-6: in-site navigation aborts the operation but keeps attach/claim; same-document and redundant reports do not', async () => {
+  const { adapter, hub, req, tabs, connection } = await makeStage3();
+  const onceHook = (method, fn) => adapter.dbgHooks.set(method, (params) => {
+    adapter.dbgHooks.delete(method);
+    fn(params);
+  });
+  const presses = () => adapter.dbg('Input.dispatchMouseEvent').filter((p) => p.type === 'mousePressed').length;
+
+  // In-site document navigation between probe and press: generation
+  // moved, so the press aborts — but attach and claim survive (§6,
+  // recovery reload / keepAttached depend on this), and a fresh
+  // snapshot+click on the new document works on the same attach.
+  await req('snapshot', { site: 'muse' });
+  const attaches = adapter.dbg('attach').length;
+  onceHook('Runtime.callFunctionOn', () => {
+    adapter.tabs.get(11).url = 'https://muse.ai/thread/2';
+    void tabs.onTabNavigated(11, 'https://muse.ai/thread/2', { phase: 'committed' });
+  });
+  await assert.rejects(req('click', { site: 'muse', ref: 'e3' }),
+    (e) => e.code === 'tab_gone', 'click aborted after in-site navigation');
+  assert.equal(presses(), 0, 'no press into the new document at old coordinates');
+  await flush();
+  assert.ok(adapter.dbgAttached.has(11), 'attach survives in-site navigation');
+  assert.equal(tabs.claims.get('muse'), 11, 'claim survives in-site navigation');
+  await req('snapshot', { site: 'muse' });
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), {});
+  assert.equal(adapter.dbg('attach').length, attaches, 'same attach reused after in-site navigation');
+  assert.equal(presses(), 1);
+
+  // Same-document (pushState) navigation mid-click: generation and refs
+  // stay valid, the click proceeds (muse thread switches).
+  await req('snapshot', { site: 'muse' });
+  onceHook('Runtime.callFunctionOn', () => {
+    adapter.tabs.get(11).url = 'https://muse.ai/thread/3';
+    void tabs.onTabNavigated(11, 'https://muse.ai/thread/3', { sameDocument: true });
+  });
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), {},
+    'pushState navigation does not abort the click');
+  assert.equal(presses(), 2);
+
+  // Redundant tabs.onUpdated report landing after onCommitted for the
+  // same navigation must not bump the generation or stale refs.
+  adapter.tabs.get(11).url = 'https://muse.ai/thread/4';
+  await tabs.onDocumentCommitted(11, 'https://muse.ai/thread/4');
+  await req('snapshot', { site: 'muse' });
+  await tabs.onTabNavigated(11, 'https://muse.ai/thread/4', { phase: 'updated' });
+  assert.deepEqual(await req('click', { site: 'muse', ref: 'e3' }), {},
+    'late onUpdated duplicate does not stale refs');
+
+  // In-site navigation during a snapshot aborts it (generation check on
+  // return) without detaching.
+  let releaseGate;
+  adapter.axGate = new Promise((r) => { releaseGate = r; });
+  const pending = req('snapshot', { site: 'muse' });
+  await flush();
+  adapter.tabs.get(11).url = 'https://muse.ai/thread/5';
+  void tabs.onTabNavigated(11, 'https://muse.ai/thread/5', { phase: 'committed' });
+  releaseGate();
+  adapter.axGate = null;
+  await assert.rejects(pending, (e) => e.code === 'tab_gone',
+    'snapshot aborted after in-site navigation');
+  assert.ok(adapter.dbgAttached.has(11), 'attach survives snapshot abort');
+
+  // onBeforeNavigate invalidates synchronously: claim, session and refs
+  // are gone in the same tick, before the async cleanup resolves, and
+  // the later committed report does not emit a second tab closed.
+  await req('snapshot', { site: 'muse' });
+  const session = tabs.debugger.sessions.get('muse');
+  assert.ok(session.refs.size > 0);
+  const closedBefore = hub.eventsNamed('tab').filter((e) => e.params.change === 'closed').length;
+  adapter.tabs.get(11).url = 'https://example.com/';
+  const cleanup = tabs.onBeforeNavigate(11, 'https://example.com/');
+  assert.equal(tabs.claims.get('muse'), undefined, 'claim invalidated synchronously');
+  assert.equal(tabs.debugger.sessions.get('muse'), undefined, 'session invalidated synchronously');
+  assert.equal(session.dead, true);
+  assert.equal(session.refs.size, 0, 'refs cleared synchronously');
+  await cleanup;
+  await flush();
+  assert.ok(!adapter.dbgAttached.has(11), 'detach completed');
+  await tabs.onDocumentCommitted(11, 'https://example.com/');
+  await flush();
+  const closedAfter = hub.eventsNamed('tab').filter((e) => e.params.change === 'closed').length;
+  assert.equal(closedAfter - closedBefore, 1, 'exactly one tab closed for the off-site navigation');
   connection.stop();
 });
 

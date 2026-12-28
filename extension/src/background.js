@@ -176,12 +176,23 @@ chrome.tabs.onActivated.addListener((info) => { tabs.onTabActivated(info.tabId).
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.status === 'complete') {
     if (changeInfo.url) {
-      tabs.onTabNavigated(tabId, changeInfo.url).catch((e) => log(e.message));
+      tabs.onTabNavigated(tabId, changeInfo.url, { phase: 'updated' }).catch((e) => log(e.message));
     } else {
       tabs.scheduleTabs();
     }
   }
   void tab;
+});
+
+// Earliest navigation signal (P0-6): onBeforeNavigate fires with the
+// target URL before the document is replaced, so the debugger session
+// and claim are invalidated synchronously in that tick instead of after
+// the async claim cleanup that onUpdated/onCommitted used to trigger.
+// Subframe navigations never touch the claim tab's document.
+chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+  if (details.frameId === 0) {
+    tabs.onBeforeNavigate(details.tabId, details.url).catch((e) => log(e.message));
+  }
 });
 
 // SPA navigations (pushState) do not fire tabs.onUpdated with a url; the
