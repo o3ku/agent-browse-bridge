@@ -8,10 +8,10 @@
 //! attachment download/approval decide) error explicitly and their caps
 //! are off, rather than guessing params at a real account.
 use crate::adapter::{AdapterContext, Base, Caps, Lane, NavSync, SiteAdapter};
-use crate::browse::tab_hung;
+use crate::browse::{classify_write_error, is_write_unknown, preserve_write_outcome, tab_hung, WriteError};
 use crate::types::*;
 use crate::adapter::Probe;
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -295,7 +295,7 @@ impl MuseAdapter {
         // A press error cannot prove the key was never dispatched, so it
         // counts as entered/unknown: no retry may re-send the attachments.
         self.ctx.browse.press(&tab, composer, "Enter").await
-            .map_err(|e| ComposerFailure { entered: true, error: anyhow::anyhow!("muse: 按 Enter 失败且无法确认按键是否已发出（{e}）；不要重复发送，先刷新转录确认") })?;
+            .map_err(|e| ComposerFailure { entered: true, error: classify_write_error(e, "muse: 按 Enter 失败且无法确认按键是否已发出；不要重复发送，先刷新转录确认") })?;
         let wanted = text.trim().to_string();
         let t0 = std::time::Instant::now();
         loop {
@@ -307,7 +307,7 @@ impl MuseAdapter {
                 return Ok(Some(m.id.clone()));
             }
             if t0.elapsed() > std::time::Duration::from_secs(15) {
-                return Err(ComposerFailure { entered: true, error: anyhow::anyhow!("muse: 已按 Enter 但 15 s 内转录里没有出现这条用户消息（附件可能仍在上传）；不要重复发送，先刷新转录") });
+                return Err(ComposerFailure { entered: true, error: anyhow::anyhow!(WriteError::unknown("muse: 已按 Enter 但 15 s 内转录里没有出现这条用户消息（附件可能仍在上传）；不要重复发送，先刷新转录")) });
             }
         }
     }
@@ -530,9 +530,9 @@ impl MuseAdapter {
                     return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                 }
                 if recovery["recovered"].as_bool() == Some(true) {
-                    bail!("{e}（页面已恢复，但写操作结果未知，未自动重发；先看转录确认）");
+                    return Err(preserve_write_outcome(&e, format!("{e}（页面已恢复，但写操作结果未知，未自动重发；先看转录确认）")));
                 }
-                bail!("{e}（页面恢复未成功：{}）", recovery_error_text(&recovery));
+                return Err(preserve_write_outcome(&e, format!("{e}（页面恢复未成功：{}）", recovery_error_text(&recovery))));
             }
             if is_poll_op(&op) && lane == Lane::Poll {
                 return Ok(self.stale_poll_value(&op));
@@ -582,7 +582,7 @@ impl MuseAdapter {
                 // Skipped (a boot is already running or just ran): reloading a page that just landed
                 // would only tear down that boot — say what is happening instead.
                 let why = if recovery["skipped"].as_bool() == Some(true) { "页面刚切换，gateway 正在恢复，稍候重试".to_string() } else { recovery_error_text(&recovery) };
-                bail!("{e}（{why}）");
+                return Err(preserve_write_outcome(&e, format!("{e}（{why}）")));
             }
         }
         if runtime_never_created(&msg) && self.claim_runtime_reload() {
@@ -600,8 +600,7 @@ impl MuseAdapter {
                 if recovery["recovered"].as_bool() == Some(true) {
                     return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                 }
-                bail!("{e}（reload 自愈失败：{re}；debugger 恢复未成功：{}）",
-                    recovery_error_text(&recovery));
+                return Err(preserve_write_outcome(&e, format!("{e}（reload 自愈失败：{re}；debugger 恢复未成功：{}）", recovery_error_text(&recovery))));
             }
             match self.api_once_lane(req.clone(), budget_ms.max(15_000), heartbeat).await {
                 Ok(v) => { self.note_success(&op, &v); Ok(v) }
@@ -620,8 +619,7 @@ impl MuseAdapter {
                         if recovery["recovered"].as_bool() == Some(true) {
                             return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                         }
-                        bail!("{retry_e}（debugger 恢复未成功：{}）",
-                            recovery_error_text(&recovery));
+                        return Err(preserve_write_outcome(&retry_e, format!("{retry_e}（debugger 恢复未成功：{}）", recovery_error_text(&recovery))));
                     }
                     if eval_timeout_error(&retry_msg) {
                         let (streak, breaker_ms) = self.note_timeout();
@@ -635,10 +633,9 @@ impl MuseAdapter {
                             return self.retry_after_recovery_lane(req, budget_ms, &op, heartbeat).await;
                         }
                         if recovery["recovered"].as_bool() == Some(true) {
-                            bail!("{retry_e}（页面已恢复，但写操作结果未知，未自动重发；先看转录确认）");
+                            return Err(preserve_write_outcome(&retry_e, format!("{retry_e}（页面已恢复，但写操作结果未知，未自动重发；先看转录确认）")));
                         }
-                        bail!("{retry_e}（页面恢复未成功：{}）",
-                            recovery_error_text(&recovery));
+                        return Err(preserve_write_outcome(&retry_e, format!("{retry_e}（页面恢复未成功：{}）", recovery_error_text(&recovery))));
                     }
                     if page_responded(&retry_msg) { self.note_responded(); }
                     Err(retry_e)
@@ -917,17 +914,34 @@ impl MuseAdapter {
         let t0 = std::time::Instant::now();
         // Heartbeat rides the low eval lane: user ops jump it, and it
         // does not count as tab activity for its own skip check.
-        let raw = if heartbeat {
+        let raw = match if heartbeat {
             self.ctx.browse.eval_heartbeat(&self.ctx.tab_id, &js, budget_ms).await
         } else {
             self.ctx.browse.eval_timeout(&self.ctx.tab_id, &js, budget_ms).await
-        }
-            .map_err(|e| anyhow::anyhow!("muse api {op} 失败（{:.1}s，预算 {}s）：{e}", t0.elapsed().as_secs_f64(), budget_ms / 1000))?;
+        } {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("muse api {op} 失败（{:.1}s，预算 {}s）：{e}", t0.elapsed().as_secs_f64(), budget_ms / 1000);
+                if is_write_op(&op) && (is_write_unknown(&e) || msg.contains("interrupted by navigation")) {
+                    return Err(anyhow!(WriteError::unknown(msg)));
+                }
+                bail!("{msg}");
+            }
+        };
         let v: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
         if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-            bail!("muse api {op} 失败（{:.1}s）：{e}", t0.elapsed().as_secs_f64());
+            let msg = format!("muse api {op} 失败（{:.1}s）：{e}", t0.elapsed().as_secs_f64());
+            if is_write_op(&op) && v.get("outcome").and_then(|o| o.as_str()) == Some("unknown") {
+                return Err(anyhow!(WriteError::unknown(msg)));
+            }
+            bail!("{msg}");
         }
-        if v.is_null() { bail!("muse api {op}: empty response"); }
+        if v.is_null() {
+            if is_write_op(&op) {
+                return Err(anyhow!(WriteError::unknown(format!("muse api {op}: empty response（写操作结果未知，不要重发）"))));
+            }
+            bail!("muse api {op}: empty response");
+        }
         Ok(v)
     }
     async fn api(&self, req: Value) -> Result<Value> { self.api_ms(req, 15_000).await }
@@ -1340,12 +1354,13 @@ impl SiteAdapter for MuseAdapter {
         if let Some(b) = &act.blocked { bail!("muse: 无法发送——{b}"); }
         let mut req = self.write_scope("send").await?;
         req["text"] = json!(text);
+        req["messageHintId"] = json!(crate::util::new_uuid());
         let v = self.api_write(req).await?;
         // chat.stream result is definitive (message_id); no composer
         // polling, and no retry that could double-send.
         let mid = v["messageId"].as_str().unwrap_or("");
         if mid.is_empty() {
-            bail!("muse: chat.stream 未返回 message_id，发送结果未知（不要重发，先看转录确认）");
+            return Err(anyhow!(WriteError::unknown("muse: chat.stream 未返回 message_id，发送结果未知（不要重发，先看转录确认）")));
         }
         // History ids are hash_id(native id); report in that space.
         self.invalidate_tx_cache().await;
@@ -1490,7 +1505,7 @@ impl SiteAdapter for MuseAdapter {
         self.ensure_ready().await?;
         let req = self.write_scope("stop").await?;
         let v = self.api_write(req).await?;
-        if v["cancelled"].as_bool() == Some(false) { bail!("muse: chat.cancel 返回 cancelled=false（没有进行中的生成）"); }
+        if v["cancelled"].as_bool() == Some(false) { return Err(anyhow!(WriteError::rejected("muse: chat.cancel 返回 cancelled=false（没有进行中的生成）"))); }
         Ok(())
     }
 
@@ -1561,9 +1576,10 @@ impl SiteAdapter for MuseAdapter {
         // chat.stream; do exactly that, addressed to this session.
         let mut req = write_scope(Some(task), "", "decide")?;
         req["text"] = json!(label);
+        req["messageHintId"] = json!(crate::util::new_uuid());
         let v = self.api_write(req).await?;
         if v["messageId"].as_str().unwrap_or("").is_empty() {
-            bail!("muse: decide 的 chat.stream 未返回 message_id，结果未知（不要重复点，先看转录确认）");
+            return Err(anyhow!(WriteError::unknown("muse: decide 的 chat.stream 未返回 message_id，结果未知（不要重复点，先看转录确认）")));
         }
         self.invalidate_tx_cache().await;
         Ok(label)
@@ -1654,17 +1670,21 @@ impl SiteAdapter for MuseAdapter {
         if !on_new(&self.base().url().await?) {
             bail!("muse: 发送前页面已离开 /thread/new——已中止，未发送");
         }
-        self.ctx.browse.press(&tab, composer, "Enter").await?;
+        // Enter is the write: a transport timeout after it is issued
+        // is outcome=unknown (the message may have sent), an answered
+        // refusal is rejected (P0-5).
+        self.ctx.browse.press(&tab, composer, "Enter").await
+            .map_err(|e| classify_write_error(e, "muse: 新建会话 Enter 结果未知（不要重复新建，先刷新任务列表）"))?;
         self.base().wait_for(|| async {
             Ok(self.base().url().await.ok().and_then(|u| new_id(&u)).is_some())
         }, 20_000, true).await?;
         let after = self.base().url().await?;
         let Some(id) = new_id(&after) else {
-            bail!("muse: 发出第一条消息后页面没有跳到 /thread/<id>（当前 {after}；从 {url} 进入）；会话可能已创建，请刷新任务列表，不要重复新建");
+            return Err(anyhow!(WriteError::unknown(format!("muse: 发出第一条消息后页面没有跳到 /thread/<id>（当前 {after}；从 {url} 进入）；会话可能已创建，请刷新任务列表，不要重复新建"))));
         };
         if let Some(existing) = known.iter().find(|t| task_identity(t).as_deref() == Some(id.as_str())) {
             *self.current.lock() = None;
-            bail!("muse: 第一条消息发进了已有线程「{}」（{id}）而不是新线程——页面在输入前后离开了 /thread/new；请到该线程检查并手动处理，不要重复新建", existing.name);
+            return Err(anyhow!(WriteError::unknown(format!("muse: 第一条消息发进了已有线程「{}」（{id}）而不是新线程——页面在输入前后离开了 /thread/new；请到该线程检查并手动处理，不要重复新建", existing.name))));
         }
         let name: String = text.chars().take(40).collect();
         let task = Task { id: id.clone(), name, kind: TaskKind::Side, url: Some(format!("https://muse.ai/thread/{id}")) };

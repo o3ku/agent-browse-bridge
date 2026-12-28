@@ -910,7 +910,10 @@ export class HubConnection {
         finish({
           id,
           ok: false,
-          error: { code: 'timeout', message: `timed out after ${timeoutMs} ms waiting for page` },
+          // outcome=unknown (P0-5): the request was dispatched and may
+          // still land in the page; the hub must not auto-resend it.
+          // The abandoned flag stops the handler taking further steps.
+          error: { code: 'timeout', outcome: 'unknown', message: `timed out after ${timeoutMs} ms waiting for page` },
         });
       }, timeoutMs);
       Promise.resolve()

@@ -617,7 +617,7 @@
   // path: streaming without a session_id may land on Main and cannot
   // be recalled (issue #12 review), so create is closed until its
   // semantics are confirmed on a real account.
-  const stream = async (text, sessionId) => {
+  const stream = async (text, sessionId, messageHintId) => {
     const ctx = loadCtx();
     const params = { message: text };
     if (ctx.nodeId) params.node_id = ctx.nodeId;
@@ -627,7 +627,10 @@
     let tz = ctx.timezone || '';
     if (!tz) { try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { tz = ''; } }
     if (tz) params.timezone = tz;
-    params.message_hint_id = uuid();
+    // Hub-generated stable hint id (P0-5): one per logical message,
+    // reused across hub-side retries of the same request. Fallback
+    // only for an older hub that does not pass one.
+    params.message_hint_id = str(messageHintId) || uuid();
     let r;
     try {
       r = await call('chat.stream', params);
@@ -635,10 +638,21 @@
       const hint = (!ctx.nodeId || !caps)
         ? '（尚未捕获页面自己的 node_id/capabilities；先在 muse 页面里手动发一条消息，扩展会捕获并持久化，之后 hub 发送即可用）'
         : '';
-      throw new Error(`muse api: chat.stream failed: ${String(e && e.message || e)}${hint}`);
+      const msg = String(e && e.message || e);
+      // A gateway timeout / queued-before-Noise failure after the
+      // request was issued is outcome=unknown (P0-5): it may still
+      // land, so the hub must not auto-resend. An explicit gateway
+      // rejection (unauthorized, validation) stays rejected. A
+      // runtime-not-found failure never issued the request.
+      const unknown = /timed out after|before Noise connected|reconnect attempts exhausted/.test(msg)
+        && !/runtime not found/.test(msg);
+      throw Object.assign(new Error(`muse api: chat.stream failed: ${msg}${hint}`),
+        unknown ? { outcome: 'unknown' } : {});
     }
     if (!r || typeof r !== 'object' || !str(r.message_id)) {
-      throw new Error(`muse api: chat.stream result shape unrecognised (top keys: ${topKeys(r)})`);
+      // Answered without a message_id: cannot prove acceptance.
+      throw Object.assign(new Error(`muse api: chat.stream result shape unrecognised (top keys: ${topKeys(r)})`),
+        { outcome: 'unknown' });
     }
     return {
       messageId: str(r.message_id),
@@ -841,7 +855,7 @@
         const text = str(req.text);
         if (!text.trim()) throw new Error('muse api: send text is empty（附件发送方法未确认，muse 暂不支持只发附件）');
         const sessionId = await writeSessionId(req, 'send');
-        return JSON.stringify(await stream(text, sessionId));
+        return JSON.stringify(await stream(text, sessionId, req.messageHintId));
       }
       case 'create':
         // Closed before any gateway call: nothing is sent anywhere.
@@ -853,7 +867,7 @@
         const text = str(req.text);
         if (!text.trim()) throw new Error('muse api: decide option is empty');
         const sessionId = await writeSessionId(req, 'decide');
-        return JSON.stringify(await stream(text, sessionId));
+        return JSON.stringify(await stream(text, sessionId, req.messageHintId));
       }
       case 'stop': {
         // Page bundle: chat.cancel {session_id} → {cancelled}; the page calls it before deleting a side
@@ -901,6 +915,14 @@
         throw new Error(`muse api: unknown op ${req.op}`);
     }
   } catch (e) {
-    return JSON.stringify({ error: String(e && e.message || e) });
+    // Write outcome (P0-5): explicit tag from stream(), else a write
+    // op whose gateway call timed out after being issued is unknown;
+    // everything else that answered is a rejection.
+    const msg = String(e && e.message || e);
+    const write = ['send', 'decide', 'stop', 'rename', 'archive', 'unarchive', 'delete'].includes(req.op);
+    const outcome = (e && e.outcome)
+      || (write && (/timed out after|before Noise connected|reconnect attempts exhausted/.test(msg))
+        && !/runtime not found/.test(msg) ? 'unknown' : 'rejected');
+    return JSON.stringify({ error: msg, outcome });
   }
 })()

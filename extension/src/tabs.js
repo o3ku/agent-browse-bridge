@@ -32,6 +32,28 @@ const PAGE_KINDS = new Set(['transcript', 'activity', 'navigated']);
 const PAGE_EVENT_MIN_INTERVAL_MS = 200;
 const PAGE_KIND_PRIORITY = { activity: 1, transcript: 2, navigated: 3 };
 
+// P0-5: a dispatch whose hub deadline already passed is abandoned; its
+// handler must not START (or continue to) a side effect afterwards — a
+// queued write that lands late is a duplicate the hub already reported
+// as timed out. Every side-effecting step below re-checks this.
+export function throwIfAbandoned(context, method) {
+  if (context?.abandoned) {
+    throw new ExtError('timeout', `${method} abandoned by hub deadline`);
+  }
+}
+
+// Eval expressions the discarded-wake retry may repeat: page-api read
+// ops and trivial probes only. Anything else (send/decide/stop/... or
+// an unrecognised expression) may carry side effects, and an
+// interrupted-by-navigation failure does not prove it never ran, so
+// it is never auto-retried (P0-5).
+const READ_ONLY_EVAL_OPS = new Set(['list', 'history', 'activity', 'probe', 'ping', 'status', 'download_chunk']);
+export function isReadOnlyEval(expression) {
+  const m = /"op"\s*:\s*"([a-z_]+)"/.exec(expression || '');
+  if (m) return READ_ONLY_EVAL_OPS.has(m[1]);
+  return /^(document\.readyState|location\.href)\b/.test((expression || '').trim());
+}
+
 export class TabManager {
   constructor(adapter, opts = {}) {
     this.adapter = adapter;
@@ -1057,9 +1079,14 @@ export class TabManager {
       const m = /"op"\s*:\s*"([a-z_]+)"/.exec(expression);
       context.diag.evalOp = m ? m[1] : (expression.includes('readyState') ? 'readyState' : 'eval');
     }
+    throwIfAbandoned(context, 'eval');
     const claimed = await this.requireClaimedTab(site, context);
+    throwIfAbandoned(context, 'eval');
     const wasDiscarded = !!claimed.discarded;
     const tab = await this.wakeIfDiscarded(site, claimed);
+    // Wake reload itself takes seconds; never start the expression
+    // (possibly a write) for a request the hub already gave up on.
+    throwIfAbandoned(context, 'eval');
     let outcome;
     try {
       try {
@@ -1067,9 +1094,14 @@ export class TabManager {
       } catch (e) {
         // Discarded-wake race: the reload navigation interrupts the
         // first eval before it runs in the new document. Retry once
-        // instead of surfacing 'eval interrupted' (April 2026-12-25).
-        if (!wasDiscarded || !/interrupted by navigation/i.test(e?.message || '')) throw e;
+        // instead of surfacing 'eval interrupted' (April 2026-12-25) —
+        // read-only expressions only: a write interrupted mid-flight
+        // may already have landed, and repeating it could duplicate
+        // the message (P0-5). Abandoned requests never retry either.
+        if (!wasDiscarded || !/interrupted by navigation/i.test(e?.message || '')
+          || !isReadOnlyEval(expression) || context?.abandoned) throw e;
         await new Promise((r) => setTimeout(r, 800));
+        throwIfAbandoned(context, 'eval');
         outcome = await this.raceEval(tab.id, this.adapter.executeScript(tab.id, expression), context);
       }
     } catch (e) {
@@ -1123,7 +1155,9 @@ export class TabManager {
     if (typeof url !== 'string' || siteForUrl(url) !== site) {
       throw new ExtError('invalid_params', `navigate url is not a ${site} page`);
     }
+    throwIfAbandoned(context, 'navigate');
     const tab = await this.requireClaimedTab(site, context);
+    throwIfAbandoned(context, 'navigate');
     this.debugger.invalidateRefs(tab.id);
     // SPA-first: clicking the page's own anchor for the target path lets the
     // site router switch in place (what a sidebar click does) instead of a
@@ -1133,8 +1167,14 @@ export class TabManager {
     // (pushState changes the URL even when the router ignores it, which
     // would fake landing). No anchor / no landing => full navigation,
     // the last-resort path with the reload cost.
-    const spa = await this.trySpaNavigate(tab, url, context).catch(() => null);
+    const spa = await this.trySpaNavigate(tab, url, context).catch((e) => {
+      // Abandoned is not "SPA failed": falling through to a full
+      // navigation would land a stale switch the hub timed out (P0-5).
+      if (context?.abandoned) throw e;
+      return null;
+    });
     if (spa) return { url: spa, via: 'spa' };
+    throwIfAbandoned(context, 'navigate');
     // mode "spa" (hub, 2026-12-26): no anchor for the target — push the route
     // and fire popstate, which is how back/forward reaches a router; the
     // document (and muse's gateway runtime) survives, so the hub needs no
@@ -1143,6 +1183,7 @@ export class TabManager {
     if (mode === 'spa') {
       const target = new URL(url);
       const current = await this.adapter.getTab(tab.id);
+      throwIfAbandoned(context, 'navigate');
       if (current?.url && new URL(current.url).origin === target.origin) {
         const pushed = await this.adapter.executeScript(tab.id, `(() => {
           const path = ${JSON.stringify(target.pathname + target.search)};
@@ -1157,6 +1198,7 @@ export class TabManager {
         }
       }
     }
+    throwIfAbandoned(context, 'navigate');
     const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
     await this.adapter.updateTab(tab.id, { url });
     const landed = await committed;
@@ -1165,8 +1207,10 @@ export class TabManager {
   }
 
   async trySpaNavigate(tab, url, context) {
+    throwIfAbandoned(context, 'navigate');
     const target = new URL(url);
     const current = await this.adapter.getTab(tab.id);
+    throwIfAbandoned(context, 'navigate');
     if (!current?.url || new URL(current.url).origin !== target.origin) return null;
     if (new URL(current.url).pathname === target.pathname) return current.url;
     const expr = `(() => { const want = ${JSON.stringify(target.pathname)};
@@ -1182,12 +1226,15 @@ export class TabManager {
       this.adapter.executeScript(tab.id, expr),
       new Promise((r) => this.timers.setTimeout(() => r(null), 2_500)),
     ]);
+    // The click may still land late from the raced-out script, but an
+    // abandoned navigate must not proceed to any further step.
+    throwIfAbandoned(context, 'navigate');
     if (typeof outcome?.value !== 'string' || !outcome.value) return null;
     // Router landing: poll the tab URL briefly (SPA route change is fast;
     // a full reload here would mean the anchor was not router-intercepted,
     // which still lands — via the document, accepted as landed).
     for (let i = 0; i < 30; i++) {
-      if (context?.abandoned) return null;
+      throwIfAbandoned(context, 'navigate');
       await new Promise((r) => this.timers.setTimeout(r, 100));
       const t = await this.adapter.getTab(tab.id);
       if (t?.url && new URL(t.url).pathname === target.pathname) return t.url;
@@ -1195,8 +1242,10 @@ export class TabManager {
     return null;
   }
 
-  async reload({ site }) {
-    const tab = await this.requireClaimedTab(site);
+  async reload({ site }, context) {
+    throwIfAbandoned(context, 'reload');
+    const tab = await this.requireClaimedTab(site, context);
+    throwIfAbandoned(context, 'reload');
     this.debugger.invalidateRefs(tab.id);
     const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
     await this.adapter.reloadTab(tab.id);
@@ -1249,6 +1298,7 @@ export class TabManager {
       }
     };
     const reload = async () => {
+      throwIfAbandoned(context, 'recover_runtime');
       this.debugger.invalidateRefs(tab.id);
       const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
       await this.adapter.reloadTab(tab.id);
@@ -1310,50 +1360,68 @@ export class TabManager {
 
   // ---- stage 3 debugger primitives (protocol §4, debugger.js) ----
 
-  async snapshot(params) {
-    const tab = await this.requireClaimedTab(params?.site);
+  async snapshot(params, context) {
+    throwIfAbandoned(context, 'snapshot');
+    const tab = await this.requireClaimedTab(params?.site, context);
+    throwIfAbandoned(context, 'snapshot');
     return this.debugger.snapshot(params.site, tab.id, params);
   }
 
-  async click(params) {
-    const tab = await this.requireClaimedTab(params?.site);
+  async click(params, context) {
+    throwIfAbandoned(context, 'click');
+    const tab = await this.requireClaimedTab(params?.site, context);
+    throwIfAbandoned(context, 'click');
     return this.debugger.click(params.site, tab.id, params);
   }
 
-  async press(params) {
-    const tab = await this.requireClaimedTab(params?.site);
+  async press(params, context) {
+    throwIfAbandoned(context, 'press');
+    const tab = await this.requireClaimedTab(params?.site, context);
+    throwIfAbandoned(context, 'press');
     return this.debugger.press(params.site, tab.id, params);
   }
 
-  async fill(params) {
-    const tab = await this.requireClaimedTab(params?.site);
+  async fill(params, context) {
+    throwIfAbandoned(context, 'fill');
+    const tab = await this.requireClaimedTab(params?.site, context);
+    throwIfAbandoned(context, 'fill');
     return this.debugger.fill(params.site, tab.id, params);
   }
 
-  async upload(params) {
-    const tab = await this.requireClaimedTab(params?.site);
+  async upload(params, context) {
+    throwIfAbandoned(context, 'upload');
+    const tab = await this.requireClaimedTab(params?.site, context);
+    throwIfAbandoned(context, 'upload');
     return this.debugger.upload(params.site, tab.id, params);
   }
 
   // Cross-machine upload (protocol §4): content arrives in chunks and is
   // assembled in the page; same claimed-tab routing as upload.
-  async uploadBegin(params) {
-    const tab = await this.requireClaimedTab(params?.site);
+  async uploadBegin(params, context) {
+    throwIfAbandoned(context, 'upload_begin');
+    const tab = await this.requireClaimedTab(params?.site, context);
+    throwIfAbandoned(context, 'upload_begin');
     return this.debugger.uploadBegin(params.site, tab.id, params);
   }
 
-  async uploadChunk(params) {
-    const tab = await this.requireClaimedTab(params?.site);
+  async uploadChunk(params, context) {
+    throwIfAbandoned(context, 'upload_chunk');
+    const tab = await this.requireClaimedTab(params?.site, context);
+    throwIfAbandoned(context, 'upload_chunk');
     return this.debugger.uploadChunk(params.site, tab.id, params);
   }
 
-  async uploadCommit(params) {
-    const tab = await this.requireClaimedTab(params?.site);
+  async uploadCommit(params, context) {
+    throwIfAbandoned(context, 'upload_commit');
+    const tab = await this.requireClaimedTab(params?.site, context);
+    throwIfAbandoned(context, 'upload_commit');
     return this.debugger.uploadCommit(params.site, tab.id, params);
   }
 
-  async uploadAbort(params) {
-    const tab = await this.requireClaimedTab(params?.site);
+  async uploadAbort(params, context) {
+    throwIfAbandoned(context, 'upload_abort');
+    const tab = await this.requireClaimedTab(params?.site, context);
+    throwIfAbandoned(context, 'upload_abort');
     return this.debugger.uploadAbort(params.site, tab.id, params);
   }
 
@@ -1361,17 +1429,17 @@ export class TabManager {
     const raw = {
       eval: (p, c) => this.eval(p, c),
       navigate: (p, c) => this.navigate(p, c),
-      reload: (p) => this.reload(p),
+      reload: (p, c) => this.reload(p, c),
       recover_runtime: (p, c) => this.recoverRuntime(p, c),
-      snapshot: (p) => this.snapshot(p),
-      click: (p) => this.click(p),
-      press: (p) => this.press(p),
-      fill: (p) => this.fill(p),
-      upload: (p) => this.upload(p),
-      upload_begin: (p) => this.uploadBegin(p),
-      upload_chunk: (p) => this.uploadChunk(p),
-      upload_commit: (p) => this.uploadCommit(p),
-      upload_abort: (p) => this.uploadAbort(p),
+      snapshot: (p, c) => this.snapshot(p, c),
+      click: (p, c) => this.click(p, c),
+      press: (p, c) => this.press(p, c),
+      fill: (p, c) => this.fill(p, c),
+      upload: (p, c) => this.upload(p, c),
+      upload_begin: (p, c) => this.uploadBegin(p, c),
+      upload_chunk: (p, c) => this.uploadChunk(p, c),
+      upload_commit: (p, c) => this.uploadCommit(p, c),
+      upload_abort: (p, c) => this.uploadAbort(p, c),
       status: () => this.status(),
       reload_extension: () => this.reloadExtension(),
       open: (p) => this.open(p),

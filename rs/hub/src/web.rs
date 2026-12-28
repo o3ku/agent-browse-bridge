@@ -129,6 +129,17 @@ fn json_resp(status: StatusCode, v: Value) -> Response<Full<Bytes>> {
     Response::builder().status(status).header("content-type", "application/json; charset=utf-8").body(Full::new(Bytes::from(v.to_string()))).unwrap()
 }
 fn err_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> { json_resp(status, json!({ "error": msg })) }
+/// Write-outcome error body (P0-5): an unknown write (issued but
+/// unconfirmed) is structured outcome="unknown" + doNotResend, never
+/// a plain failure a caller might blindly retry. Rejected writes keep
+/// the ordinary {error} shape.
+fn write_err_body(e: &anyhow::Error) -> Value {
+    if crate::browse::is_write_unknown(e) {
+        json!({ "ok": false, "outcome": "unknown", "error": e.to_string(), "doNotResend": true })
+    } else {
+        json!({ "error": e.to_string() })
+    }
+}
 /// Binary-safe attachment response (the old from_utf8_lossy path corrupted every non-text file).
 fn binary_resp(mime: &str, file_name: &str, bytes: Vec<u8>) -> Response<Boxed> {
     let mime = if mime.is_empty() { "application/octet-stream" } else { mime };
@@ -548,7 +559,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
             _ => Ok(Value::Null),
         };
         if op != "send" { for f in &owned_files { let _ = std::fs::remove_file(f); } }
-        return Ok(match result { Ok(v) if !v.is_null() => jresp(StatusCode::OK, v), Ok(_) => eresp(StatusCode::NOT_FOUND, "unknown session op"), Err(e) => eresp(StatusCode::BAD_GATEWAY, &e.to_string()) });
+        return Ok(match result { Ok(v) if !v.is_null() => jresp(StatusCode::OK, v), Ok(_) => eresp(StatusCode::NOT_FOUND, "unknown session op"), Err(e) => jresp(StatusCode::BAD_GATEWAY, write_err_body(&e)) });
     }
     if method == Method::POST && path == "/api/ask" {
         let body = match read_body(req).await { Ok(b) => b, Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
@@ -558,7 +569,13 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         let timeout = v["timeoutMs"].as_u64();
         let _ = timeout;
         if r.site.is_empty() || r.name.is_empty() || text.is_empty() { return Ok(eresp(StatusCode::BAD_REQUEST, "site, task, text are required")); }
-        return Ok(match deps.sessions.ask(&r.into(), text, vec![], timeout).await { Ok(v) => jresp(StatusCode::OK, v), Err(e) => eresp(StatusCode::BAD_REQUEST, &e.to_string()) });
+        return Ok(match deps.sessions.ask(&r.into(), text, vec![], timeout).await {
+            Ok(v) => jresp(StatusCode::OK, v),
+            // Unknown write outcome is an outcome, not a 400 (P0-5).
+            Err(e) if crate::browse::is_write_unknown(&e) => jresp(StatusCode::OK,
+                json!({ "outcome": "unknown", "text": "", "error": e.to_string(), "doNotResend": true, "timedOut": false })),
+            Err(e) => eresp(StatusCode::BAD_REQUEST, &e.to_string()),
+        });
     }
     if method == Method::GET && path == "/api/attachment" {
         let r = TaskRef { site: q.get("site").cloned().unwrap_or_default(), name: q.get("name").cloned().unwrap_or_default(), id: q.get("id").cloned(), url: q.get("url").cloned(), full: None };
@@ -709,13 +726,21 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
                         v["options"].as_array().map(|a| a.iter().filter_map(|o| o.as_str()).collect::<Vec<_>>().join(" | ")).unwrap_or_default(),
                         v["text"].as_str().unwrap_or(""), v["messageId"].as_str().unwrap_or("")), Some(v))),
                     "timeout" => Ok(("Timed out waiting for the reply. The message WAS sent — do not resend; use read_transcript later.".to_string(), Some(v))),
+                    "unknown" => Ok((format!("Send outcome UNKNOWN: the message may already have been sent — do NOT resend. Check read_transcript first. Detail: {}", v["error"].as_str().unwrap_or("")), Some(v))),
                     _ => Err(v["error"].as_str().map(String::from).unwrap_or_else(|| format!("ask failed: {v}"))),
                 }
             }
             "send" => {
                 let text = args["text"].as_str().unwrap_or("");
-                deps.sessions.send(&r, text, vec![]).await.map_err(|e| e.to_string())?;
-                Ok((format!("Sent to {}:{} (not waiting for a reply).", site, r.name), None))
+                match deps.sessions.send(&r, text, vec![]).await {
+                    Ok(()) => Ok((format!("Sent to {}:{} (not waiting for a reply).", site, r.name), Some(json!({ "outcome": "accepted" })))),
+                    // Unknown is a result, not a tool error (P0-5): an
+                    // isError invites an automatic resend/duplicate.
+                    Err(e) if crate::browse::is_write_unknown(&e) => Ok((
+                        format!("Send outcome UNKNOWN: the message may already have been sent to {}:{} — do NOT resend. Check read_transcript first. Detail: {e}", site, r.name),
+                        Some(json!({ "outcome": "unknown", "error": e.to_string(), "doNotResend": true })))),
+                    Err(e) => Err(e.to_string()),
+                }
             }
             "list_tasks" => {
                 let refresh = args["refresh"].as_bool().unwrap_or(false);
@@ -776,9 +801,17 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
             }
             "create_task" => {
                 let first = args["name"].as_str().filter(|s| !s.is_empty()).or_else(|| args["text"].as_str()).unwrap_or("");
-                let v = serde_json::to_value(deps.sessions.create(&site, first).await.map_err(|e| e.to_string())?).unwrap_or(Value::Null);
-                Ok((format!("Created on {site}: {} [{}]{}", v["name"].as_str().unwrap_or(""), v["kind"].as_str().unwrap_or(""),
-                    v["url"].as_str().map(|u| format!(" {u}")).unwrap_or_default()), Some(v)))
+                match deps.sessions.create(&site, first).await {
+                    Ok(task) => {
+                        let v = serde_json::to_value(task).unwrap_or(Value::Null);
+                        Ok((format!("Created on {site}: {} [{}]{}", v["name"].as_str().unwrap_or(""), v["kind"].as_str().unwrap_or(""),
+                            v["url"].as_str().map(|u| format!(" {u}")).unwrap_or_default()), Some(v)))
+                    }
+                    Err(e) if crate::browse::is_write_unknown(&e) => Ok((
+                        format!("Create outcome UNKNOWN on {site}: it may already have been created — do NOT retry create. Check list_tasks first. Detail: {e}"),
+                        Some(json!({ "outcome": "unknown", "error": e.to_string(), "doNotResend": true })))),
+                    Err(e) => Err(e.to_string()),
+                }
             }
             "decide" => {
                 let option = args["option"].as_str().unwrap_or("");
@@ -799,8 +832,13 @@ async fn mcp_call(deps: Arc<WebDeps>, id: Value, name: &str, args: &Value) -> Va
                 if mid.is_empty() {
                     Err(format!("no pending choice/approval card found in {}:{}", site, r.name))
                 } else {
-                deps.sessions.decide(&r, &mid, option).await.map_err(|e| e.to_string())?;
-                Ok((format!("Decided \"{option}\" in {}:{}. Poll read_transcript/status for the follow-up.", site, r.name), None))
+                match deps.sessions.decide(&r, &mid, option).await {
+                    Ok(()) => Ok((format!("Decided \"{option}\" in {}:{}. Poll read_transcript/status for the follow-up.", site, r.name), Some(json!({ "outcome": "accepted" })))),
+                    Err(e) if crate::browse::is_write_unknown(&e) => Ok((
+                        format!("Decide outcome UNKNOWN in {}:{}: the option may already have been sent — do NOT decide again. Check read_transcript first. Detail: {e}", site, r.name),
+                        Some(json!({ "outcome": "unknown", "error": e.to_string(), "doNotResend": true })))),
+                    Err(e) => Err(e.to_string()),
+                }
                 }
             }
             _ => Err(format!("unknown tool: {name}")),
@@ -1016,6 +1054,17 @@ fn sse(deps: Arc<WebDeps>) -> Response<Boxed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn write_err_body_structures_unknown_only() {
+        let unknown = anyhow::anyhow!(crate::browse::WriteError::unknown("send timed out"));
+        let body = write_err_body(&unknown);
+        assert_eq!(body["outcome"], "unknown");
+        assert_eq!(body["doNotResend"], true);
+        assert_eq!(body["ok"], false);
+        let rejected = anyhow::anyhow!("unauthorized");
+        let body = write_err_body(&rejected);
+        assert_eq!(body, json!({ "error": "unauthorized" }), "rejected keeps plain shape");
+    }
     #[test]
     fn masked_secrets_round_trip_restores_originals() {
         let old = json!({"web": {"token": "console-secret-1234", "releaseToken": "ghp_abcdef", "port": 3220},

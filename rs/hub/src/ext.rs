@@ -145,6 +145,11 @@ pub struct ExtError {
     pub code: String,
     pub message: String,
     pub sent: bool,
+    /// Issued and then lost (deadline/disconnect after the write, or
+    /// the extension's own dispatch timeout): a write behind this may
+    /// still land, so its outcome is unknown (P0-5). Answered errors
+    /// (the extension refused) and never-sent errors stay false.
+    pub unknown_outcome: bool,
     /// Deadline expired BEFORE the request was written (tab-chain queueing):
     /// the page was never contacted, so this is not a hung tab and must not
     /// trigger reopen/recover paths.
@@ -152,7 +157,7 @@ pub struct ExtError {
 }
 impl ExtError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_string(), message: message.into().chars().take(500).collect(), sent: false, queued: false }
+        Self { code: code.to_string(), message: message.into().chars().take(500).collect(), sent: false, unknown_outcome: false, queued: false }
     }
     /// Hub-generated: no connection for that browser, the request was never written.
     pub fn not_connected(browser: &str) -> Self {
@@ -162,6 +167,7 @@ impl ExtError {
     pub fn disconnected(browser: &str) -> Self {
         let mut e = Self::new("disconnected", format!("专用扩展连接已断开（浏览器 {browser}），请求结果未知"));
         e.sent = true;
+        e.unknown_outcome = true;
         e
     }
     /// `timeout` is tab_hung; so is `internal` whose message says the renderer or frame died (§9 mapping
@@ -170,7 +176,7 @@ impl ExtError {
         let m = self.message.to_ascii_lowercase();
         let tab_hung = (self.code == "timeout" && !self.queued)
             || (self.code == "internal" && (m.contains("target closed") || m.contains("renderer") || m.contains("is busy")));
-        BrowseError { tool: tool.to_string(), message: format!("{}: {}", self.code, self.message), relay_down: self.code == "not_connected", tab_hung }
+        BrowseError { tool: tool.to_string(), message: format!("{}: {}", self.code, self.message), relay_down: self.code == "not_connected", tab_hung, unknown_outcome: self.unknown_outcome }
     }
 }
 impl std::fmt::Display for ExtError {
@@ -296,7 +302,12 @@ impl Conn {
             Ok(Err(_)) => Err(ExtError::disconnected(&self.browser_id)),
             Err(_) => {
                 self.pending.lock().remove(&id);
-                Err(ExtError::new("timeout", format!("timed out after {budget_ms} ms waiting for page ({method})")))
+                // Written to a live socket, then unconfirmed (P0-5):
+                // sent + outcome unknown, never auto-repeated.
+                let mut e = ExtError::new("timeout", format!("timed out after {budget_ms} ms waiting for page ({method})"));
+                e.sent = true;
+                e.unknown_outcome = true;
+                Err(e)
             }
         }
     }
@@ -2182,7 +2193,12 @@ fn on_frame(registry: &Arc<ExtRegistry>, conn: &Arc<Conn>, text: &str) {
             let r = if frame.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) { Ok(frame.get("result").cloned().unwrap_or(Value::Object(Default::default()))) }
                 else {
                     let code = frame.pointer("/error/code").and_then(|c| c.as_str()).filter(|c| c.len() <= 48 && c.chars().next().is_some_and(|ch| ch.is_ascii_lowercase()) && c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')).unwrap_or("internal");
-                    Err(ExtError::new(code, frame.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("")))
+                    let mut e = ExtError::new(code, frame.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or(""));
+                    e.sent = true;
+                    // Extension dispatch timeout (P0-5): dispatched but
+                    // unconfirmed — outcome unknown, do not resend.
+                    e.unknown_outcome = frame.pointer("/error/outcome").and_then(|o| o.as_str()) == Some("unknown");
+                    Err(e)
                 };
             conn.resolve(id, r);
             return;
@@ -2277,7 +2293,11 @@ mod tests {
         assert!(!q.to_browse("eval").tab_hung, "queued timeout is not a hung tab");
         let d = ExtError::disconnected("edge-dell");
         assert!(d.sent, "written then lost: outcome unknown");
+        assert!(d.unknown_outcome && d.to_browse("eval").unknown_outcome,
+            "disconnected after write is outcome=unknown (P0-5)");
         assert!(!d.to_browse("eval").relay_down && !d.to_browse("eval").tab_hung);
+        assert!(!n.unknown_outcome && !q.unknown_outcome,
+            "never-sent errors are rejected, not unknown");
     }
 
     #[test]

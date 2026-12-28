@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { HubConnection } from '../src/connection.js';
-import { TabManager, classifyEvalFailure, serializeEvalResult } from '../src/tabs.js';
+import { TabManager, classifyEvalFailure, isReadOnlyEval, serializeEvalResult } from '../src/tabs.js';
 import { createChromeAdapter } from '../src/chrome-adapter.js';
 import { METHOD_TIMEOUTS_MS, PROTO_VERSION, backoffMs, detectBrowserKind, addressOfHubUrl, hubUrlFromAddress, hubUrlFromHostPort, pairingKeyOfHubUrl, parseHubUrl, validBrowserId } from '../src/protocol.js';
 import { KEEP_PERMANENT_MS, axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
@@ -3935,6 +3935,26 @@ await test('hark api script: list/send/history shapes via fake fetch, errors sur
   assert.equal(hist.cursor.id, 'm1');
   const err = await run({ op: 'rename', id: 'c1', title: 't' }, () => ({ status: 401, json: { error: 'unauthorized' } }));
   assert.ok(err.error.includes('401') && err.error.includes('unauthorized'), err.error);
+  assert.equal(err.outcome, 'rejected', 'answered 4xx write is rejected');
+  // Hub-generated stable idempotency keys are used verbatim (P0-5),
+  // not re-minted in-page per attempt.
+  calls.length = 0;
+  const sent = await run(
+    { op: 'send', id: 'c1', message: 'hi', idempotencyKey: 'hub-key-1', responseMessageId: 'hub-resp-1' },
+    (url) => url.includes('get-session')
+      ? { status: 200, json: { user: { id: 'u1' } } }
+      : { status: 200, json: { messageId: 'm1', conversationId: 'c1' } });
+  assert.equal(sent.messageId, 'm1');
+  const sendBody = calls.find(([m, u]) => m === 'POST' && u.includes('/messages/send'))[2];
+  assert.equal(sendBody.idempotencyKey, 'hub-key-1');
+  assert.equal(sendBody.responseMessageId, 'hub-resp-1');
+  // 5xx after issuing a send may have committed: outcome=unknown.
+  const unknown = await run(
+    { op: 'send', id: 'c1', message: 'hi', idempotencyKey: 'hub-key-2', responseMessageId: 'hub-resp-2' },
+    (url) => url.includes('get-session')
+      ? { status: 200, json: { user: { id: 'u1' } } }
+      : { status: 503, json: { error: 'upstream' } });
+  assert.equal(unknown.outcome, 'unknown', '5xx send is outcome=unknown, do not resend');
 });
 
 
@@ -4116,7 +4136,11 @@ await test('muse api script: borrowed-connection list/history/send/decide/delete
   assert.deepEqual(calls[0][1].capabilities, ['cap-a'], 'stream caps verbatim, not subscribe caps');
   assert.equal(calls[0][1].session_id, 's1');
   assert.equal(calls[0][1].timezone, 'Asia/Shanghai');
-  assert.equal(calls[0][1].message_hint_id, 'hint-uuid-1');
+  assert.equal(calls[0][1].message_hint_id, 'hint-uuid-1', 'fallback mint only without a hub hint');
+  calls.length = 0;
+  await run({ op: 'send', text: 'hello again', sessionId: 's1', messageHintId: 'hub-hint-1' },
+    () => ({ channel: 'web', is_thread: true, message_id: 'm10', session_id: 's1' }));
+  assert.equal(calls[0][1].message_hint_id, 'hub-hint-1', 'hub-generated hint id used verbatim (P0-5)');
   // Explicit Main scope resolves the primary session_id first.
   calls.length = 0;
   const sendMain = await run({ op: 'send', text: 'hi main', main: true }, (name) => name === 'sessions.list'
@@ -4215,6 +4239,7 @@ await test('muse api script: hung sendRequest times out, idempotent list retries
   assert.ok(send.error.includes('chat.stream timed out after 50ms'), send.error);
   assert.ok(send.error.includes('connectionState=reconnecting'), send.error);
   assert.equal(streamCalls, 1, 'write never retries (no double-send)');
+  assert.equal(send.outcome, 'unknown', 'gateway-timed-out write is outcome=unknown (P0-5)');
 });
 
 await test('muse api script: idle-released runtime woken via INIT, retained, diag shapes', async () => {
@@ -4523,10 +4548,10 @@ await test('discarded claim tab: eval reload-wakes, payload reports sleep state'
   let reloaded = false;
   const origReload = adapter.reloadTab.bind(adapter);
   adapter.reloadTab = async (id) => { reloaded = true; tab.discarded = false; await origReload(id); };
-  const out = await tabs.eval({ site: 'muse', expression: '1' }, {});
+  const out = await tabs.eval({ site: 'muse', expression: 'x({"op":"list"})' }, {});
   assert.equal(reloaded, true, 'eval reload-wakes discarded tab first');
   assert.ok(out.value);
-  assert.equal(evalCalls, 2, 'interrupted eval after discarded-wake retried once');
+  assert.equal(evalCalls, 2, 'interrupted read-only eval after discarded-wake retried once');
   assert.ok(logs.some((m) => m.includes('已休眠')), logs.join(';'));
 });
 
@@ -4865,6 +4890,118 @@ await test('eval before claim waits briefly and self-heals; diag carries op/queu
   assert.equal(ctx.diag.active, false);
   assert.equal(ctx.diag.lastAccessed, 456);
   assert.equal(typeof ctx.diag.queueWaitMs, 'number');
+});
+
+
+await test('P0-5 abandoned: stale navigate/eval never land, write eval never auto-retries', async () => {
+  assert.equal(isReadOnlyEval('x({"op":"history"})'), true);
+  assert.equal(isReadOnlyEval('x({"op":"send","text":"hi"})'), false);
+  assert.equal(isReadOnlyEval('document.readyState'), true);
+  assert.equal(isReadOnlyEval('someSideEffect()'), false, 'unknown expression assumed side-effecting');
+
+  // Navigate abandoned while SPA landing is being polled: throws,
+  // and crucially does NOT fall through to a full navigation.
+  {
+    const timers = new FakeTimers();
+    const adapter = new FakeAdapter([{ id: 91, url: 'https://muse.ai/thread/aaa', active: true }]);
+    adapter.timers = timers;
+    const tabs = new TabManager(adapter, { sendEvent: () => true, timers, now: () => timers.now });
+    await tabs.claim({ site: 'muse', tabId: 91 });
+    adapter.updateCalls.length = 0;
+    adapter.evalImpl = async () => 'https://muse.ai/thread/bbb'; // anchor clicked, route never lands
+    const ctx = { abandoned: false, diag: {} };
+    const pending = tabs.navigate({ site: 'muse', url: 'https://muse.ai/thread/bbb' }, ctx);
+    const rejected = assert.rejects(pending, (e) => e.code === 'timeout' && /abandoned/.test(e.message));
+    await flush();
+    ctx.abandoned = true;
+    await timers.advance(500);
+    await rejected;
+    assert.ok(!adapter.updateCalls.some(([, props]) => props.url),
+      'abandoned navigate never full-navigates');
+    assert.equal(adapter.tabs.get(91).url, 'https://muse.ai/thread/aaa');
+  }
+
+  // Navigate already abandoned at entry: no script, no navigation.
+  {
+    const adapter = new FakeAdapter([{ id: 92, url: 'https://muse.ai/', active: true }]);
+    const tabs = new TabManager(adapter, { sendEvent: () => true });
+    await tabs.claim({ site: 'muse', tabId: 92 });
+    adapter.evalCalls.length = 0;
+    adapter.updateCalls.length = 0;
+    await assert.rejects(
+      tabs.navigate({ site: 'muse', url: 'https://muse.ai/thread/bbb' }, { abandoned: true, diag: {} }),
+      (e) => e.code === 'timeout');
+    assert.equal(adapter.evalCalls.length, 0);
+    assert.ok(!adapter.updateCalls.some(([, props]) => props.url));
+  }
+
+  // Eval abandoned during the discarded-wake reload: the (write)
+  // expression never starts.
+  {
+    const adapter = new FakeAdapter([{ id: 93, url: 'https://muse.ai/', discarded: true }]);
+    const tabs = new TabManager(adapter, { sendEvent: () => true });
+    await tabs.claim({ site: 'muse', tabId: 93 });
+    const ctx = { abandoned: false, diag: {} };
+    const origReload = adapter.reloadTab.bind(adapter);
+    adapter.reloadTab = async (id) => { ctx.abandoned = true; adapter.tabs.get(id).discarded = false; await origReload(id); };
+    adapter.evalCalls.length = 0;
+    await assert.rejects(
+      tabs.eval({ site: 'muse', expression: 'x({"op":"send","text":"hi"})' }, ctx),
+      (e) => e.code === 'timeout' && /abandoned/.test(e.message));
+    assert.equal(adapter.evalCalls.length, 0, 'abandoned write eval never executed');
+  }
+
+  // Discarded-wake interrupted WRITE eval: no auto-retry (it may
+  // already have landed); interrupted READ eval still retries once.
+  {
+    const adapter = new FakeAdapter([{ id: 94, url: 'https://muse.ai/', discarded: true }]);
+    const tabs = new TabManager(adapter, { sendEvent: () => true });
+    await tabs.claim({ site: 'muse', tabId: 94 });
+    let calls = 0;
+    adapter.evalImpl = async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('eval interrupted by navigation (target closed)');
+      return 'ok';
+    };
+    const origReload = adapter.reloadTab.bind(adapter);
+    adapter.reloadTab = async (id) => { adapter.tabs.get(id).discarded = false; await origReload(id); };
+    await assert.rejects(
+      tabs.eval({ site: 'muse', expression: 'x({"op":"send","text":"hi"})' }, { diag: {} }),
+      /interrupted by navigation/);
+    assert.equal(calls, 1, 'side-effecting expression never auto-retried');
+    // Read op on a freshly discarded tab: retry still works.
+    adapter.tabs.get(94).discarded = true;
+    calls = 0;
+    const out = await tabs.eval({ site: 'muse', expression: 'x({"op":"history"})' }, { diag: {} });
+    assert.equal(out.value, 'ok');
+    assert.equal(calls, 2, 'read-only expression retried once after discarded wake');
+  }
+
+  // Queued behind a hung eval, abandoned while waiting: never runs.
+  {
+    const adapter = new FakeAdapter([{ id: 95, url: 'https://muse.ai/', active: true }]);
+    const tabs = new TabManager(adapter, { sendEvent: () => true });
+    await tabs.claim({ site: 'muse', tabId: 95 });
+    let release;
+    adapter.evalImpl = async (tabId, expression) => {
+      if (expression === 'hang') return new Promise((r) => { release = () => r('done'); });
+      return 'ok';
+    };
+    const handlers = tabs.handlers();
+    const first = handlers.eval({ site: 'muse', expression: 'hang' }, { diag: {} });
+    await flush();
+    const ctx = { abandoned: false, diag: {} };
+    const second = handlers.navigate({ site: 'muse', url: 'https://muse.ai/thread/bbb' }, ctx);
+    const rejected = assert.rejects(second, (e) => e.code === 'timeout' && /abandoned/.test(e.message));
+    await flush();
+    ctx.abandoned = true;
+    adapter.updateCalls.length = 0;
+    release();
+    await first;
+    await rejected;
+    assert.ok(!adapter.updateCalls.some(([, props]) => props.url),
+      'queued-then-abandoned navigate never lands');
+  }
 });
 
 console.log(`mock-hub: ${passed} test groups passed`);

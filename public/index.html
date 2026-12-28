@@ -1090,14 +1090,14 @@
     finally { clearTimeout(timer); }
     const j = await r.json().catch(() => ({}));
     if (r.status === 401 && !path.startsWith('/api/events')) deny('未授权', '访问令牌无效或已变更。');
-    if (!r.ok) { const e = new Error(j.error || ('HTTP ' + r.status)); e.status = r.status; e.body = j; throw e; }
+    if (!r.ok) { const e = new Error(j.error || ('HTTP ' + r.status)); e.status = r.status; e.body = j; e.outcome = j.outcome; throw e; }
     return j;
   };
   const apiForm = async (path, formData) => {
     const r = await fetch(path, { method: 'POST', headers: { authorization: 'Bearer ' + TOKEN }, body: formData });
     const j = await r.json().catch(() => ({}));
     if (r.status === 401) deny('未授权', '访问令牌无效或已变更。');
-    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    if (!r.ok) { const e = new Error(j.error || ('HTTP ' + r.status)); e.status = r.status; e.body = j; e.outcome = j.outcome; throw e; }
     return j;
   };
   const fmtSize = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
@@ -2761,6 +2761,14 @@
       // Reflect the send on the page/status right away instead of waiting for the next poll tick.
       readTx(); schedulePoll(); loadStatus();
     } catch (e) {
+      // Outcome unknown (P0-5): the message may already have sent.
+      // Do NOT restore it as a draft (that invites a duplicate resend);
+      // refresh the transcript so the landed copy shows instead.
+      if (e.outcome === 'unknown' || e.body?.outcome === 'unknown') {
+        toast('发送结果未知：可能已经发出，请勿重发，先看转录确认。' + friendlyError(e), 'error');
+        readTx(); schedulePoll(); loadStatus();
+        return;
+      }
       // Failure lands in the ORIGINAL session's draft (site + session
       // id), merged ahead of anything typed since — never into the
       // chat selected now, never overwriting its new input.

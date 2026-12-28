@@ -7,6 +7,7 @@
 //! list/create/rename/delete, messages/history, messages/send,
 //! conversations/status, files presign -> S3 PUT -> finalize.
 use crate::adapter::{safe_file_name, AdapterContext, Base, Caps, Lane, NavSync, Probe, SiteAdapter};
+use crate::browse::{is_write_unknown, preserve_write_outcome, WriteError};
 use crate::types::*;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -263,9 +264,9 @@ impl HarkAdapter {
                 };
             }
             if recovery["recovered"].as_bool() == Some(true) {
-                bail!("{e}（页面已恢复，但写操作结果未知，未自动重发；先看转录确认）");
+                return Err(preserve_write_outcome(&e, format!("{e}（页面已恢复，但写操作结果未知，未自动重发；先看转录确认）")));
             }
-            bail!("{e}（页面恢复未成功：{}）", recovery_error_text(&recovery));
+            return Err(preserve_write_outcome(&e, format!("{e}（页面恢复未成功：{}）", recovery_error_text(&recovery))));
         }
         if is_hark_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
         Err(e)
@@ -370,17 +371,38 @@ impl HarkAdapter {
         let op = req["op"].as_str().unwrap_or("?").to_string();
         let js = self.base().page("api", &[("req", req.to_string())])?;
         let t0 = std::time::Instant::now();
-        let raw = if heartbeat {
+        let raw = match if heartbeat {
             self.ctx.browse.eval_heartbeat(&self.ctx.tab_id, &js, budget_ms).await
         } else {
             self.ctx.browse.eval_timeout(&self.ctx.tab_id, &js, budget_ms).await
-        }
-            .map_err(|e| anyhow!("hark api {op} 失败（{:.1}s，预算 {}s）：{e}", t0.elapsed().as_secs_f64(), budget_ms / 1000))?;
+        } {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("hark api {op} 失败（{:.1}s，预算 {}s）：{e}", t0.elapsed().as_secs_f64(), budget_ms / 1000);
+                // Write issued then lost: outcome unknown, never
+                // auto-resend (P0-5). Queued/not-connected stays rejected.
+                if is_hark_write_op(&op) && (is_write_unknown(&e) || msg.contains("interrupted by navigation")) {
+                    return Err(anyhow!(WriteError::unknown(msg)));
+                }
+                bail!("{msg}");
+            }
+        };
         let v: Value = raw.as_str().map(|s| serde_json::from_str(s).unwrap_or(Value::Null)).unwrap_or(raw);
         if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-            bail!("hark api {op} 失败（{:.1}s）：{e}", t0.elapsed().as_secs_f64());
+            let msg = format!("hark api {op} 失败（{:.1}s）：{e}", t0.elapsed().as_secs_f64());
+            // Page api tags network/408/5xx write failures
+            // outcome=unknown; answered 4xx is a rejection.
+            if is_hark_write_op(&op) && v.get("outcome").and_then(|o| o.as_str()) == Some("unknown") {
+                return Err(anyhow!(WriteError::unknown(msg)));
+            }
+            bail!("{msg}");
         }
-        if v.is_null() { bail!("hark api {op}: empty response"); }
+        if v.is_null() {
+            if is_hark_write_op(&op) {
+                return Err(anyhow!(WriteError::unknown(format!("hark api {op}: empty response（写操作结果未知，不要重发）"))));
+            }
+            bail!("hark api {op}: empty response");
+        }
         Ok(v)
     }
     async fn api(&self, req: Value) -> Result<Value> { self.api_ms(req, 15_000).await }
@@ -669,7 +691,12 @@ impl SiteAdapter for HarkAdapter {
         if text.trim().is_empty() && attachments.is_empty() {
             bail!("hark: nothing to send");
         }
-        let v = self.api(json!({"op": "send", "id": id.clone(), "message": text, "attachments": attachments})).await?;
+        // Stable hub-generated keys, one pair per logical message
+        // (P0-5): api_ms_lane retries clone this req, so a
+        // proven-not-reached retry reuses the same idempotencyKey
+        // instead of the page minting a fresh one per attempt.
+        let v = self.api(json!({"op": "send", "id": id.clone(), "message": text, "attachments": attachments,
+            "idempotencyKey": crate::util::new_uuid(), "responseMessageId": crate::util::new_uuid()})).await?;
         self.hist_cache.lock().remove(&id);
         // History ids are hash_id(native id); report in that space.
         Ok(v["messageId"].as_str().filter(|m| !m.is_empty()).map(hash_id))

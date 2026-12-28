@@ -1,6 +1,18 @@
 //! Small shared helpers: credential comparison and random hex ids/keys.
 use rand::RngCore;
 
+/// RFC 4122 v4 UUID from OS randomness: hub-generated idempotency
+/// keys (hark idempotencyKey/responseMessageId, muse message_hint_id,
+/// P0-5) — one per logical message, stable across hub-side retries.
+pub fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
+}
+
 pub(crate) fn rand_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
     rand::rngs::OsRng.fill_bytes(&mut b);
@@ -19,6 +31,15 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_uuid_is_v4_and_unique() {
+        let a = new_uuid();
+        let b = new_uuid();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+        assert_eq!(&a[14..15], "4", "version nibble: {a}");
+        assert!(matches!(&a[19..20], "8" | "9" | "a" | "b"), "variant nibble: {a}");
+    }
     #[test]
     fn ct_eq_never_matches_empty() {
         assert!(ct_eq("abcd", "abcd"));

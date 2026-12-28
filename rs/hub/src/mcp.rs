@@ -24,7 +24,7 @@ pub fn tools() -> Value {
     json!([
         {
             "name": "ask",
-            "description": "Send a message to a hark.com / muse.ai task as the user and wait for the reply. Returns the reply text; if a muse agent stops on a choice card, returns structured JSON with outcome=\"awaiting\" and the options (present them to the user, then call decide); hark approval cards are not yet supported. outcome=\"timeout\" means the message WAS sent but no reply arrived in time: do not resend, read_transcript later. Replies often take tens of seconds to minutes; set a generous client timeout (>= 900 s).",
+            "description": "Send a message to a hark.com / muse.ai task as the user and wait for the reply. Returns the reply text; if a muse agent stops on a choice card, returns structured JSON with outcome=\"awaiting\" and the options (present them to the user, then call decide); hark approval cards are not yet supported. outcome=\"timeout\" means the message WAS sent but no reply arrived in time: do not resend, read_transcript later. outcome=\"unknown\" means the send was issued but unconfirmed and may already have landed: do NOT resend, check read_transcript first. Replies often take tens of seconds to minutes; set a generous client timeout (>= 900 s).",
             "inputSchema": { "type": "object", "properties": {
                 "site": site_schema(), "task": task_schema(), "url": url_schema(),
                 "text": { "type": "string", "description": "Message text to send." },
@@ -49,7 +49,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a message to a task WITHOUT waiting for the reply. Fire-and-forget: delivery is not confirmed. Prefer ask when the reply matters.",
+            "description": "Send a message to a task WITHOUT waiting for the reply. structuredContent outcome=\"accepted\" confirms submission; outcome=\"unknown\" means it may already have been sent — do NOT resend, check read_transcript first. Prefer ask when the reply matters.",
             "inputSchema": { "type": "object", "properties": {
                 "site": site_schema(), "task": task_schema(), "url": url_schema(),
                 "text": { "type": "string", "description": "Message text to send." }
@@ -71,7 +71,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "decide",
-            "description": "Answer a pending muse choice card (hark approval decide is not supported yet and errors explicitly) in a task by picking one of its options, exactly as reported by ask (outcome=awaiting) or read_transcript. Only call after the user has explicitly chosen; never approve on the user's behalf. Returns no follow-up reply — poll read_transcript/status afterwards.",
+            "description": "Answer a pending muse choice card (hark approval decide is not supported yet and errors explicitly) in a task by picking one of its options, exactly as reported by ask (outcome=awaiting) or read_transcript. Only call after the user has explicitly chosen; never approve on the user's behalf. Returns no follow-up reply — poll read_transcript/status afterwards. outcome=\"unknown\" means the option may already have been sent: do NOT decide again, check read_transcript first.",
             "inputSchema": { "type": "object", "properties": {
                 "site": site_schema(), "task": task_schema(), "url": url_schema(),
                 "option": { "type": "string", "description": "The exact option string from the card." },

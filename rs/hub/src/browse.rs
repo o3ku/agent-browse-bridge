@@ -16,12 +16,76 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 const BUSY_MS: u64 = 20_000;
 const STUCK_MS: u64 = 90_000;
 
+/// Write-operation outcome (P0-5). `Accepted` is a confirmed success
+/// (the Ok path); a failure is either `Rejected` — provably not
+/// applied (never sent, queued past deadline, explicit page/server
+/// refusal), so the caller may retry — or `Unknown` — issued but
+/// unconfirmed (timeout/disconnect after the write reached the
+/// page/gateway/server), which must NEVER be auto-resent: check the
+/// transcript first. Typed, so it survives anyhow instead of being
+/// re-derived from message text at the API layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOutcome { Accepted, Rejected, Unknown }
+impl WriteOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self { WriteOutcome::Accepted => "accepted", WriteOutcome::Rejected => "rejected", WriteOutcome::Unknown => "unknown" }
+    }
+}
+
+/// A failed write with its outcome. Display is the plain message, so
+/// existing error text/logging is unchanged; `write_outcome()` /
+/// `is_write_unknown()` recover the structure from an anyhow chain.
+#[derive(Clone, Debug)]
+pub struct WriteError {
+    pub outcome: WriteOutcome,
+    pub message: String,
+}
+impl WriteError {
+    pub fn unknown(message: impl Into<String>) -> Self {
+        WriteError { outcome: WriteOutcome::Unknown, message: message.into() }
+    }
+    pub fn rejected(message: impl Into<String>) -> Self {
+        WriteError { outcome: WriteOutcome::Rejected, message: message.into() }
+    }
+}
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.message) }
+}
+impl std::error::Error for WriteError {}
+
+/// Outcome carried by an error chain, if any layer typed it.
+pub fn write_outcome(e: &anyhow::Error) -> Option<WriteOutcome> {
+    e.chain().find_map(|c| c.downcast_ref::<WriteError>().map(|w| w.outcome))
+}
+pub fn is_write_unknown(e: &anyhow::Error) -> bool {
+    write_outcome(e) == Some(WriteOutcome::Unknown)
+        || e.chain().any(|c| c.downcast_ref::<BrowseError>().is_some_and(|b| b.unknown_outcome))
+}
+/// Annotate a transport error from a write step (e.g. composer Enter):
+/// unknown-outcome transport failures become typed WriteError::unknown,
+/// answered refusals pass through as ordinary (rejected) errors.
+pub fn classify_write_error(e: anyhow::Error, context: &str) -> anyhow::Error {
+    if is_write_unknown(&e) {
+        anyhow!(WriteError::unknown(format!("{context}: {e}")))
+    } else { e }
+}
+/// Re-wrap `e` with a fuller message without losing an Unknown
+/// outcome (the api_ms_lane recovery branches annotate the original
+/// error; a plain bail! would strip the type P0-5 relies on).
+pub fn preserve_write_outcome(e: &anyhow::Error, message: String) -> anyhow::Error {
+    if is_write_unknown(e) { anyhow!(WriteError::unknown(message)) } else { anyhow!(message) }
+}
+
 #[derive(Clone, Debug)]
 pub struct BrowseError {
     pub tool: String,
     pub message: String,
     pub relay_down: bool,
     pub tab_hung: bool,
+    /// The request was issued and then lost (timeout/disconnect after
+    /// reaching the extension/relay): if it carried a write, its
+    /// outcome is unknown and it must not be repeated (P0-5).
+    pub unknown_outcome: bool,
 }
 
 impl std::fmt::Display for BrowseError {
@@ -33,7 +97,7 @@ impl std::error::Error for BrowseError {}
 
 impl BrowseError {
     pub(crate) fn msg(tool: &str, m: impl Into<String>) -> Self {
-        BrowseError { tool: tool.into(), message: m.into(), relay_down: false, tab_hung: false }
+        BrowseError { tool: tool.into(), message: m.into(), relay_down: false, tab_hung: false, unknown_outcome: false }
     }
     pub(crate) fn classify(mut self) -> Self {
         let m = self.message.to_ascii_lowercase();
@@ -304,7 +368,9 @@ impl Browse {
             Err(e) => {
                 let e = e.downcast::<BrowseError>().map(|b| b.classify()).unwrap_or_else(|_| BrowseError::msg(name, "relay error"));
                 let mut err = e;
-                if err.relay_down && self.auto_start {
+                // Never repeat a call whose outcome is unknown (P0-5),
+                // even if it also looks like relay_down.
+                if err.relay_down && !err.unknown_outcome && self.auto_start {
                     self.ensure_relay().await?;
                     match self.call_retry(name, args, timeout_ms, t0, &tab).await {
                         Ok(v) => {
@@ -375,7 +441,13 @@ impl Browse {
         };
         match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
             Ok(r) => r,
-            Err(_) => Err(anyhow!(BrowseError::msg(name, format!("timed out after {timeout_ms} ms waiting for page")))),
+            Err(_) => {
+                // Issued to the relay and unconfirmed (P0-5): a write
+                // behind this may still land — outcome unknown.
+                let mut e = BrowseError::msg(name, format!("timed out after {timeout_ms} ms waiting for page"));
+                e.unknown_outcome = true;
+                Err(anyhow!(e))
+            }
         }
     }
 
@@ -837,7 +909,6 @@ impl Browse {
                 return Err(anyhow!(e));
             }
         };
-        let _ = idempotent;
         let r = ext_send(ext, on_tab, &browser, &family, method, &params, deadline).await;
         let r = match r {
             // Never written (no connection for that browser): wait for THAT
@@ -849,7 +920,12 @@ impl Browse {
             // not_claimed/tab_gone means the extension refused BEFORE acting
             // on the page, so even non-idempotent methods (click/fill/upload)
             // are safe to retry once after reallocation.
-            Err(e) if matches!(e.code.as_str(), "not_claimed" | "tab_gone") && on_tab.is_none() => {
+            // not_claimed is refused before acting (safe for any method).
+            // tab_gone can also surface after an eval ran (host-permission
+            // classification when the tab navigated off-site), so a
+            // non-idempotent eval is NOT repeated on tab_gone (P0-5).
+            Err(e) if on_tab.is_none() && (e.code == "not_claimed"
+                || (e.code == "tab_gone" && !(method == "eval" && !idempotent))) => {
                 ext.reallocate(&browser, deadline).await;
                 let nap = (deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(300));
                 tokio::time::sleep(nap).await;
@@ -996,6 +1072,26 @@ fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static
 #[cfg(test)]
 mod ext_request_tests {
     use super::*;
+    #[test]
+    fn write_outcome_unknown_survives_wrapping_rejected_does_not() {
+        let unknown = anyhow!(WriteError::unknown("send timed out"));
+        assert!(is_write_unknown(&unknown));
+        assert_eq!(write_outcome(&unknown), Some(WriteOutcome::Unknown));
+        // Recovery-branch annotation keeps the type (P0-5).
+        let wrapped = preserve_write_outcome(&unknown, "send timed out (page recovered)".into());
+        assert!(is_write_unknown(&wrapped));
+        assert!(wrapped.to_string().contains("page recovered"));
+        let rejected = anyhow!(WriteError::rejected("unauthorized"));
+        assert!(!is_write_unknown(&rejected));
+        assert_eq!(write_outcome(&rejected), Some(WriteOutcome::Rejected));
+        assert!(!is_write_unknown(&preserve_write_outcome(&rejected, "unauthorized (annotated)".into())));
+        // Transport unknown-outcome flag counts even without WriteError.
+        let mut be = BrowseError::msg("eval", "timeout: timed out");
+        be.unknown_outcome = true;
+        assert!(is_write_unknown(&anyhow!(be)));
+        let classified = classify_write_error(anyhow!(BrowseError::msg("press", "not_actionable")), "enter");
+        assert!(!is_write_unknown(&classified), "answered refusal stays rejected");
+    }
     #[tokio::test]
     async fn tab_gate_high_lane_jumps_low_queue_and_diag_names_holder() {
         let gate = Arc::new(TabGate::default());
@@ -1174,7 +1270,7 @@ mod ext_request_tests {
         }
         let nc = anyhow!("{}", BrowseError::msg("eval", "not_connected: x"));
         assert!(!wake_probe_should_reopen(&nc));
-        let hung = anyhow!(BrowseError { tool: "eval".into(), message: "timeout: timed out".into(), relay_down: false, tab_hung: true });
+        let hung = anyhow!(BrowseError { tool: "eval".into(), message: "timeout: timed out".into(), relay_down: false, tab_hung: true, unknown_outcome: true });
         assert!(wake_probe_should_reopen(&hung));
         assert_eq!(error_code(&nc).as_deref(), Some("not_connected"));
     }

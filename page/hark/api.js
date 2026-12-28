@@ -119,13 +119,17 @@
           timezone: tz(),
           conversationId: req.id,
           message: req.message || '',
-          idempotencyKey: crypto.randomUUID(),
-          responseMessageId: crypto.randomUUID(),
+          // Hub-generated stable keys (P0-5): one per logical message,
+          // reused across any hub-side retry of the same request, so a
+          // resend after an unknown outcome dedupes server-side instead
+          // of double-posting. Fallback only for an older hub.
+          idempotencyKey: req.idempotencyKey || crypto.randomUUID(),
+          responseMessageId: req.responseMessageId || crypto.randomUUID(),
           expectedUserId: await userId(),
         };
         if (req.attachments && req.attachments.length) body.attachments = req.attachments;
         const r = await call('POST', `/api/messages/send?cid=${encodeURIComponent(req.id)}`, body);
-        return JSON.stringify({ ok: true, messageId: r.messageId, conversationId: r.conversationId });
+        return JSON.stringify({ ok: true, messageId: r.messageId, conversationId: r.conversationId, idempotencyKey: body.idempotencyKey });
       }
       case 'upload': {
         // Bytes were staged into window.__abHarkUpload[req.key] as base64
@@ -180,6 +184,12 @@
         throw new Error(`hark api: unknown op ${req.op}`);
     }
   } catch (e) {
-    return JSON.stringify({ error: String(e && e.message || e), status: e && e.status || 0 });
+    // Write outcome (P0-5): a network failure / 408 / 5xx after the
+    // request was issued may mean the server committed it — unknown,
+    // never auto-resend. An answered 4xx is a rejection.
+    const status = (e && e.status) || 0;
+    const write = ['send', 'create', 'rename', 'delete', 'archive', 'upload'].includes(req.op);
+    const outcome = write && (!status || status === 408 || status >= 500) ? 'unknown' : 'rejected';
+    return JSON.stringify({ error: String(e && e.message || e), status, outcome });
   }
 })()

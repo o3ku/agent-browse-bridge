@@ -198,6 +198,7 @@ hub → 扩展的事件有 `ping`（§7）与配对决定 `pair_result` / `pair_
 - **断线重连**：WS close/error 后扩展指数退避重试：1 s 起、翻倍、**封顶 10 s**、带随机抖动（防多浏览器同时重连撞车）。退避计数只在连接稳定存活 60 s 后清零：虚拟网卡抖动下短命连接（hello 成功数秒即断）继续翻倍退避，不以约 16 s 周期反复 claim/startup_check 形成重连风暴；手动 restart/配对立即重连不受影响。
 - **兜底唤醒**：worker 仍被回收时，`chrome.alarms` 每分钟唤醒检查连接状态，没连就重连。
 - **在途请求语义**：断线时未收到响应的请求，hub 按幂等性处理——幂等方法（`status`/`snapshot`/`navigate`/`reload`/`claim`/`open`/`close` 等）可在重连后重试；**非幂等方法（`click`/`press`/`fill`/`upload`，及上层 send）结果未知**（可能已生效），不重发，hub 必须先读页面状态（如 muse `read_state.saw_user`）再决定是否重试，避免重复发送。`eval` 由调用点声明幂等性。
+- **写操作 outcome（P0-5）**：accepted=已确认成功；rejected=证明未生效（未发出/排队过期/明确拒绝），可重试；unknown=已发出但未确认（写出后超时/断线、页面 gateway/服务端超时或 5xx），**禁止自动重发**，先读转录确认。扩展 dispatch 超时回 `error:{code:"timeout", outcome:"unknown"}` 并置 abandoned：handler 后续步骤（navigate 的 full navigation、eval 的 discarded 重试、click/fill/press/upload 等）必须在副作用前查 abandoned 并抛错，排队超时的旧写操作不得再落点；有副作用的 eval expression 不自动重试（只读 op 才可 discarded-wake 重试一次）。hub API 层透传结构化 `outcome:"unknown"`（`/api/ask`、session 写路由、MCP structuredContent），不降级为普通失败。幂等键由 hub 为每条逻辑消息生成并透传（hark `idempotencyKey`/`responseMessageId`、muse `message_hint_id`），page api 优先用传入值，hub 侧证明未到达的重试复用同一键。
 - **验收目标**（阶段 2 实测校准；hub 沿用 `on_call` trace 记录每调用点）：
 
 | 场景 | 目标 |
@@ -240,7 +241,7 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 
 连接断开（WS close / 判活超时）→ `relay_down=true`。
 
-错误响应统一 `{id, ok:false, error:{code, message}}`；`message` 面向诊断日志，不含页面正文与令牌；异常 message 截断 500 字。
+错误响应统一 `{id, ok:false, error:{code, message, outcome?}}`；`outcome:"unknown"` 仅 dispatch 超时（已发出未确认，§7）；`message` 面向诊断日志，不含页面正文与令牌；异常 message 截断 500 字。
 
 ## 10. 安全
 

@@ -985,7 +985,7 @@ impl Sessions {
         // {outcome:"awaiting", awaiting, options, text:<partial>} instead of a fake empty "done".
         let awaiting: Arc<Mutex<Option<ApprovalRequest>>> = Arc::new(Mutex::new(None));
         let awaiting2 = awaiting.clone();
-        let (reply, timed_out) = self.hub.with_site(&r.site, |a| async move {
+        let (reply, timed_out, unknown_send) = self.hub.with_site(&r.site, |a| async move {
             a.ensure_ready().await?;
             // Page follow (PR #14): hark tracks a non-current
             // conversation by id, so ask does not steal the page;
@@ -1000,7 +1000,17 @@ impl Sessions {
             let boundary = a.read_state(&text2, None, None).await
                 .map(|s| s.boundary())
                 .map_err(|e| anyhow!("发送前基线读取失败，未发送（可重试）：{e}"))?;
-            let sent_id = a.send(&text2).await?;
+            // Write outcome (P0-5): an unknown send (issued but
+            // unconfirmed) is NOT an ordinary failure and must not be
+            // resent — surface it as outcome="unknown" below. A
+            // rejected send (provably not applied) stays an error.
+            let sent_id = match a.send(&text2).await {
+                Ok(id) => id,
+                Err(e) if crate::browse::is_write_unknown(&e) => {
+                    return Ok((String::new(), false, Some(e.to_string())));
+                }
+                Err(e) => return Err(e),
+            };
             let (text_out, timed_out, _ms, _interrupted) = wait_reply(a.clone(), &text2, &boundary, sent_id.as_deref(), &tracker, |s| {
                 if let Some(ap) = &s.approval {
                     hub.approvals.lock().insert(chat_key2.clone(), crate::hub::Pending { site: r.site.clone(), task: task.clone(), approval: ap.clone() });
@@ -1009,8 +1019,13 @@ impl Sessions {
                 }
                 true
             }).await?;
-            Ok((text_out, timed_out))
+            Ok((text_out, timed_out, None))
         }, None).await?;
+        if let Some(err) = unknown_send {
+            self.hub.bus.log("error", format!("{chat_key} send outcome unknown (do not resend): {err}"));
+            self.hub.bus.reply(json!({ "ts": crate::hub::Bus::now(), "channel": "web", "chatKey": chat_key, "text": "", "timedOut": false, "outcome": "unknown", "error": err, "site": r.site, "task": task_name }));
+            return Ok(json!({ "outcome": "unknown", "text": "", "error": err, "doNotResend": true, "timedOut": false, "elapsedMs": t0.elapsed().as_millis() as u64 }));
+        }
         let label = if reply.is_empty() { 0 } else { reply.chars().count() };
         let secs = t0.elapsed().as_secs();
         let pending = awaiting.lock().take();
