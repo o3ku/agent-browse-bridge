@@ -223,6 +223,11 @@ enum SendRefused {
     Closed,
 }
 
+// A confirmed tab switch on the same socket also invalidates pending recovery.
+// A -> B -> A must not resurrect the first A's results. Never send the epoch to Chrome.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ConfirmedClaim { tab_id: i64, epoch: u64 }
+static NEXT_CLAIM_EPOCH: AtomicU64 = AtomicU64::new(1);
 /// One live connection (= one browser). Every field is shared; clones are handles to the same socket.
 #[derive(Clone)]
 pub struct Conn {
@@ -246,7 +251,7 @@ pub struct Conn {
     /// optimistic allocation intent; page methods gate on THIS, so a
     /// register-time probe can never eval before the claim lands
     /// (April 2026-12-25 h-1 not_claimed).
-    claim_confirmed: Arc<Mutex<HashMap<String, i64>>>,
+    claim_confirmed: Arc<Mutex<HashMap<String, ConfirmedClaim>>>,
     /// In-flight claim allocation (family -> (tabId,url)): repeated
     /// tabs events / reallocate must not emit duplicate claim frames.
     claim_inflight: Arc<Mutex<HashMap<String, (i64, String)>>>,
@@ -258,6 +263,13 @@ pub struct Conn {
     /// with no claim_tab yet is "opening", not "needs reopening", until this
     /// goes stale.
     opening: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+// A caller can be dropped by a higher-level deadline or a superseding connection
+// before Conn::call's own timeout runs. Never keep its sender until disconnect.
+struct PendingCall<'a> { conn: &'a Conn, id: &'a str }
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) { self.conn.pending.lock().remove(self.id); }
 }
 
 impl Conn {
@@ -286,36 +298,44 @@ impl Conn {
         let id = format!("h-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id.clone(), tx);
+        let _pending = PendingCall { conn: self, id: &id };
         match self.send_text(&json!({ "id": id, "method": method, "params": params, "deadlineMs": budget_ms }).to_string()) {
             Ok(()) => {}
-            Err(SendRefused::TooLarge) => {
-                self.pending.lock().remove(&id);
-                return Err(ExtError::new("too_large", format!("{method}: request frame exceeds the 1 MiB hub -> extension cap")));
-            }
-            Err(SendRefused::Closed) => {
-                self.pending.lock().remove(&id);
-                return Err(ExtError::not_connected(&self.browser_id));
-            }
+            Err(SendRefused::TooLarge) => return Err(ExtError::new("too_large", format!("{method}: request frame exceeds the 1 MiB hub -> extension cap"))),
+            Err(SendRefused::Closed) => return Err(ExtError::not_connected(&self.browser_id)),
         }
         match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err(ExtError::disconnected(&self.browser_id)),
             Err(_) => {
-                self.pending.lock().remove(&id);
-                // Written to a live socket, then unconfirmed (P0-5):
-                // sent + outcome unknown, never auto-repeated.
+                // PendingCall (dropped on any exit from call) already removed the entry; a timeout after
+                // dispatch means sent + outcome unknown (P0-5): never auto-repeated.
                 let mut e = ExtError::new("timeout", format!("timed out after {budget_ms} ms waiting for page ({method})"));
-                e.sent = true;
+                e.sent = true; // the request was dispatched; timeout does not imply that it did not run
                 e.unknown_outcome = true;
                 Err(e)
             }
         }
     }
     fn mark_claim_confirmed(&self, family: &str, tab_id: i64) {
-        self.claim_confirmed.lock().insert(family.to_string(), tab_id);
-        self.claim_tab.lock().insert(family.to_string(), tab_id);
+        {
+            let mut confirmed = self.claim_confirmed.lock();
+            if confirmed.get(family).map(|c| c.tab_id) != Some(tab_id) {
+                confirmed.insert(family.to_string(), ConfirmedClaim {
+                    tab_id, epoch: NEXT_CLAIM_EPOCH.fetch_add(1, Ordering::Relaxed),
+                });
+            }
+            self.claim_tab.lock().insert(family.to_string(), tab_id);
+        }
         self.claim_inflight.lock().remove(family);
         self.claim_notify.notify_waiters();
+    }
+    fn recovery_claim(&self, family: &str) -> Option<ConfirmedClaim> {
+        let c = self.claim_confirmed.lock().get(family).copied()?;
+        (self.claim_tab.lock().get(family) == Some(&c.tab_id)).then_some(c)
+    }
+    pub fn recovery_epoch(&self, family: &str) -> Option<u64> {
+        self.recovery_claim(family).map(|c| c.epoch)
     }
     fn clear_claim_state(&self, family: &str) {
         self.claim_confirmed.lock().remove(family);
@@ -1299,6 +1319,26 @@ impl ExtRegistry {
             | "click" | "press" | "fill" | "upload" | "upload_begin" | "upload_chunk"
             | "upload_commit" | "upload_abort") {
             self.wait_claim(&conn, family, deadline).await?;
+            if matches!(method, "reload" | "recover_runtime") {
+                if self.paused_target(&conn, family) {
+                    return Err(ExtError::new("debugger_paused", "用户已暂停调试附着，请在扩展选项页恢复"));
+                }
+                let changed = || ExtError::new("claim_changed", "恢复期间目标标签页已切换");
+                let target = conn.recovery_claim(family).ok_or_else(changed)?;
+                if let Some(o) = params.as_object_mut() {
+                    if o.remove("_claimEpoch").is_some_and(|epoch| epoch.as_u64() != Some(target.epoch)) {
+                        return Err(changed());
+                    }
+                    o.insert("expectedTabId".into(), json!(target.tab_id));
+                }
+                let reply = conn.call(method, params, deadline).await?;
+                if self.conn(browser).and_then(|c| c.recovery_claim(family)) != Some(target) {
+                    let mut e = changed();
+                    e.sent = true;
+                    return Err(e);
+                }
+                return Ok(reply);
+            }
         }
         conn.call(method, params, deadline).await
     }
@@ -1380,10 +1420,13 @@ impl ExtRegistry {
     /// acknowledge a claim for `family`, triggering allocation once
     /// tabs are known. On expiry the request is NOT sent: queued
     /// timeout, page not contacted — never a not_claimed eval.
-    async fn wait_claim(&self, conn: &Arc<Conn>, family: &str, deadline: Instant)
+    pub(crate) async fn wait_claim(&self, conn: &Arc<Conn>, family: &str, deadline: Instant)
         -> std::result::Result<(), ExtError> {
         loop {
             if conn.claim_confirmed.lock().contains_key(family) { return Ok(()); }
+            if self.paused_target(conn, family) {
+                return Err(ExtError::new("debugger_paused", "用户已暂停调试附着，请在扩展选项页恢复"));
+            }
             // Trigger allocation ourselves when tabs are known but no
             // claim is in flight (register probe raced the tabs event,
             // or claim tab closed): waiting alone would burn the whole
@@ -1408,6 +1451,24 @@ impl ExtRegistry {
             let _ = tokio::time::timeout(remain.min(Duration::from_millis(250)), notified).await;
         }
     }
+    // The extension is authoritative. Its tab report also lets the Hub avoid
+    // waiting a full claim deadline or sending periodic recovery to a paused tab.
+    fn paused_target(&self, conn: &Conn, family: &str) -> bool {
+        let Some(host) = family_host(family) else { return false };
+        let confirmed = conn.claim_confirmed.lock().get(family).map(|c| c.tab_id);
+        let last = self.last_urls.lock().get(&*conn.browser_id).and_then(|m| m.get(family)).cloned()
+            .or_else(|| conn.claims.lock().get(family).cloned());
+        let tabs = conn.tabs.lock();
+        if !tabs.iter().any(|t| t["debuggerPaused"] == true) { return false; }
+        let target = if let Some(id) = confirmed {
+            tabs.iter().find(|t| tab_id_of(t.get("tabId")) == Some(id))
+        } else {
+            let cands: Vec<_> = tabs.iter().filter(|t| t["url"].as_str().is_some_and(|u| host_in_url(u, host))).collect();
+            pick_claim(&cands, last.as_deref(), family)
+        };
+        target.is_some_and(|t| t["debuggerPaused"] == true)
+    }
+
     fn allocate_claims(self: &Arc<Self>, conn: &Arc<Conn>) {
         // Only the extension driver allocates: with `driver: browse` a stray
         // paired extension connecting must not claim/open tabs behind the relay.
@@ -1425,9 +1486,10 @@ impl ExtRegistry {
             let current = conn.claims.lock().get(&b.family).cloned();
             match pick_claim(&cands, last.get(&b.family).or(current.as_ref()).map(String::as_str), &b.family) {
                 Some(t) => {
+                    if t["debuggerPaused"] == true { continue; } // no re-claim or replacement tab until explicit resume
                     let Some(tab_id) = tab_id_of(t.get("tabId")).filter(|id| *id > 0) else { continue };
                     let url = t.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let unchanged = conn.claim_confirmed.lock().get(&b.family) == Some(&tab_id)
+                    let unchanged = conn.claim_confirmed.lock().get(&b.family).map(|c| c.tab_id) == Some(tab_id)
                         && current.as_deref() == Some(url.as_str());
                     if unchanged { continue; }
                     if conn.claim_inflight.lock().get(&b.family) == Some(&(tab_id, url.clone())) { continue; }
@@ -1458,7 +1520,8 @@ impl ExtRegistry {
                         if let Ok(v) = &r {
                             // Only if this open is still the family's claim (a newer claim/open may have won).
                             let still_open = c2.claims.lock().get(&fam).is_some_and(|u| Some(u.as_str()) == family_home(&fam));
-                            if let (true, Some(id)) = (still_open, tab_id_of(v.get("tabId"))) { c2.claim_tab.lock().insert(fam.clone(), id); }
+                            if !still_open || c2.claim_inflight.lock().contains_key(&fam) { return; }
+                            if let Some(id) = tab_id_of(v.get("tabId")) { c2.claim_tab.lock().insert(fam.clone(), id); }
                         }
                         reg.claim_done(&c2, &fam, "open", None, r);
                     });
@@ -1470,6 +1533,12 @@ impl ExtRegistry {
     /// optimistic bookkeeping back and schedules a retry (the next tabs
     /// event may be minutes away, and a not_claimed call is waiting on us).
     fn claim_done(self: &Arc<Self>, conn: &Arc<Conn>, family: &str, method: &'static str, tab_id: Option<i64>, r: std::result::Result<Value, ExtError>) {
+        // Allocation is asynchronous: an old success or failure must not
+        // overwrite a newer target or remove its in-flight claim.
+        if self.conn(&conn.browser_id).is_none_or(|live| live.generation != conn.generation) { return; }
+        if let Some(id) = tab_id {
+            if conn.claim_tab.lock().get(family) != Some(&id) { return; }
+        }
         let key = format!("{}:{family}", conn.browser_id);
         match r {
             Ok(v) => {
@@ -1488,7 +1557,7 @@ impl ExtRegistry {
                 conn.claim_inflight.lock().remove(family);
                 conn.claim_notify.notify_waiters();
                 rollback_claim(conn, family, tab_id, &self.status_cache);
-                if e.code == "not_connected" { return; }
+                if matches!(e.code.as_str(), "not_connected" | "debugger_paused") { return; }
                 let attempts = {
                     let mut m = self.claim_retry.lock();
                     let entry = m.entry(key.clone()).or_insert((0, Instant::now()));
@@ -1540,7 +1609,7 @@ impl ExtRegistry {
                 *conn.tabs.lock() = params.get("tabs").and_then(|t| t.as_array()).cloned().unwrap_or_default();
                 let live: Vec<i64> = conn.tabs.lock().iter().filter_map(|t| tab_id_of(t.get("tabId"))).collect();
                 conn.claim_tab.lock().retain(|_, id| live.contains(id));
-                conn.claim_confirmed.lock().retain(|_, id| live.contains(id));
+                conn.claim_confirmed.lock().retain(|_, c| live.contains(&c.tab_id));
                 conn.claim_inflight.lock().retain(|_, (id, _)| live.contains(id));
                 self.allocate_claims(conn);
                 *conn.tabs_seen.lock() = true;
@@ -1565,7 +1634,8 @@ impl ExtRegistry {
                     let tab_id = tab_id_of(params.get("tabId")).filter(|id| *id > 0);
                     if let Some(tab_id) = tab_id {
                         if host_in_url(&url, family_host(family).unwrap_or(""))
-                            && conn.claim_confirmed.lock().get(family) != Some(&tab_id)
+                            && !conn.tabs.lock().iter().any(|t| tab_id_of(t.get("tabId")) == Some(tab_id) && t["debuggerPaused"] == true)
+                            && conn.claim_confirmed.lock().get(family).map(|c| c.tab_id) != Some(tab_id)
                             && conn.claim_inflight.lock().get(family).map(|(id, _)| *id) != Some(tab_id) {
                             conn.claim_inflight.lock().insert(family.to_string(), (tab_id, url.clone()));
                             conn.claims.lock().insert(family.to_string(), url.clone());
@@ -2448,6 +2518,115 @@ mod ws_tests {
 
     const ORIGIN: &str = concat!("chrome-extension://", "oioobjpeceegppmpkkbgbhipgfhcaiip");
 
+    // Fault injection on the real loopback transport. A frame observed by the fake
+    // extension is the barrier: no sleeps to guess when a call has been sent.
+    async fn fault_socket(reg: &Arc<ExtRegistry>, addr: std::net::SocketAddr, key: &str) -> (Ext, Arc<Conn>) {
+        let (mut ext, _) = Ext::connect(addr, "edge-x", key, Some(ORIGIN)).await.unwrap();
+        ext.hello(key, json!(3)).await;
+        assert_eq!(ext.recv().await["ok"], true);
+        let conn = reg.conn("edge-x").unwrap();
+        (ext, conn)
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_drops_pending_and_late_reply_cannot_complete_next_call() {
+        let (reg, _dir) = registry(Duration::from_secs(3600));
+        let key = reg.create_token("test").unwrap().key;
+        let (mut ext, conn) = fault_socket(&reg, spawn_hub(reg.clone()).await, &key).await;
+        let first = call(&reg, "status", json!({}), 5_000);
+        let (old, _) = ext.expect_request("status").await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(conn.pending.lock().is_empty(), "no response and no disconnect needed for cleanup");
+        let next = call(&reg, "status", json!({}), 5_000);
+        let (current, _) = ext.expect_request("status").await;
+        assert_ne!(current, old);
+        ext.answer(&old, json!({"seq": 1})).await;
+        ext.answer(&current, json!({"seq": 2})).await;
+        assert_eq!(next.await.unwrap().unwrap()["seq"], 2);
+        assert!(conn.pending.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_dispatch_does_not_replay_into_replacement_socket() {
+        let (reg, _dir) = registry(Duration::from_secs(3600));
+        let key = reg.create_token("test").unwrap().key;
+        let addr = spawn_hub(reg.clone()).await;
+        let (mut ext, old) = fault_socket(&reg, addr, &key).await;
+        let caller = old.clone();
+        let sent = tokio::spawn(async move { caller.call("click", json!({"site":"muse"}), soon(5_000)).await });
+        let (old_id, _) = ext.expect_request("click").await;
+        let (mut replacement, new) = fault_socket(&reg, addr, &key).await;
+        assert_eq!(ext.recv_close().await, CLOSE_SUPERSEDED);
+        let err = sent.await.unwrap().unwrap_err();
+        assert!(err.sent && !err.queued && err.code == "disconnected");
+        assert!(old.pending.lock().is_empty());
+        let current = call(&reg, "status", json!({}), 5_000);
+        let frame = replacement.recv().await;
+        assert_eq!(frame["method"], "status", "no replay before the next request");
+        let id = frame["id"].as_str().unwrap();
+        assert_eq!(id, old_id, "request ids restart per connection");
+        old.resolve(&old_id, Ok(json!("stale")));
+        replacement.answer(id, json!("fresh")).await;
+        assert_eq!(current.await.unwrap().unwrap(), "fresh");
+        assert!(new.pending.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_socket_claim_switch_rejects_queued_reload_and_stale_recovery_reply() {
+        let (reg, _dir) = registry(Duration::from_secs(3600));
+        let key = reg.create_token("test").unwrap().key;
+        let (mut ext, conn) = fault_socket(&reg, spawn_hub(reg.clone()).await, &key).await;
+        conn.mark_claim_confirmed("muse", 7);
+        let first = conn.recovery_epoch("muse").unwrap();
+        conn.mark_claim_confirmed("muse", 7);
+        assert_eq!(conn.recovery_epoch("muse"), Some(first));
+        let op = call(&reg, "recover_runtime", json!({"_claimEpoch":first}), 5000);
+        let (id, p) = ext.expect_request("recover_runtime").await;
+        assert_eq!(p["expectedTabId"], 7);
+        assert!(p.get("_claimEpoch").is_none());
+        conn.mark_claim_confirmed("muse", 8);
+        let second = conn.recovery_epoch("muse").unwrap();
+        reg.claim_done(&conn, "muse", "claim", Some(7), Ok(json!({"tabId":7})));
+        reg.claim_done(&conn, "muse", "claim", Some(7), Err(ExtError::new("tab_gone", "old tab")));
+        assert_eq!(conn.recovery_epoch("muse"), Some(second));
+        conn.mark_claim_confirmed("muse", 7);
+        assert_ne!(conn.recovery_epoch("muse"), Some(first));
+        ext.answer(&id, json!({"recovered":true})).await;
+        let e = op.await.unwrap().unwrap_err();
+        assert_eq!(e.code, "claim_changed");
+        assert!(e.sent);
+        let e = call(&reg, "reload", json!({"_claimEpoch":first}), 500).await.unwrap().unwrap_err();
+        assert_eq!(e.code, "claim_changed");
+        assert!(!e.sent);
+    }
+    #[tokio::test]
+    async fn paused_tab_skips_reclaim_and_recovery_until_tab_report_resumes_it() {
+        let (reg, _dir) = registry(Duration::from_secs(3600));
+        let key = reg.create_token("test").unwrap().key;
+        let (mut ext, conn) = fault_socket(&reg, spawn_hub(reg.clone()).await, &key).await;
+        let mut page = json!({"tabId":7, "url":"https://muse.ai/", "marked":true, "debuggerPaused":true});
+        let other = json!({"tabId":8, "url":"https://hark.com/chat", "marked":true});
+        reg.on_event(&conn, "tabs", json!({"tabs":[page, other]}));
+        let (id, p) = ext.expect_request("claim").await;
+        assert_eq!(p["site"], "hark");
+        ext.answer(&id, p).await;
+        for method in ["recover_runtime", "reload"] {
+            let e = reg.call("edge-x", "muse", method, json!({}), soon(500)).await.unwrap_err();
+            assert_eq!(e.code, "debugger_paused");
+            assert!(!e.sent);
+        }
+        page.as_object_mut().unwrap().remove("debuggerPaused");
+        reg.on_event(&conn, "tabs", json!({"tabs":[page, other]}));
+        let (id, p) = ext.expect_request("claim").await;
+        assert_eq!(p["tabId"], 7);
+        ext.answer(&id, p).await;
+        let op = call(&reg, "reload", json!({}), 5_000);
+        let (id, _) = ext.expect_request("reload").await;
+        ext.answer(&id, json!({"ok":true})).await;
+        assert_eq!(op.await.unwrap().unwrap()["ok"], true);
+    }
+
     /// Hub self-update staged a newer extension: a connected extension older than the bundled manifest is
     /// asked (once per hub process per browser) to reload itself; a same-version one is left alone.
     #[tokio::test]
@@ -2548,7 +2727,10 @@ mod ws_tests {
         assert_eq!(e.code, "timeout"); assert!(e.to_browse("navigate").tab_hung);
         let h = call(&reg, "eval", json!({ "expression": "slow()" }), 150);
         let (id, _) = ext.expect_request("eval").await;
-        assert_eq!(h.await.unwrap().unwrap_err().code, "timeout");
+        let timeout = h.await.unwrap().unwrap_err();
+        assert_eq!(timeout.code, "timeout");
+        assert!(timeout.sent && !timeout.queued, "deadline expired after dispatch");
+        assert!(!reg.conn("edge-x").unwrap().pending.lock().contains_key(&id), "timed-out request removed independently of other sites");
         ext.answer(&id, json!({ "value": "late" })).await;
         let h = call(&reg, "eval", json!({ "expression": "2+2" }), 5_000);
         let (id, _) = ext.expect_request("eval").await;

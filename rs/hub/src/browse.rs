@@ -883,7 +883,7 @@ impl Browse {
             .or_else(|| args.get("id").and_then(|t| t.as_str()))
             .unwrap_or("").to_string();
         if touch && !tab.is_empty() { self.last_call.lock().insert(tab.clone(), Instant::now()); }
-        let (method, params, mut idempotent) = match ext_request(name, &args) {
+        let (method, mut params, mut idempotent) = match ext_request(name, &args) {
             Ok(Some(x)) => x,
             Ok(None) => return Ok(ext.status_json()),
             Err(e) => { self.trace(name, &tab, t0, false, Some(&e.message)); return Err(anyhow!(e)); }
@@ -899,6 +899,14 @@ impl Browse {
             .or_else(|| if on_tab.is_some() { None } else { self.tab_browser.lock().get(&tab).cloned() })
             .or_else(|| if on_tab.is_some() { None } else { ext.browser_for(&family) })
             .unwrap_or_default();
+        // Pin the target before queueing. Never retarget a pending reload or
+        // recovery after a claim switch or a retry on a replacement socket.
+        if matches!(method, "reload" | "recover_runtime") {
+            let Some(epoch) = ext.conn(&browser).and_then(|c| c.recovery_epoch(&family)) else {
+                return Err(anyhow!(BrowseError::msg(name, "claim_changed: 没有已确认的恢复目标")));
+            };
+            params["_claimEpoch"] = json!(epoch);
+        }
         let chain = self.chain(&tab);
         // Queueing counts against the deadline (see relay path).
         let _permit = match chain.acquire(name, high, deadline).await {
@@ -1009,7 +1017,7 @@ pub(crate) fn family_for_url(url: &str) -> Option<&'static str> {
 pub fn error_code(e: &anyhow::Error) -> Option<String> {
     const CODES: &[&str] = &["not_connected", "not_claimed", "tab_gone", "timeout", "disconnected",
         "unauthorized", "duplicate_browser", "proto_mismatch", "unknown_method", "invalid_params",
-        "too_large", "internal", "eval_error", "stale_ref", "debugger_busy", "not_actionable"];
+        "too_large", "internal", "eval_error", "stale_ref", "debugger_busy", "debugger_paused", "tab_active", "claim_changed", "not_actionable"];
     let m = e.downcast_ref::<BrowseError>().map(|b| b.message.clone()).unwrap_or_else(|| e.to_string());
     // Message is `code: …`; a stringified BrowseError is `tool: code: …`.
     m.split(':').map(str::trim).find(|seg| CODES.contains(seg)).map(str::to_string)
@@ -1020,7 +1028,7 @@ pub fn error_code(e: &anyhow::Error) -> Option<String> {
 /// just churns tabs and masks the real cause.
 pub fn wake_probe_should_reopen(e: &anyhow::Error) -> bool {
     match error_code(e).as_deref() {
-        Some("not_connected" | "not_claimed" | "unauthorized" | "duplicate_browser" | "proto_mismatch") => false,
+        Some("not_connected" | "not_claimed" | "unauthorized" | "duplicate_browser" | "proto_mismatch" | "tab_active" | "debugger_paused") => false,
         _ => tab_hung(e),
     }
 }
@@ -1032,7 +1040,7 @@ fn ext_request(name: &str, args: &Value) -> std::result::Result<Option<(&'static
     let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     Ok(Some(match name {
         "eval" => ("eval", json!({ "expression": s("expression") }), true),
-        "navigate" if args.get("reload").and_then(|r| r.as_bool()).unwrap_or(false) => ("reload", json!({}), true),
+        "navigate" if args.get("reload").and_then(|r| r.as_bool()).unwrap_or(false) => ("reload", json!({"skipIfActive":true}), true),
         "navigate" => ("navigate", json!({ "url": s("url"), "mode": args.get("mode").cloned().unwrap_or(json!("")) }), true),
         "recover_runtime" => ("recover_runtime", json!({
             "reason": s("reason"),
