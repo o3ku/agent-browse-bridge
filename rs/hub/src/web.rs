@@ -76,8 +76,42 @@ fn bearer_of(req: &Request<Incoming>) -> &str {
 /// Console token only (header or ?token= for SSE): the one credential for every /api/* route
 /// and /mcp. (Directed remote keys were removed with federation; cross-machine browsers pair
 /// through the dedicated extension instead, which authenticates on /api/ext by its own token.)
-fn console_authorized(deps: &WebDeps, req: &Request<Incoming>, query: &str) -> bool {
-    console_token_ok(&deps.token, bearer_of(req), query)
+/// Failed console auth attempts per peer IP: (window start, failures).
+/// Brute-forcing the console token gets throttled and logged.
+static AUTH_FAILS: Mutex<Option<HashMap<std::net::IpAddr, (std::time::Instant, u32)>>> = Mutex::new(None);
+
+/// Max failed console auth attempts per peer IP per 60 s window; beyond it
+/// every attempt from that IP is refused (even with the right token) until
+/// the window expires, so online guessing is capped at ~30/min/IP.
+const AUTH_FAIL_LIMIT: u32 = 30;
+
+fn console_authorized(deps: &WebDeps, req: &Request<Incoming>, query: &str, peer: SocketAddr) -> bool {
+    let now = std::time::Instant::now();
+    {
+        let mut guard = AUTH_FAILS.lock();
+        let map = guard.get_or_insert_with(HashMap::new);
+        if let Some(entry) = map.get_mut(&peer.ip()) {
+            if now.duration_since(entry.0) > std::time::Duration::from_secs(60) {
+                *entry = (now, 0);
+            } else if entry.1 >= AUTH_FAIL_LIMIT {
+                return false;
+            }
+        }
+        // Bound the map: drop expired windows once it grows past a LAN's worth of peers.
+        if map.len() > 1024 {
+            map.retain(|_, (start, _)| now.duration_since(*start) <= std::time::Duration::from_secs(60));
+        }
+    }
+    if console_token_ok(&deps.token, bearer_of(req), query) { return true; }
+    let mut guard = AUTH_FAILS.lock();
+    let map = guard.get_or_insert_with(HashMap::new);
+    let entry = map.entry(peer.ip()).or_insert((now, 0));
+    if now.duration_since(entry.0) > std::time::Duration::from_secs(60) { *entry = (now, 0); }
+    entry.1 += 1;
+    if entry.1 == AUTH_FAIL_LIMIT {
+        eprintln!("web: console auth throttled for {} ({} failures in 60s, possible token brute force)", peer.ip(), entry.1);
+    }
+    false
 }
 
 /// Pure core of console_authorized: only the console token itself passes; an empty
@@ -264,7 +298,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
                 }
             });
         }
-        if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
+        if !console_authorized(&deps, &req, &query, peer) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
         // Token list + pending pair requests live only here (console token): /api/status gets the
         // token-free status_json (review of PR #6, must-fix 1).
         if method == Method::GET && path == "/api/ext" {
@@ -327,7 +361,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         return Ok(eresp(StatusCode::NOT_FOUND, "unknown /api/ext op"));
     }
 
-    if !console_authorized(&deps, &req, &query) {
+    if !console_authorized(&deps, &req, &query, peer) {
         return Ok(eresp(StatusCode::UNAUTHORIZED, "unauthorized"));
     }
 
@@ -344,7 +378,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         return Ok(jresp(StatusCode::OK, u.snapshot()));
     }
     if method == Method::POST && path == "/api/update" {
-        if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
+        if !console_authorized(&deps, &req, &query, peer) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
         // Download the latest release and hand it to the supervisor, which swaps it in and restarts the hub.
         return Ok(match deps.updater.install().await {
             Ok(v) => jresp(StatusCode::OK, json!({ "ok": true, "installing": v, "note": "supervisor restarts the hub into the new version" })),
@@ -352,7 +386,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         });
     }
     if method == Method::POST && path == "/api/restart" {
-        if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
+        if !console_authorized(&deps, &req, &query, peer) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
         // Busy guard (race-proof half; the console checks reply-busy itself and asks): an MCP call in
         // flight or a pending pair request would be cut by the restart, so refuse unless the console
         // confirmed with {force:true} after naming what is busy. Pending pairs re-request after the
@@ -394,7 +428,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         return Ok(jresp(StatusCode::OK, json!({ "items": items })));
     }
     if method == Method::GET && path == "/api/config" {
-        if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
+        if !console_authorized(&deps, &req, &query, peer) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
         let cfg = std::fs::read_to_string(&deps.cfg_path).unwrap_or_default();
         let mut v: Value = serde_yaml::from_str(&cfg).unwrap_or(Value::Null);
         // Removed federation sections never round-trip: not shown, and the console's next
@@ -404,7 +438,7 @@ async fn handle_inner(req: Request<Incoming>, deps: Arc<WebDeps>, peer: SocketAd
         return Ok(jresp(StatusCode::OK, json!({ "path": deps.cfg_path, "config": v })));
     }
     if method == Method::PUT && path == "/api/config" {
-        if !console_authorized(&deps, &req, &query) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
+        if !console_authorized(&deps, &req, &query, peer) { return Ok(eresp(StatusCode::UNAUTHORIZED, "console token required")); }
         let body = match read_body(req).await { Ok(b) => b, Err(()) => return Ok(eresp(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")) };
         let Ok(mut v) = serde_json::from_slice::<Value>(&body) else { return Ok(eresp(StatusCode::BAD_REQUEST, "bad json")) };
         // Same lock as ext persist: a save racing a pair mint/revoke must not
