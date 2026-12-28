@@ -246,7 +246,7 @@ impl MuseAdapter {
             if lane == Lane::User && !exhausted {
                 // The user is waiting: act on the page's own gateway state now (2026-12-28) instead of a
                 // debugger recovery that cannot help a given-up gateway under a permanent attachment.
-                if let Some(r) = self.user_gateway_fast_path(&req, budget_ms, heartbeat).await { return r; }
+                if let Some(r) = self.user_gateway_fast_path(&req, budget_ms, heartbeat, &msg).await { return r; }
             }
             if exhausted {
                 // The page's gateway client has stopped trying: no attach can revive it, only a reload.
@@ -655,16 +655,31 @@ impl MuseAdapter {
     /// A write is never resent: the reload dropped whatever the page had queued, but the hub cannot prove
     /// it never drained — the user checks the thread and re-sends. None = nothing applied, the caller's
     /// ladder continues with the original error.
-    async fn user_gateway_fast_path(&self, req: &Value, budget_ms: u64, heartbeat: bool) -> Option<Result<Value>> {
+    async fn user_gateway_fast_path(&self, req: &Value, budget_ms: u64, heartbeat: bool, msg: &str) -> Option<Result<Value>> {
         let op = req["op"].as_str().unwrap_or("").to_string();
         let write = is_write_op(&op);
-        let mut action = fast_path_action(self.gateway_state_now().await.as_ref().map(|(c, s)| (*c, s.as_str())));
+        // The page's state as the ping sees it; a ping can be starved by a background recovery holding the tab's
+        // eval queue (2026-12-28 10:07: 3 s timeout behind a settle), so the op's own error carries the state too.
+        let from_msg = |m: &str| -> Option<(bool, String)> {
+            if m.contains("connectionState=error") { Some((false, "error".into())) }
+            else if m.contains("connectionState=connecting") || m.contains("before Noise connected") { Some((false, "connecting".into())) }
+            else { None }
+        };
+        let mut pinged = self.gateway_state_now().await;
+        let mut state = pinged.clone().or_else(|| from_msg(msg));
+        let mut action = fast_path_action(state.as_ref().map(|(c, s)| (*c, s.as_str())));
+        (self.ctx.log)(format!("op=fast_path site={} muse_op={} ping={} state={} action={}", self.ctx.site, op,
+            pinged.as_ref().map(|(c, s)| format!("{c}/{s}")).unwrap_or_else(|| "none".into()),
+            state.as_ref().map(|(_, s)| s.as_str()).unwrap_or("?"),
+            action.map(|a| format!("{a:?}")).unwrap_or_else(|| "ladder".into())));
         if action == Some(FastPath::WaitClient) {
             // The page's client is still retrying: do not reload under it, but the user is waiting.
             let t0 = std::time::Instant::now();
             while t0.elapsed() < std::time::Duration::from_secs(4) {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                action = fast_path_action(self.gateway_state_now().await.as_ref().map(|(c, s)| (*c, s.as_str())));
+                pinged = self.gateway_state_now().await;
+                state = pinged.clone().or_else(|| from_msg(msg));
+                action = fast_path_action(state.as_ref().map(|(c, s)| (*c, s.as_str())));
                 if action != Some(FastPath::WaitClient) { break; }
             }
         }
@@ -677,7 +692,15 @@ impl MuseAdapter {
             Some(FastPath::Reload) => {}
             _ => return None,
         }
-        if self.nav.pending() || !self.claim_runtime_reload() { return None; }
+        if self.nav.pending() || !self.claim_runtime_reload() {
+            (self.ctx.log)(format!("op=fast_path site={} muse_op={} result=reload_not_claimed nav_pending={}", self.ctx.site, op, self.nav.pending()));
+            return None;
+        }
+        if self.health.lock().recovery_running {
+            // A background recovery is mid-flight; with the debugger attached it cannot help a given-up gateway, and
+            // its probes on the reloading page just report failed (truthful). The user does not wait for it.
+            (self.ctx.log)(format!("op=fast_path site={} muse_op={} note=recovery_in_flight_reloading_anyway", self.ctx.site, op));
+        }
         (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=start", self.ctx.site, op));
         if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 10_000).await {
             (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=failed err={re}", self.ctx.site, op));

@@ -392,8 +392,22 @@
       `muse api: ${name} timed out after ${timeoutMs}ms ` +
       `(connectionState=${str(snap.connectionState) || '?'} isConnected=${String(snap.isConnected)}; gateway reconnecting?)`));
   };
+  // Fail fast on a gateway that has given up (2026-12-28): the request would sit in the page's queue for the
+  // full timeout, twice with the idempotent retry, only to fail; the hub's user fast path reloads the page on this
+  // marker (connectionState=error). Still "connecting": one short attempt, no retry - the hub waits for the client
+  // or reloads. No snapshot: the normal path (waitSnapshot) decides.
   const call = async (name, params) => {
     const timeoutMs = req.callTimeoutMs || 6000;
+    try {
+      const s = snapshotNow();
+      const st = str(s && s.connectionState);
+      if (st === 'error') {
+        throw new Error(`muse api: ${name} failed fast (connectionState=error isConnected=${String(s.isConnected)}; gateway gave up, hub reload required)`);
+      }
+      if (st === 'connecting') return await callOnce(name, params, Math.min(timeoutMs, 3000));
+    } catch (e) {
+      if (/failed fast/.test(String(e && e.message || e))) throw e;
+    }
     try {
       return await callOnce(name, params, timeoutMs);
     } catch (e) {
