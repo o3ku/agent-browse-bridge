@@ -5,6 +5,7 @@
 // guarded globalThis lookup.
 
 export const PROTO_VERSION = 3;
+export const DEBUGGER_PAUSED_CODE = 'debugger_paused';
 // Single source of truth is manifest.json: the SW reports the version the
 // browser actually loaded, so a manifest-only bump can never again make
 // the hub warn "extension old" about the current build (0.4.8 shipped

@@ -42,6 +42,40 @@ const STATE_TEXT = {
   unpaired: '已断开配对',
 };
 
+function renderPausedDebuggerTabs(items) {
+  const section = document.getElementById('debugger-paused');
+  const list = document.getElementById('debugger-paused-list');
+  list.replaceChildren();
+  if (!Array.isArray(items) || items.length === 0) {
+    section.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = 'paused-row';
+    const label = document.createElement('span');
+    label.className = 'paused-label';
+    label.textContent = `tab ${item.tabId}${item.site ? ` · ${item.site}` : ''}`;
+    const button = document.createElement('button');
+    button.className = 'secondary';
+    button.textContent = '恢复调试附着';
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        const result = await chrome.runtime.sendMessage({ type: 'resumeDebuggerTab', tabId: item.tabId });
+        if (result?.ok === false) errorBox.textContent = result.message || '恢复失败';
+        await refreshStatus();
+      } catch {
+        errorBox.textContent = '恢复失败（service worker 未响应）';
+        button.disabled = false;
+      }
+    });
+    row.append(label, button);
+    list.append(row);
+  }
+}
+
 async function refreshStatus() {
   try {
     const [status, stored] = await Promise.all([
@@ -59,6 +93,7 @@ async function refreshStatus() {
       );
     }
     statusBox.textContent = lines.join('\n');
+    renderPausedDebuggerTabs(status.pausedDebuggerTabs);
     updatePairMsg(status);
   } catch {
     statusBox.textContent = '状态：service worker 未响应（稍后重试）';

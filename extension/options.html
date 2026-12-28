@@ -16,6 +16,12 @@
   #error { color: #b3261e; margin-top: 8px; min-height: 1.2em; }
   #pairmsg { margin-top: 8px; font-weight: 600; }
   #pairmsg:empty { display: none; }
+  #debugger-paused { margin-top: 20px; padding: 12px; border: 1px solid #c9ccd1; border-radius: 8px; }
+  #debugger-paused[hidden] { display: none; }
+  #debugger-paused h2 { margin: 0 0 8px; font-size: 14px; }
+  .paused-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .paused-row .paused-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .paused-row button { margin-top: 0; white-space: nowrap; }
   .log-toggle { display: flex; align-items: center; gap: 8px; margin-top: 28px; font-weight: 600; cursor: pointer; }
   .log-toggle input { width: auto; margin: 0; }
   #log-panel { margin-top: 8px; }
@@ -41,6 +47,11 @@
 <div id="error"></div>
 <div id="pairmsg" role="status"></div>
 <div id="status">状态读取中…</div>
+<section id="debugger-paused" hidden aria-live="polite">
+  <h2>已暂停自动重附的标签页</h2>
+  <div class="hint">你取消了浏览器调试提示。自动路径不会重新附着；点击恢复后，Hub 的下一次操作才可重新附着。</div>
+  <div id="debugger-paused-list"></div>
+</section>
 
 <label class="log-toggle"><input id="probe-enabled" type="checkbox"> 接口观测探针（含 muse sendRequest 探针）</label>
 

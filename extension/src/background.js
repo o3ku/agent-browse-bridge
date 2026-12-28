@@ -279,8 +279,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   if (message?.type === 'getStatus') {
-    sendResponse(connection.status());
-    return false;
+    tabs.debuggerPausedTabs()
+      .then((pausedDebuggerTabs) => sendResponse({ ...connection.status(), pausedDebuggerTabs }))
+      .catch(() => sendResponse(connection.status()));
+    return true;
   }
   if (message?.type === 'getLog') {
     // Await the restore so a panel opened right after an SW recycle does
@@ -297,6 +299,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await logPersistChain.catch(() => {});
       sendResponse({ entries: [] });
     });
+    return true;
+  }
+  if (message?.type === 'resumeDebuggerTab') {
+    // Only the extension options page is a user authorization surface; a tab
+    // message or a Hub request must never clear this pause.
+    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('options.html')) return false;
+    tabs.resumeDebuggerTab(message.tabId)
+      .then((result) => sendResponse(result))
+      .catch((e) => sendResponse({ ok: false, code: e?.code || 'internal', message: e?.message || String(e) }));
     return true;
   }
   if (message?.type === 'reconnect') {

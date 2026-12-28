@@ -32,7 +32,7 @@
 // (pushState) navigation bumps nothing: it cannot leave the origin and
 // backendDOMNodeIds stay valid.
 
-import { ExtError, siteForUrl } from './protocol.js';
+import { DEBUGGER_PAUSED_CODE, ExtError, siteForUrl } from './protocol.js';
 
 export const DEFAULT_IDLE_DETACH_MS = 8_000; // protocol §6: 5-10 s, hub policy overrides
 export const RUNTIME_RECOVERY_REASON = 'runtime_never_created_after_reload';
@@ -78,6 +78,8 @@ export class DebuggerSessions {
     this.logEvent = opts.logEvent || null;
     this.timers = opts.timers || { setTimeout: (...a) => globalThis.setTimeout(...a), clearTimeout: (id) => globalThis.clearTimeout(id) };
     this.now = opts.now || Date.now;
+    this.isTabPaused = opts.isTabPaused || (() => false);
+    this.onUserCancel = opts.onUserCancel || (() => {});
     this.idleDetachMs = DEFAULT_IDLE_DETACH_MS;
     this.runtimeRecoveries = new Map(); // site -> {promise, startedAt}
     this.sessions = new Map(); // site -> session (attached or attaching)
@@ -91,6 +93,7 @@ export class DebuggerSessions {
     // echo, an echo may arrive after a re-attach, and a genuine external
     // detach after the expected echoes are consumed must still register.
     this.expectedDetachEchoes = new Map();
+    this.detachChecks = new Map(); // tabId -> session being verified after an ambiguous echo
     this.reconcilePromise = null; // reconcile() mutual exclusion
     this.activeRequests = new Set(); // inFlight handles (see beginRequest)
     this.uploads = new Map(); // uploadId -> cross-machine upload state (§4)
@@ -101,6 +104,17 @@ export class DebuggerSessions {
     this.uploadGeneration = opts.uploadGeneration
       || globalThis.crypto?.randomUUID?.().replace(/-/g, '').slice(0, 12)
       || `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  isPaused(tabId) {
+    return this.detachChecks.has(tabId) || !!this.isTabPaused(tabId);
+  }
+
+  assertNotPaused(tabId) {
+    if (this.isPaused(tabId)) {
+      throw new ExtError(DEBUGGER_PAUSED_CODE,
+        `debugger paused for tab ${tabId}; resume it in the extension options`);
+    }
   }
 
   // welcome.policy (protocol §2/§6). Out-of-range values are clamped to a
@@ -306,6 +320,7 @@ export class DebuggerSessions {
   // infobar must not flash per operation.
   async ensureAttached(site, tabId) {
     for (;;) {
+      this.assertNotPaused(tabId);
       // Reconcile (SW-startup leftover detach) and ensureAttached are
       // mutually exclusive: attaching into a reconcile detach, or
       // reconcile detaching a just-attached session, both corrupt state.
@@ -362,13 +377,16 @@ export class DebuggerSessions {
       }
       break;
     }
+    this.assertNotPaused(tabId);
     await this.requireSiteTab(site, tabId);
+    this.assertNotPaused(tabId);
     // The URL check awaited: reconcile/a detach/a competing ensure may
     // have started meanwhile. Re-validate before creating the session.
     if (this.reconcilePromise || this.sessions.has(site)
       || this.detaching.has(tabId) || this.attachingTabs.has(tabId)) {
       return this.ensureAttached(site, tabId);
     }
+    this.assertNotPaused(tabId);
     const session = {
       site,
       tabId,
@@ -400,7 +418,10 @@ export class DebuggerSessions {
         // Bounded attach: a hung attach IPC must not stall the site
         // queue; a late-landing attach self-detaches (not owned).
         let attachTimer = null;
-        const attachP = Promise.resolve().then(() => this.adapter.debuggerAttach(tabId));
+        const attachP = Promise.resolve().then(() => {
+          this.assertNotPaused(tabId);
+          return this.adapter.debuggerAttach(tabId);
+        });
         try {
           await Promise.race([attachP, new Promise((_, reject) => {
             attachTimer = this.timers.setTimeout(
@@ -420,8 +441,10 @@ export class DebuggerSessions {
         // DOM/Accessibility domains must be enabled before node ids and
         // the AX tree are reliable; Page for layout metrics (viewport).
         for (const method of ['DOM.enable', 'Accessibility.enable', 'Page.enable']) {
+          this.assertNotPaused(tabId);
           await this.send(session, method, {});
         }
+        this.assertNotPaused(tabId);
         // Completion validation: still the current session, not closing
         // (release raced the attach), not externally detached, and the
         // tab still on-site. Anything else self-detaches below instead
@@ -581,18 +604,45 @@ export class DebuggerSessions {
     if (session) await this.detachSession(session, reason);
   }
 
-  // chrome.debugger.onDetach from the background glue. Our own detach
-  // calls land here too: each consumes exactly one expected echo (see
-  // expectDetachEcho). Anything beyond the expected count is a genuine
-  // external detach (DevTools takeover, user cancel, tab closed) and
-  // kills the current session for the tab — including one still
-  // attaching, which is marked dead so its completion self-detaches
-  // instead of resurrecting the session.
+  // A self-detach may omit its echo. Once a new session exists, a token
+  // alone cannot distinguish a delayed echo from a real user cancellation.
+  // Check ownership via a read-only command (getTargets.attached includes
+  // other debuggers). Block reattach/reload until that check settles.
+  async verifyDetachEcho(session) {
+    const { tabId, site } = session;
+    this.detachChecks.set(tabId, session);
+    let timer;
+    try {
+      await Promise.race([
+        this.adapter.debuggerSend(tabId, 'Page.getLayoutMetrics', {}),
+        new Promise((_, reject) => { timer = this.timers.setTimeout(reject, 1500); }),
+      ]);
+    } catch {
+      if (this.detachChecks.get(tabId) !== session) return;
+      this.onUserCancel(tabId, site);
+      // A timeout does not prove Chrome detached. Clean up our session too.
+      if (this.sessions.get(site) === session) {
+        this.detachSession(session, 'canceled_by_user').catch(() => {});
+      }
+    } finally {
+      if (timer != null) this.timers.clearTimeout(timer);
+      if (this.detachChecks.get(tabId) === session) this.detachChecks.delete(tabId);
+    }
+  }
+
   onExternalDetach(tabId, chromeReason) {
-    if (this.consumeDetachEcho(tabId)) return;
+    if (chromeReason === 'canceled_by_user' && this.consumeDetachEcho(tabId)) {
+      const current = [...this.sessions.values()].find((s) => s.tabId === tabId);
+      if (!current) return;
+      if (current.attached && !this.detachChecks.has(tabId)) return this.verifyDetachEcho(current);
+      // Still attaching, or another ambiguous event: fail closed below.
+    }
+    this.detachChecks.delete(tabId);
+    let canceledSite = null;
     for (const session of [...this.sessions.values()]) {
       if (session.tabId !== tabId) continue;
       const reason = EXTERNAL_DETACH_REASONS[chromeReason] || 'canceled_by_user';
+      if (reason === 'canceled_by_user') canceledSite = session.site;
       const wasAttached = session.attached;
       session.dead = true;
       session.deadReason = reason;
@@ -607,6 +657,9 @@ export class DebuggerSessions {
         this.sendEvent('attach', { site: session.site, attached: false, reason });
       }
     }
+    if (chromeReason === 'canceled_by_user') {
+      this.onUserCancel(tabId, canceledSite);
+    }
   }
 
   // Last-resort muse/hark sleep recovery (protocol §4 recover_runtime).
@@ -620,10 +673,13 @@ export class DebuggerSessions {
     if (!['muse', 'hark'].includes(site) || !RUNTIME_RECOVERY_REASONS.has(reason)) {
       throw new ExtError('invalid_params', 'recover_runtime only allows muse/hark sleep recovery');
     }
+    this.assertNotPaused(tabId);
     const now = this.now();
-    const existing = this.runtimeRecoveries.get(site);
+    const previous = this.runtimeRecoveries.get(site);
+    const existing = previous?.tabId === tabId ? previous : null;
     if (existing?.promise) {
       const shared = await existing.promise;
+      this.assertNotPaused(tabId);
       return { ...shared, coalesced: true };
     }
     if (existing && now - existing.startedAt < recoveryCooldownMs(reason)) {
@@ -637,7 +693,7 @@ export class DebuggerSessions {
       this.logRecovery(site, tabId, skipped, 0);
       return skipped;
     }
-    const entry = { promise: null, startedAt: now };
+    const entry = { tabId, promise: null, startedAt: now };
     entry.promise = this.recoverRuntimeOnce(site, tabId, opts)
       // A tab_active skip attached nothing: it must not start the 60 s cooldown a real attempt needs.
       .then((r) => { if (r?.stage === 'tab_active' && this.runtimeRecoveries.get(site) === entry) this.runtimeRecoveries.delete(site); return r; })
@@ -714,7 +770,12 @@ export class DebuggerSessions {
     let focusEnabled = false;
     try {
       result.tab = await opts.tabState?.().catch(() => null);
-      if (opts.skipIfActive && result.tab?.active === true) {
+      const checkClaim = () => {
+        this.assertNotPaused(tabId);
+        if (opts.current && !opts.current()) throw new ExtError('claim_changed', 'claim changed during recovery');
+      };
+      checkClaim();
+      if (opts.skipIfActive && result.tab?.active !== false) {
         result.skipped = true;
         result.stage = 'tab_active';
         result.attach = 'not_attempted';
@@ -742,15 +803,18 @@ export class DebuggerSessions {
       result.attach = alreadyAttached ? 'reused' : 'attached';
 
       const applyWake = async (phase) => {
+        checkClaim();
         await this.recoveryCommand(session, phase, 'Page.setWebLifecycleState',
           { state: 'active' }, result.commands);
         if (await this.recoveryCommand(session, phase, 'Emulation.setFocusEmulationEnabled',
           { enabled: true }, result.commands)) focusEnabled = true;
       };
       const probe = async (phase) => {
+        checkClaim();
         result.stage = phase;
         try {
           const p = await opts.probe(phase);
+          checkClaim();
           const ok = p?.ok === true;
           result.probes.push({ phase, ok, ...(p?.error ? { error: String(p.error) } : {}) });
           return ok;
@@ -765,8 +829,10 @@ export class DebuggerSessions {
         result.recovered = true;
         result.stage = 'probe';
       } else if (!opts.abandoned?.()) {
+        checkClaim();
         result.stage = 'reload';
         try {
+          this.assertNotPaused(tabId);
           await opts.reload();
           result.reload = true;
         } catch (e) {
@@ -791,7 +857,12 @@ export class DebuggerSessions {
         result.error = { code: 'abandoned', message: 'recovery request abandoned after attach' };
       }
       result.tab = await opts.tabState?.().catch(() => result.tab);
+      checkClaim();
       return result;
+    } catch (e) {
+      result.recovered = false;
+      result.error = { code: e?.code || 'internal' };
+      throw e;
     } finally {
       // keepAttachedMs (hub, muse): a recovered hidden tab loses its runtime again as soon as the debugger
       // leaves (2026-12-26: recovered -> detached -> "runtime not found" 4 s later). Keep the session

@@ -19,7 +19,8 @@ import { HubConnection } from '../src/connection.js';
 import { TabManager, classifyEvalFailure, isReadOnlyEval, serializeEvalResult } from '../src/tabs.js';
 import { createChromeAdapter } from '../src/chrome-adapter.js';
 import { METHOD_TIMEOUTS_MS, PROTO_VERSION, backoffMs, detectBrowserKind, addressOfHubUrl, hubUrlFromAddress, hubUrlFromHostPort, pairingKeyOfHubUrl, parseHubUrl, validBrowserId } from '../src/protocol.js';
-import { KEEP_PERMANENT_MS, axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
+import { KEEP_PERMANENT_MS, RUNTIME_RECOVERY_REASON, axOutline, classifyAttachFailure, clickPointOnScreen, keySpec } from '../src/debugger.js';
+import { DEBUGGER_PAUSED_CODE } from '../src/protocol.js';
 import { LogBook, redactSecrets } from '../src/logbook.js';
 
 const flush = async () => {
@@ -428,6 +429,7 @@ class FakeAdapter {
         return { model: { content: quad || [60, 40, 160, 40, 160, 80, 60, 80] } };
       }
       case 'Page.getLayoutMetrics':
+        if (!this.dbgAttached.has(tabId)) throw new Error('debugger not attached');
         return { cssVisualViewport: { clientWidth: this.viewport.w, clientHeight: this.viewport.h } };
       case 'DOM.resolveNode':
         return { object: { objectId: `obj-${params.backendNodeId}` } };
@@ -1926,6 +1928,9 @@ await test('debugger_busy, external detach, release/navigation/tab-gone reasons'
   await flush();
   assert.deepEqual(attachEvents().at(-1), { site: 'muse', attached: false, reason: 'canceled_by_user' });
 
+  await assert.rejects(req('snapshot', { site: 'muse' }), (e) => e.code === DEBUGGER_PAUSED_CODE);
+  await tabs.resumeDebuggerTab(11);
+
   // Navigation kills refs but keeps the attach (§6).
   await req('snapshot', { site: 'muse' });
   await tabs.onTabNavigated(11, 'https://muse.ai/thread/2');
@@ -2391,6 +2396,125 @@ await test('bridge: forward valid, drop forged, stop/reinstall, offline drop', a
   sendImpl = async (msg) => { sent.push(msg); };
   post({ __abPageEvent: 1, kind: 'transcript' });
   assert.equal(sent.length, 4, 'self-stopped bridge stays silent');
+});
+
+await test('debugger cancel during attach blocks the late completion', async () => {
+  const { adapter, req, tabs, connection } = await makeStage3();
+  let releaseAttach;
+  adapter.dbgAttachGate = new Promise((resolve) => { releaseAttach = resolve; });
+  const pending = req('snapshot', { site: 'muse' });
+  await flush();
+  tabs.onDebuggerDetach(11, 'canceled_by_user');
+  adapter.dbgAttachGate = null;
+  releaseAttach();
+  await assert.rejects(pending, (e) => e.code === DEBUGGER_PAUSED_CODE);
+  assert.equal(adapter.dbgAttached.has(11), false, 'late attach cannot survive the cancel');
+  assert.deepEqual((await req('status')).pausedDebuggerTabs.map((x) => x.tabId), [11]);
+  connection.stop();
+});
+
+await test('debugger cancel pauses one tab until explicit resume; lifecycle and other tab stay independent', async () => {
+  const { adapter, req, tabs, connection } = await makeStage3();
+  await req('snapshot', { site: 'muse' });
+  const attachedBeforeCancel = adapter.dbg('attach').length;
+  tabs.onDebuggerDetach(11, 'canceled_by_user');
+  await tabs.debuggerPausePersist;
+  const restarted = new TabManager(adapter);
+  await assert.rejects(restarted.claim({ site: 'muse', tabId: 11 }), (e) => e.code === DEBUGGER_PAUSED_CODE);
+  await assert.rejects(restarted.snapshot({ site: 'muse' }), (e) => e.code === DEBUGGER_PAUSED_CODE);
+  assert.equal((await restarted.tabsPayload()).find((t) => t.tabId === 11).debuggerPaused, true);
+  assert.deepEqual((await req('status')).pausedDebuggerTabs, [{
+    tabId: 11, site: 'muse',
+  }]);
+  for (const method of ['snapshot', 'reload']) {
+    await assert.rejects(req(method, { site: 'muse' }), (e) => e.code === DEBUGGER_PAUSED_CODE);
+  }
+  await assert.rejects(req('recover_runtime', {
+    site: 'muse', reason: RUNTIME_RECOVERY_REASON, triggerCount: 1,
+    probeExpression: 'probe-ok', probeAfterReloadExpression: 'probe-ok',
+  }), (e) => e.code === DEBUGGER_PAUSED_CODE);
+  await assert.rejects(req('claim', { site: 'muse', tabId: 11 }), (e) => e.code === DEBUGGER_PAUSED_CODE);
+  assert.equal(adapter.dbg('attach').length, attachedBeforeCancel);
+
+  adapter.tabs.set(12, { id: 12, url: 'https://hark.com/chat', title: 'Hark', active: false, lastAccessed: 0, windowId: 1 });
+  await req('claim', { site: 'hark', tabId: 12 });
+  await req('snapshot', { site: 'hark' });
+  assert.ok(adapter.dbgAttached.has(12), 'a different tab remains unaffected');
+
+  assert.deepEqual(await tabs.resumeDebuggerTab(11), { tabId: 11, resumed: true, site: 'muse' });
+  assert.equal((await tabs.tabsPayload()).find((t) => t.tabId === 11).debuggerPaused, undefined);
+  assert.deepEqual((await req('status')).pausedDebuggerTabs, []);
+  await req('snapshot', { site: 'muse' });
+  assert.ok(adapter.dbgAttached.has(11), 'explicit resume permits a later attach');
+
+  tabs.onDebuggerDetach(11, 'canceled_by_user');
+  await flush();
+  await adapter.removeTab(11);
+  await tabs.onTabRemoved(11);
+  assert.deepEqual((await req('status')).pausedDebuggerTabs, [], 'closing a tab clears its pause');
+  connection.stop();
+});
+
+await test('queued recovery and reload cannot follow a claim switch or run after abandonment', async () => {
+  const { adapter, req, tabs, connection } = await makeStage3();
+  const p = { site: 'muse', expectedTabId: 11, reason: RUNTIME_RECOVERY_REASON,
+    triggerCount: 1, probeExpression: 'probe', probeAfterReloadExpression: 'probe' };
+  adapter.tabs.set(12, { id: 12, url: 'https://muse.ai/', active: false, windowId: 1 });
+  let reloads = 0;
+  adapter.reloadTab = async () => { reloads++; };
+  await req('claim', { site: 'muse', tabId: 12 });
+  for (const method of ['reload', 'recover_runtime']) {
+    await assert.rejects(req(method, p), (e) => e.code === 'claim_changed');
+  }
+  const ctx = { abandoned: false };
+  const pending = tabs.reload({ site: 'muse', expectedTabId: 12 }, ctx);
+  ctx.abandoned = true;
+  await assert.rejects(pending, (e) => e.code === 'timeout');
+  assert.equal(reloads, 0);
+  assert.equal(adapter.dbg('attach').length, 0);
+  connection.stop();
+});
+
+await test('a late probe and cooldown on A do not count as recovery of B', async () => {
+  const { adapter, req, tabs, connection } = await makeStage3();
+  let release, enter;
+  const probing = new Promise((resolve) => { enter = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  const p = { site: 'muse', reason: RUNTIME_RECOVERY_REASON, triggerCount: 1,
+    probeExpression: 'probe', probeAfterReloadExpression: 'probe' };
+  adapter.evalImpl = async () => { enter(); await gate; return { ok: true }; };
+  const result = tabs.recoverRuntime(p);
+  await probing;
+  adapter.tabs.set(12, { id: 12, url: 'https://muse.ai/', active: false, windowId: 1 });
+  await req('claim', { site: 'muse', tabId: 12 });
+  release();
+  await assert.rejects(result, (e) => e.code === 'claim_changed');
+  const next = await tabs.recoverRuntime({ ...p, expectedTabId: 12 });
+  assert.equal(next.recovered, true);
+  assert.deepEqual(adapter.dbg('attach').map((c) => c.tabId), [11, 12]);
+  connection.stop();
+});
+
+await test('late recovery probe after user cancellation never reloads or claims success', async () => {
+  const { adapter, req, tabs, connection } = await makeStage3();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let entered;
+  const probing = new Promise((resolve) => { entered = resolve; });
+  let reloads = 0;
+  adapter.evalImpl = async () => { entered(); await gate; return { ok: true }; };
+  adapter.reloadTab = async () => { reloads++; };
+  const result = req('recover_runtime', {
+    site: 'muse', reason: RUNTIME_RECOVERY_REASON, triggerCount: 1,
+    probeExpression: 'probe', probeAfterReloadExpression: 'probe',
+  });
+  await probing;
+  tabs.onDebuggerDetach(11, 'canceled_by_user');
+  release();
+  await assert.rejects(result, (e) => e.code === DEBUGGER_PAUSED_CODE);
+  assert.equal(reloads, 0);
+  assert.equal(tabs.isDebuggerPaused(11), true);
+  connection.stop();
 });
 
 await test('observer lifecycle: claim-only inject, commit re-inject, switch/release stop', async () => {
@@ -3287,6 +3411,47 @@ await test('audit debugger: attach URL recheck, attaching completion, reconcile 
     assert.ok(adapter.dbgAttached.has(11));
     connection.stop();
   }
+});
+
+await test('missing self-detach echo cannot consume a real cancellation on a successor', async () => {
+  const { adapter, req, tabs, connection } = await makeStage3();
+  await req('snapshot', { site: 'muse' });
+  await req('release', { site: 'muse' }); // Chrome emits no echo
+  await req('claim', { site: 'muse', tabId: 11 });
+  await req('snapshot', { site: 'muse' });
+  adapter.dbgAttached.delete(11); // the user actually detached the successor
+  const check = tabs.onDebuggerDetach(11, 'canceled_by_user');
+  assert.throws(() => tabs.debugger.assertNotPaused(11), (e) => e.code === DEBUGGER_PAUSED_CODE);
+  await check;
+  await tabs.debuggerPausePersist;
+  assert.equal(tabs.isDebuggerPaused(11), true);
+  await assert.rejects(req('snapshot', { site: 'muse' }), (e) => e.code === DEBUGGER_PAUSED_CODE);
+  assert.equal(adapter.dbg('attach').length, 2);
+  connection.stop();
+});
+
+await test('debugger pause survives a transient write failure; failed resume never grants permission', async () => {
+  const { adapter, req, tabs, timers, connection } = await makeStage3();
+  await req('snapshot', { site: 'muse' });
+  const save = adapter.sessionSet.bind(adapter);
+  let failures = 1;
+  adapter.sessionSet = async (key, value) => {
+    if (key === 'abDebuggerPaused' && failures-- > 0) throw new Error('storage unavailable');
+    return save(key, value);
+  };
+  tabs.onDebuggerDetach(11, 'canceled_by_user');
+  await tabs.debuggerPausePersist;
+  assert.deepEqual(await new TabManager(adapter).debuggerPausedTabs(), [{ tabId: 11, site: 'muse' }]);
+  failures = 2;
+  await assert.rejects(tabs.resumeDebuggerTab(11), /未能保存/);
+  await assert.rejects(req('snapshot', { site: 'muse' }), (e) => e.code === DEBUGGER_PAUSED_CODE);
+  await timers.advance(5000);
+  await tabs.debuggerPausePersist;
+  assert.equal(tabs.isDebuggerPaused(11), true);
+  assert.deepEqual(adapter.session.abDebuggerPaused, { 11: 'muse' });
+  assert.equal((await tabs.resumeDebuggerTab(11)).resumed, true);
+  assert.deepEqual(adapter.session.abDebuggerPaused, {});
+  connection.stop();
 });
 
 await test('audit debugger: detach echo count, inFlight bound to session instance', async () => {
@@ -4742,6 +4907,10 @@ await test('discarded claim tab: eval reload-wakes, payload reports sleep state'
   assert.ok(out.value);
   assert.equal(evalCalls, 2, 'interrupted read-only eval after discarded-wake retried once');
   assert.ok(logs.some((m) => m.includes('已休眠')), logs.join(';'));
+  const reloadLog = logs.filter((m) => m.startsWith('op=page_reload '));
+  assert.equal(reloadLog.length, 2);
+  assert.match(reloadLog[0], /reason=discarded result=start$/);
+  assert.match(reloadLog[1], /reason=discarded result=issued ms=\d+$/);
 });
 
 await test('ensureSiteTabs: opens+claims missing muse/hark tabs, cooldown prevents loops', async () => {
@@ -4794,6 +4963,7 @@ await test('debugger recovery: narrow trigger, CDP wake, reload, detach, cooldow
   assert.equal(sk.stage, 'tab_active');
   assert.equal(sk.error?.code, 'tab_active');
   assert.equal(adapter.dbg('attach').length, 0, 'skipIfActive: no attach');
+  await assert.rejects(tabs.reload({ site: 'muse', skipIfActive: true }), (e) => e.code === 'tab_active');
   tab.active = false;
   tab.discarded = true;
   adapter.evalImpl = async (tabId, expression) => {

@@ -30,7 +30,7 @@ DOM 抓取；开启后刷新 muse/hark 页面可抓初始请求，关闭即停�
 
 扩展 ID 由 manifest 固定 `key` 决定（`oioobjpeceegppmpkkbgbhipgfhcaiip`），
 换目录重装不丢配对；hub 按该 ID 严校验升级请求的 Origin。令牌被吊销后
-重新配对需在选项页手动点「配对/连接」；选项页可断开/重新配对。
+重新配对需在选项页手动点「配对/连接」；选项页可断开/重新配对。用户取消浏览器调试提示后，扩展会按 tab 暂停所有自动 debugger 重附（包括恢复、重载和同 tab 重新 claim），状态会显示在选项页；只有点击「恢复调试附着」才清除暂停。Hub 对暂停 tab 收到 `debugger_paused` 错误码，Hub 的普通重连/claim 不会替代用户授权。
 
 ## 状态
 

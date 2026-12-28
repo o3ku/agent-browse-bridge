@@ -63,6 +63,9 @@ export class TabManager {
     this.timers = opts.timers || { setTimeout: (...a) => globalThis.setTimeout(...a), clearTimeout: (id) => globalThis.clearTimeout(id) };
     this.now = opts.now || Date.now;
     this.claims = new Map(); // site -> tabId (persisted as abClaims)
+    this.debuggerPaused = new Map(); // tabId -> {site}; identity guards a concurrent resume
+    this.pauseRetry = null;
+    this.debuggerPausePersist = Promise.resolve();
     this.marks = {}; // abTabs mirror: { [tabId]: {site,url} }
     this.stateLoading = null; // cached load promise (marks + claims)
     this.evalVia = {}; // site -> 'direct' | 'nonce' (last eval path, §4)
@@ -98,6 +101,8 @@ export class TabManager {
       logEvent: this.logEvent,
       timers: this.timers,
       now: this.now,
+      isTabPaused: (tabId) => this.isDebuggerPaused(tabId),
+      onUserCancel: (tabId, site) => this.pauseDebuggerTab(tabId, site),
     });
   }
 
@@ -109,7 +114,7 @@ export class TabManager {
   // chrome.debugger.onDetach (background glue): DevTools takeover, user
   // cancel, tab closed (protocol §5 attach event reasons).
   onDebuggerDetach(tabId, reason) {
-    this.debugger.onExternalDetach(tabId, reason);
+    return this.debugger.onExternalDetach(tabId, reason);
   }
 
   // SW startup: detach muse/hark targets still attached from before the
@@ -176,6 +181,63 @@ export class TabManager {
     await this.adapter.executeScript(tabId, expr).catch(() => {});
   }
 
+  isDebuggerPaused(tabId) {
+    return this.debuggerPaused.has(tabId);
+  }
+
+  persistDebuggerPauses(resume = null) {
+    // Do not expose a resume in memory until its snapshot has committed. A
+    // fresh cancellation during the write has a new identity and wins.
+    const save = async () => {
+      await this.loadState();
+      if (resume && this.debuggerPaused.get(resume.tabId) !== resume.entry) return false;
+      const snapshot = {};
+      for (const [id, entry] of this.debuggerPaused) {
+        if (id !== resume?.tabId) snapshot[id] = entry.site;
+      }
+      await this.adapter.sessionSet('abDebuggerPaused', snapshot);
+      if (resume && this.debuggerPaused.get(resume.tabId) !== resume.entry) return false;
+      if (resume) this.debuggerPaused.delete(resume.tabId);
+      return true;
+    };
+    const write = this.debuggerPausePersist.then(save).catch(() => save());
+    this.debuggerPausePersist = write.catch(() => {
+      this.log('debugger pause state 保存失败，保留暂停状态并重试');
+      if (this.pauseRetry == null) {
+        this.pauseRetry = this.timers.setTimeout(() => {
+          this.pauseRetry = null;
+          this.persistDebuggerPauses(); // latest state only; never replay a resume
+        }, 5000);
+      }
+    });
+    return resume ? write : this.debuggerPausePersist;
+  }
+
+  pauseDebuggerTab(tabId, site) {
+    if (!Number.isInteger(tabId)) return;
+    this.debuggerPaused.set(tabId, { site: site || this.marks[tabId]?.site || null });
+    this.persistDebuggerPauses();
+    this.scheduleTabs();
+  }
+
+  async resumeDebuggerTab(tabId) {
+    if (!Number.isInteger(tabId)) throw new ExtError('invalid_params', 'resumeDebuggerTab requires tabId');
+    await this.loadState();
+    const entry = this.debuggerPaused.get(tabId);
+    if (!entry) return { tabId, resumed: false };
+    const saved = await this.persistDebuggerPauses({ tabId, entry }).catch(() => false);
+    if (!saved) throw new ExtError('internal', '未能保存恢复状态或暂停状态已改变，请重试');
+    const { site } = entry;
+    if (site) this.debugger.resetRecoveryCooldown(site);
+    this.scheduleTabs();
+    return { tabId, resumed: true, site };
+  }
+
+  async debuggerPausedTabs() {
+    await this.loadState();
+    return [...this.debuggerPaused].map(([tabId, { site }]) => ({ tabId, site }));
+  }
+
   // Marks and claims share storage.session's lifetime: after an SW restart
   // both are restored before prune/claim decisions, so a prune arriving
   // before the hub re-claims cannot close the previous claim page. The load
@@ -197,7 +259,19 @@ export class TabManager {
             }
           }
         } catch { /* claims stay empty; hub re-claims from tabs */ }
-      })();
+        const paused = (await this.adapter.sessionGet('abDebuggerPaused')) || {};
+        for (const [id, site] of Object.entries(paused)) {
+          const tabId = Number(id);
+          if (Number.isInteger(tabId) && !this.debuggerPaused.has(tabId)) {
+            this.debuggerPaused.set(tabId, { site: Object.hasOwn(SITES, site) ? site : null });
+          }
+        }
+      })().catch((e) => {
+        // No attachment on an unknown pause state. A transient storage error
+        // must not leave the worker permanently stuck on a rejected promise.
+        this.stateLoading = null;
+        throw e;
+      });
     }
     return this.stateLoading;
   }
@@ -352,6 +426,9 @@ export class TabManager {
     await this.loadState();
     const tabId = this.claims.get(site);
     if (tabId == null) return finish('no_claim');
+    if (this.isDebuggerPaused(tabId)) {
+      return finish('paused', { error: 'debugger_paused' });
+    }
     const tab = await this.adapter.getTab(tabId).catch(() => null);
     if (!tab || siteForUrl(tab.url) !== site) return finish('tab_gone');
     const state = {
@@ -390,13 +467,11 @@ export class TabManager {
       return lastPing;
     };
     const reload = async () => {
-      this.debugger.invalidateRefs(tabId);
-      const committed = this.adapter.waitNavigation(tabId, NAV_SOFT_TIMEOUT_MS);
-      await this.adapter.reloadTab(tabId);
-      await committed;
+      await this.reloadDocument(site, tabId, 'startup');
     };
     const r = await this.debugger.recoverRuntime(site, tabId, {
       reason: STARTUP_RECOVERY_REASON, triggerCount: 1, probe, reload,
+      current: () => this.claims.get(site) === tabId,
       tabState: async () => {
         const t = await this.adapter.getTab(tabId).catch(() => null);
         return t ? {
@@ -749,6 +824,7 @@ export class TabManager {
         autoDiscardable: t.autoDiscardable !== false,
         lastAccessed: t.lastAccessed || 0,
         marked: Object.prototype.hasOwnProperty.call(this.marks, String(t.id)),
+        ...(this.isDebuggerPaused(t.id) ? { debuggerPaused: true } : {}),
       }))
       .sort((a, b) => a.tabId - b.tabId);
   }
@@ -777,6 +853,7 @@ export class TabManager {
     // primitive must see the session dead before its next await resumes,
     // not after the async claim cleanup below.
     this.debugger.onTabRemoved(tabId);
+    this.debugger.detachChecks.delete(tabId);
     // Not awaited: the forget queues behind any in-flight inject, which
     // may be waiting on document_idle; claim cleanup must not wait on it.
     this.observerInBackground(this.forgetObserver(tabId));
@@ -784,6 +861,7 @@ export class TabManager {
     this.pageEventGates.delete(tabId);
     this.recentNav.delete(tabId);
     await this.loadState();
+    if (this.debuggerPaused.delete(tabId)) await this.persistDebuggerPauses();
     let wasClaim = false;
     for (const [site, id] of [...this.claims]) {
       if (id === tabId) {
@@ -932,6 +1010,7 @@ export class TabManager {
     if (siteForUrl(tab.url) !== site) {
       throw new ExtError('invalid_params', `tab ${tabId} is not a ${site} page`);
     }
+    this.debugger.assertNotPaused(tabId);
     const previous = this.claims.get(site);
     if (previous === tabId) {
       // Idempotent no-op (protocol §3): hub re-issues claim after every tabs
@@ -943,6 +1022,7 @@ export class TabManager {
       return { site, tabId };
     }
     if (previous != null) await this.dropClaim(site, previous);
+    this.debugger.assertNotPaused(tabId);
     this.claims.set(site, tabId);
     await this.saveClaims();
     await this.mark(tabId, site, tab.url);
@@ -976,6 +1056,7 @@ export class TabManager {
     if (existingId != null && !fresh) {
       const existing = await this.adapter.getTab(existingId);
       if (existing && siteForUrl(existing.url) === site) {
+        this.debugger.assertNotPaused(existingId);
         this.observerInBackground(this.ensureObserver(existingId, existing.url));
         if (restoreWindow) await this.adapter.restoreWindow(existing.windowId);
         return { tabId: existingId };
@@ -983,6 +1064,7 @@ export class TabManager {
       await this.dropClaim(site, existingId);
     }
     if (existingId != null && fresh) {
+      this.debugger.assertNotPaused(existingId);
       await this.dropClaim(site, existingId, { close: true });
     } else if (!fresh) {
       // Reuse a candidate already showing the exact URL instead of opening a
@@ -1092,13 +1174,12 @@ export class TabManager {
   // Eval into a discarded (hibernated) tab hangs to cap: executeScript
   // never runs. Detect and reload-wake first; frozen tabs still run
   // scripts on message/eval, so only discarded needs the reload.
-  async wakeIfDiscarded(site, tab) {
+  async wakeIfDiscarded(site, tab, context) {
     if (!tab.discarded) return tab;
+    this.debugger.assertNotPaused(tab.id);
     this.logEvent?.('warn', 'tabs',
       `${site} tab ${tab.id} 已休眠（discarded，autoDiscardable=${tab.autoDiscardable} frozen=${!!tab.frozen}），reload 唤醒`);
-    const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
-    await this.adapter.reloadTab(tab.id);
-    await committed;
+    await this.reloadDocument(site, tab.id, 'discarded', true, context);
     this.observerInBackground(this.ensureObserver(tab.id, tab.url, { force: true }));
     return (await this.adapter.getTab(tab.id)) || tab;
   }
@@ -1150,9 +1231,9 @@ export class TabManager {
     const claimed = await this.requireClaimedTab(site, context);
     throwIfAbandoned(context, 'eval');
     const wasDiscarded = !!claimed.discarded;
-    const tab = await this.wakeIfDiscarded(site, claimed);
-    // Wake reload itself takes seconds; never start the expression
-    // (possibly a write) for a request the hub already gave up on.
+    const tab = await this.wakeIfDiscarded(site, claimed, context);
+    // The wake reload itself takes seconds; re-check so a (write) expression
+    // never starts for a request the hub already gave up on (P0-5).
     throwIfAbandoned(context, 'eval');
     let outcome;
     try {
@@ -1309,16 +1390,39 @@ export class TabManager {
     return null;
   }
 
-  async reload({ site }, context) {
+  // Every automatic document reload checks the live claim and the current
+  // browser tab, not the possibly minutes-old state of the previous probe.
+  async reloadDocument(site, expectedId, reason, skipIfActive = true, context = null) {
     throwIfAbandoned(context, 'reload');
     const tab = await this.requireClaimedTab(site, context);
     throwIfAbandoned(context, 'reload');
-    this.debugger.invalidateRefs(tab.id);
-    const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
-    await this.adapter.reloadTab(tab.id);
-    const landed = await committed;
-    const current = await this.adapter.getTab(tab.id);
-    return { url: landed || current?.url || tab.url };
+    const id = tab.id;
+    if ((expectedId != null && id !== expectedId) || this.claims.get(site) !== id) {
+      throw new ExtError('claim_changed', 'claim changed before reload');
+    }
+    this.debugger.assertNotPaused(id);
+    if (skipIfActive && tab.active !== false) {
+      throw new ExtError('tab_active', 'automatic reload requires a confirmed background tab');
+    }
+    const fields = `op=page_reload site=${site} tab=${id} reason=${reason}`;
+    const start = this.now();
+    this.logEvent?.('info', 'tabs', `${fields} result=start`);
+    let issued = false;
+    try {
+      this.debugger.invalidateRefs(id);
+      const committed = this.adapter.waitNavigation(id, NAV_SOFT_TIMEOUT_MS);
+      await this.adapter.reloadTab(id);
+      issued = true;
+      return { id, url: (await committed) || (await this.adapter.getTab(id))?.url || tab.url };
+    } finally {
+      this.logEvent?.(issued ? 'info' : 'warn', 'tabs',
+        `${fields} result=${issued ? 'issued' : 'failed'} ms=${Math.max(0, this.now() - start)}`);
+    }
+  }
+
+  async reload({ site, expectedTabId, skipIfActive = false }, context) {
+    const { url } = await this.reloadDocument(site, expectedTabId, 'hub_request', skipIfActive, context);
+    return { url };
   }
 
   // Debugger sleep fallback (protocol §4 recover_runtime): muse/hark,
@@ -1332,10 +1436,14 @@ export class TabManager {
       throw new ExtError('invalid_params', 'recover_runtime requires muse/hark, a proven sleep reason and probe expressions');
     }
     const tab = await this.requireClaimedTab(site, context);
+    if ((params.expectedTabId != null && params.expectedTabId !== tab.id) || this.claims.get(site) !== tab.id) {
+      throw new ExtError('claim_changed', 'claim changed before recovery');
+    }
+    this.debugger.assertNotPaused(tab.id);
     const tabState = async () => {
       const t = await this.adapter.getTab(tab.id).catch(() => null);
       return t ? {
-        discarded: !!t.discarded, frozen: !!t.frozen, active: !!t.active,
+        discarded: !!t.discarded, frozen: !!t.frozen, active: t.active ?? null,
         lastAccessed: t.lastAccessed || 0,
       } : null;
     };
@@ -1365,11 +1473,7 @@ export class TabManager {
       }
     };
     const reload = async () => {
-      throwIfAbandoned(context, 'recover_runtime');
-      this.debugger.invalidateRefs(tab.id);
-      const committed = this.adapter.waitNavigation(tab.id, NAV_SOFT_TIMEOUT_MS);
-      await this.adapter.reloadTab(tab.id);
-      await committed;
+      await this.reloadDocument(site, tab.id, 'recovery_probe_failed', true, context);
       this.observerInBackground(this.ensureObserver(tab.id, tab.url, { force: true }));
       const current = await this.adapter.getTab(tab.id).catch(() => null);
       if (!current || siteForUrl(current.url) !== site) {
@@ -1383,6 +1487,7 @@ export class TabManager {
       reload,
       tabState,
       abandoned: () => !!context?.abandoned,
+      current: () => this.claims.get(site) === tab.id,
       // hub: keep the recovered hidden tab attached (focus emulation on) for this long (protocol §4, 0.4.40)
       keepAttachedMs: Number.isSafeInteger(params?.keepAttachedMs) ? Math.max(0, params.keepAttachedMs) : 0,
       // hub (ext 0.4.42): proactive re-attach after a hub restart must not put the automation banner on a
@@ -1421,6 +1526,7 @@ export class TabManager {
         .filter(([, tabId]) => this.observerTabs.has(tabId))
         .map(([site]) => site),
       observerGeneration: this.observerGeneration,
+      pausedDebuggerTabs: await this.debuggerPausedTabs(),
       startupChecks: { ...this.startupChecks },
     };
   }
