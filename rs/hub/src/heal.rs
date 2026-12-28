@@ -15,7 +15,7 @@
 //!    `recover_runtime` for that site (hark needs extension 0.4.37+).
 //!
 //! Rate limits are per adapter instance (one per site).
-use crate::browse::Browse;
+use crate::adapter::AdapterContext;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -68,19 +68,14 @@ impl HealState {
     }
 
     /// Background single-flight heal for poll/heartbeat callers: reload + document wait in a spawned task
-    /// (never cancelled by a dropped poll future), one structured log line for the outcome. Returns
-    /// whether a reload was started.
-    pub fn spawn_error_page_reload(self: &Arc<Self>, browse: std::sync::Arc<Browse>, tab: &str, site: &str, log: std::sync::Arc<dyn Fn(String) + Send + Sync>) -> bool {
+    /// (never cancelled by a dropped poll future). Returns whether a reload was started.
+    pub fn spawn_error_page_reload(self: &Arc<Self>, ctx: &AdapterContext, op: &str) -> bool {
         let Some(guard) = self.begin_error_page_reload() else { return false };
-        let tab = tab.to_string();
-        let site = site.to_string();
+        let (ctx, op) = (ctx.clone(), op.to_string());
+        let epoch = recovery_epoch(&ctx, crate::types::family_of(&ctx.site));
         tokio::spawn(async move {
-            log(format!("{site}: 页面停在浏览器错误页，后台 reload 自愈"));
-            let r = reload_and_wait(&browse, &tab, 15_000).await;
-            match &r {
-                Ok(()) => log(format!("op=error_page_reload site={site} result=reloaded")),
-                Err(e) => log(format!("op=error_page_reload site={site} result=failed err={e}")),
-            }
+            if epoch != recovery_epoch(&ctx, crate::types::family_of(&ctx.site)) { return; }
+            let _ = PageReload::start(&ctx, &op, "error_page", " background=true").reload_and_wait(15_000).await;
             drop(guard);
         });
         true
@@ -120,17 +115,57 @@ impl HealState {
 /// Clears `error_page_busy` when dropped (see `HealState::begin_error_page_reload`).
 pub struct ErrorPageGuard { busy: Arc<Mutex<bool>> }
 
-/// Runs a cleanup closure when dropped (even on cancellation). Used for the adapters' `recovery_running`
-/// flag: a recovery awaited inside a poll future that the hub drops at its 4 s cap must not leave the
-/// breaker open forever (2026-12-26).
-pub struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+/// Socket replacement and same-socket claim changes both create a new epoch.
+pub fn recovery_epoch(ctx: &AdapterContext, family: &str) -> Option<u64> {
+    let ext = ctx.browse.ext()?;
+    let browser = ctx.browser.clone().or_else(|| ext.browser_for(family))?;
+    ext.conn(&browser)?.recovery_epoch(family)
+}
+/// One debugger recovery per adapter. Election is synchronous under the adapter's
+/// health lock. No lock is held across an RPC. Each flight gets its own channel:
+/// cancelling the owner wakes only its own waiters, never a later flight's.
+#[derive(Default)]
+pub struct RecoverySlot(Option<tokio::sync::watch::Receiver<bool>>);
 
-impl OnDrop {
-    pub fn new(f: impl FnOnce() + Send + 'static) -> Self { Self(Some(Box::new(f))) }
+pub struct RecoveryOwner(tokio::sync::watch::Sender<bool>);
+pub struct RecoveryWaiter(tokio::sync::watch::Receiver<bool>);
+
+impl RecoverySlot {
+    pub fn running(&self) -> bool {
+        self.0.as_ref().is_some_and(|rx| matches!(rx.has_changed(), Ok(false)))
+    }
+
+    pub fn waiter(&self) -> Option<RecoveryWaiter> {
+        self.0.as_ref().filter(|_| self.running()).cloned().map(RecoveryWaiter)
+    }
+
+    pub fn begin(&mut self) -> Result<RecoveryOwner, RecoveryWaiter> {
+        if let Some(waiter) = self.waiter() { return Err(waiter); }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        self.0 = Some(rx);
+        Ok(RecoveryOwner(tx))
+    }
 }
 
-impl Drop for OnDrop {
-    fn drop(&mut self) { if let Some(f) = self.0.take() { f(); } }
+impl RecoveryOwner {
+    // Consume the only sender after publishing the leader's verified verdict.
+    pub fn finish(self, recovered: bool) { let _ = self.0.send(recovered); }
+}
+
+impl RecoveryWaiter {
+    pub async fn wait(mut self, limit: Duration) -> Option<bool> {
+        tokio::time::timeout(limit, self.0.changed()).await.ok()?.ok()?;
+        Some(*self.0.borrow())
+    }
+
+    pub async fn joined(self) -> serde_json::Value {
+        let verdict = self.wait(Duration::from_secs(45)).await;
+        let ok = verdict == Some(true);
+        serde_json::json!({"recovered":ok, "stage":"joined", "reload":false, "skipped":!ok,
+            "error": if ok { serde_json::Value::Null } else { serde_json::json!({
+                "code":"recovery_running", "message":if verdict.is_some() { "shared recovery failed" } else { "no shared recovery verdict" }
+            }) }})
+    }
 }
 
 impl Drop for ErrorPageGuard {
@@ -145,25 +180,92 @@ fn claim(slot: &Mutex<Option<Instant>>, every: Duration) -> bool {
     true
 }
 
-/// Conventional reload: `chrome.tabs.reload` through the driver, then wait for the document to report
-/// `complete` (low-lane heartbeat eval, no page script). Ok(()) when the reload was issued and the
-/// document came back; Err when the reload itself failed or the document never became ready in time —
-/// the caller retries the op either way and lets that result decide.
-pub async fn reload_and_wait(browse: &Browse, tab: &str, timeout_ms: u64) -> Result<()> {
-    browse.reload(tab).await.map_err(|e| anyhow!("reload 失败：{e}"))?;
-    let t0 = Instant::now();
-    loop {
-        match browse.ping(tab).await {
-            Ok(v) => {
+/// One Hub document reload, including its existing readiness/probe checks, not the caller's retry.
+/// Drop pairs every start with exactly one terminal, even if the outer op cancels the future.
+pub struct PageReload<'a> {
+    ctx: &'a AdapterContext,
+    fields: String,
+    started: Instant,
+    result: &'static str,
+}
+
+impl<'a> PageReload<'a> {
+    /// Only adapter labels and local counters belong here: driver replies/errors can contain URLs or page data.
+    pub fn start(ctx: &'a AdapterContext, op: &str, reason: &str, detail: &str) -> Self {
+        let family = crate::types::family_of(&ctx.site);
+        let fields = format!("op=page_reload site={} {family}_op={op} reason={reason}{detail}", ctx.site);
+        (ctx.log)(format!("{fields} result=start"));
+        Self { ctx, fields, started: Instant::now(), result: "cancelled" }
+    }
+
+    async fn request(&mut self, user_budget_ms: Option<u64>) -> Result<()> {
+        let ctx = self.ctx;
+        let request = match user_budget_ms {
+            Some(ms) => ctx.browse.call_prio("navigate", serde_json::json!({"tab":ctx.tab_id, "reload":true}), ms).await,
+            None => ctx.browse.reload(&ctx.tab_id).await,
+        };
+        if let Err(e) = request {
+            let timeout = crate::browse::error_code(&e).as_deref() == Some("timeout")
+                || e.downcast_ref::<crate::browse::BrowseError>().is_some_and(|b|
+                    b.message.starts_with("timed out after ") || b.message.starts_with("queued: deadline expired"));
+            self.result = match crate::browse::error_code(&e).as_deref() {
+                Some("tab_active") => "tab_active",
+                Some("debugger_paused") => "debugger_paused",
+                Some("claim_changed") => "claim_changed",
+                _ if timeout => "timeout",
+                _ => "failed",
+            };
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The driver acknowledged the request; no document or gateway readiness was checked.
+    pub async fn issue(mut self) -> Result<()> {
+        self.request(None).await?;
+        self.result = "issued";
+        Ok(())
+    }
+
+    pub async fn issue_user(mut self, budget_ms: u64) -> Result<()> {
+        self.request(Some(budget_ms)).await?;
+        self.result = "issued";
+        Ok(())
+    }
+
+    async fn wait_for_document(&mut self, timeout_ms: u64) -> Result<()> {
+        self.request(None).await.map_err(|e| anyhow!("reload 失败：{e}"))?;
+        let t0 = Instant::now();
+        loop {
+            if let Ok(v) = self.ctx.browse.ping(&self.ctx.tab_id).await {
                 let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
                 if s.starts_with("complete") || s.starts_with("interactive") { return Ok(()); }
             }
-            Err(_) => {}
+            if t0.elapsed() >= Duration::from_millis(timeout_ms) {
+                self.result = "reload_wait_timeout";
+                return Err(anyhow!("reload 后页面 {}s 内未就绪", timeout_ms / 1000));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        if t0.elapsed() >= Duration::from_millis(timeout_ms) {
-            return Err(anyhow!("reload 后页面 {}s 内未就绪", timeout_ms / 1000));
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    pub async fn reload_and_wait(mut self, timeout_ms: u64) -> Result<()> {
+        self.wait_for_document(timeout_ms).await?;
+        self.result = "ready";
+        Ok(())
+    }
+
+    pub async fn reload_and_probe(mut self, timeout_ms: u64, probe: impl std::future::Future<Output = bool>) -> Result<bool> {
+        self.wait_for_document(timeout_ms).await?;
+        let ok = probe.await;
+        self.result = if ok { "probe_ok" } else { "probe_failed" };
+        Ok(ok)
+    }
+}
+
+impl Drop for PageReload<'_> {
+    fn drop(&mut self) {
+        (self.ctx.log)(format!("{} result={} ms={}", self.fields, self.result, self.started.elapsed().as_millis()));
     }
 }
 
@@ -180,6 +282,28 @@ pub fn error_page_message(site: &str, healed: bool) -> String {
 mod tests {
     use super::*;
 
+
+    #[tokio::test]
+    async fn recovery_slot_is_per_adapter_and_a_cancelled_flight_cannot_clear_its_successor() {
+        let (mut a, mut b) = (RecoverySlot::default(), RecoverySlot::default());
+        let first = a.begin().ok().unwrap();
+        let old = a.begin().err().unwrap();
+        let other = b.begin().ok().unwrap();
+        drop(first);
+        let next = a.begin().ok().unwrap();
+        assert_eq!(old.wait(Duration::from_secs(1)).await, None);
+        assert!(a.running() && b.running());
+        let (one, two) = (a.begin().err().unwrap(), a.begin().err().unwrap());
+        drop(a.begin().err().unwrap()); // losing a waiter never cancels the leader
+        next.finish(true);
+        assert!(!a.running() && b.running());
+        assert_eq!(one.joined().await["recovered"], true);
+        assert_eq!(two.joined().await["recovered"], true);
+        let failed = b.begin().err().unwrap();
+        other.finish(false);
+        assert_eq!(failed.wait(Duration::from_secs(1)).await, Some(false));
+        assert!(!b.running());
+    }
     #[test]
     fn error_page_is_recognised_from_the_scripting_error() {
         assert!(is_error_page("eval: eval_error: Frame with ID 0 is showing error page"));

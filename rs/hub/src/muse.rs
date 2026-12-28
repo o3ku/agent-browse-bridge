@@ -9,6 +9,7 @@
 //! are off, rather than guessing params at a real account.
 use crate::adapter::{AdapterContext, Base, Caps, Lane, NavSync, SiteAdapter};
 use crate::browse::{classify_write_error, is_write_unknown, preserve_write_outcome, tab_hung, WriteError};
+use crate::heal::PageReload;
 use crate::types::*;
 use crate::adapter::Probe;
 use anyhow::{anyhow, bail, Result};
@@ -185,6 +186,7 @@ impl From<anyhow::Error> for ComposerFailure {
 
 #[derive(Default)]
 struct MuseHealth {
+    claim_epoch: u64,
     timeout_streak: u64,
     /// Consecutive fast (non-timeout) poll failures: a dead tab answered "error page" twice a second
     /// without ever tripping the timeout breaker (2026-12-25 night).
@@ -200,13 +202,15 @@ struct MuseHealth {
     /// Landing count the last boot ran for: a new landing may boot again at once (2026-12-26 10:29: a
     /// second navigation 3 s after a boot sat in the hub's 15 s gate while the page was never-created).
     last_landing_seq: u64,
-    recovery_running: bool,
+    recovery: crate::heal::RecoverySlot,
     /// Consecutive heartbeats that found the gateway disconnected (non-"connecting"): the page's client
     /// gives up after its own retries ("Automatic gateway reconnect attempts exhausted") and only a document
     /// reload brings it back; the debugger recovery cannot (2026-12-27 07:36: list failed instantly for good).
     disconnected_beats: u64,
-    /// Last proactive attach after an extension re-registration (register + claim both report it).
-    last_reconnect_attach: Option<std::time::Instant>,
+    /// The sole watch receiver owns the flight; cancellation or unwind closes the sender.
+    reconnect_in_flight: Option<tokio::sync::watch::Sender<u64>>,
+    /// Confirmed claim epoch and completion time of the last verified proactive attach.
+    last_reconnect_attach: Option<(u64, std::time::Instant)>,
     last_activity: Option<Value>,
     last_probe: Option<Value>,
     /// First disconnected heartbeat (any state) of the current outage; a healthy ping clears it. Sustained
@@ -238,9 +242,58 @@ const FAST_FAIL_BREAKER_STREAK: u64 = 3;
 /// 120 s keeps the 2026-12-27 21:33 episode (healthy again 60 s after the failed recovery) untouched.
 const GATEWAY_EXHAUSTED_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
 
+impl MuseHealth {
+    // A replacement tab must not inherit the old tab's verdict, breaker,
+    // cooldown or cached polls. Keep the reconnect worker for its handoff.
+    fn select_claim(&mut self, epoch: Option<u64>) -> bool {
+        let Some(epoch) = epoch else { return self.claim_epoch == 0 };
+        if epoch < self.claim_epoch { return false; }
+        if epoch > self.claim_epoch {
+            *self = Self { claim_epoch: epoch, reconnect_in_flight: self.reconnect_in_flight.take(), ..Default::default() };
+        }
+        true
+    }
+    // Called under the health lock, before spawning. Register + claim for the same connection
+    // share the entire flight, even when settling takes longer than the post-success window.
+    fn claim_reconnect_attach(&mut self, generation: u64, now: std::time::Instant) -> Option<tokio::sync::watch::Receiver<u64>> {
+        if let Some(tx) = &self.reconnect_in_flight {
+            let running = *tx.borrow();
+            if generation > running { tx.send_replace(generation); }
+            if !tx.is_closed() { return None; }
+        }
+        if self.last_reconnect_attach.is_some_and(|(last, at)| {
+            generation < last || (generation == last && now.saturating_duration_since(at) < std::time::Duration::from_secs(3))
+        }) { return None; }
+        let (tx, rx) = tokio::sync::watch::channel(generation);
+        self.reconnect_in_flight = Some(tx);
+        self.last_reconnect_attach = None;
+        Some(rx)
+    }
+
+    // A replacement can win the lock just as the old attempt finishes. Keep the worker for
+    // that connection instead of publishing the stale verdict or losing the wake-up.
+    fn finish_reconnect_attach(&mut self, generation: u64, recovered: bool, now: std::time::Instant) -> bool {
+        if self.claim_epoch > generation && self.reconnect_in_flight.as_ref().is_some_and(|tx| *tx.borrow() == generation) {
+            self.reconnect_in_flight = None;
+            return true;
+        }
+        if self.reconnect_in_flight.as_ref().is_none_or(|tx| *tx.borrow() != generation) { return false; }
+        self.reconnect_in_flight = None;
+        if recovered {
+            self.last_reconnect_attach = Some((generation, now));
+            self.timeout_streak = 0;
+            self.breaker_until = None;
+            self.last_debugger_recovery_failure = None;
+        }
+        true
+    }
+}
+
 impl MuseAdapter {
-    pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(60), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()), staged_files: Mutex::new(StagedSlot::default()), session_stamps: Arc::new(Mutex::new(std::collections::HashMap::new())), stamps_at: Arc::new(Mutex::new(None)), stamps_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx_cache: Mutex::new(std::collections::HashMap::new()) })
+    pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> { Arc::new(Self::concrete(ctx)) }
+    // The concrete adapter: tests call inherent recovery helpers a trait object cannot see.
+    fn concrete(ctx: AdapterContext) -> Self {
+        MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(60), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()), staged_files: Mutex::new(StagedSlot::default()), session_stamps: Arc::new(Mutex::new(std::collections::HashMap::new())), stamps_at: Arc::new(Mutex::new(None)), stamps_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx_cache: Mutex::new(std::collections::HashMap::new()) }
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
@@ -375,14 +428,24 @@ impl MuseAdapter {
         let op = req["op"].as_str().unwrap_or("?").to_string();
         let heartbeat = lane == Lane::Heartbeat;
         let poll = is_poll_op(&op) && lane == Lane::Poll;
+        let epoch = reconnect_generation(&self.ctx);
+        if epoch.is_some() { self.health.lock().select_claim(epoch); }
         if poll && self.breaker_open() {
             return Ok(self.stale_poll_value(&op));
         }
         let first = self.api_once_lane(req.clone(), budget_ms, heartbeat).await;
         let e = match first {
-            Ok(v) => { self.note_success(&op, &v); return Ok(v); }
+            Ok(v) => {
+                if epoch.is_some() && epoch != reconnect_generation(&self.ctx) {
+                    if is_write_op(&op) { return Ok(v); } // acknowledged write; never replay
+                    bail!("claim_changed: 读取期间目标标签页已切换");
+                }
+                self.note_success(&op, &v);
+                return Ok(v);
+            }
             Err(e) => e,
         };
+        if epoch.is_some() && epoch != reconnect_generation(&self.ctx) { return Err(e); }
         let msg = e.to_string();
         // Browser error page (site unreachable): the op never reached the page's JS, so a reload + retry
         // is safe for every op, writes included. Rate-limited to one reload per window per site.
@@ -401,7 +464,7 @@ impl MuseAdapter {
             // background heal and answer now (2026-12-26: a 15 s reload inside the 4 s activity cap was
             // dropped mid-way and left the site wedged on its error page for two hours).
             if lane != Lane::User {
-                self.heal.spawn_error_page_reload(self.ctx.browse.clone(), &self.ctx.tab_id, &self.ctx.site, self.ctx.log.clone());
+                self.heal.spawn_error_page_reload(&self.ctx, &op);
                 if is_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
                 return Err(e);
             }
@@ -414,38 +477,19 @@ impl MuseAdapter {
         // a reload on top of it only collides (2026-12-26 08:31: reload + navigate raced, remote sync 21 s).
         let exhausted = msg.contains("reconnect attempts exhausted");
         if (msg.contains("before Noise connected") || msg.contains("connectionState=error") || msg.contains("gateway reconnecting") || exhausted) && !self.nav.pending() {
-            if lane == Lane::User && !exhausted {
+            if lane == Lane::User {
                 // The user is waiting: act on the page's own gateway state now (2026-12-28) instead of a
                 // debugger recovery that cannot help a given-up gateway under a permanent attachment.
                 if let Some(r) = self.user_gateway_fast_path(&req, budget_ms, heartbeat, &msg).await { return r; }
             }
             if exhausted {
-                // The page's gateway client has stopped trying: no attach can revive it, only a reload.
-                if self.claim_runtime_reload() {
-                    (self.ctx.log)(format!("{}: muse gateway 重连已放弃（attempts exhausted），reload 页面后重试 {}", self.ctx.site, op));
-                    if lane == Lane::User {
-                        if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
-                            (self.ctx.log)(format!("{}: gateway reload 失败：{re}", self.ctx.site));
-                        } else {
-                            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                            if is_write_op(&op) {
-                                // The page was reloaded under a write: whatever it had queued is gone, and the hub cannot prove it
-                                // never drained — never resend, say so (friendlyError maps 未自动重试 to a re-send hint).
-                                bail!("muse gateway 已重连（页面已重新加载）。为避免重复发送，本次写入未自动重试：请核对线程后重新发送。");
-                            }
-                            if !is_write_op(&op) {
-                                return match self.api_once_lane(req, budget_ms.max(20_000), heartbeat).await {
-                                    Ok(v) => { self.note_success(&op, &v); Ok(v) }
-                                    Err(re) => Err(re),
-                                };
-                            }
-                        }
-                    } else {
-                        let b = self.ctx.browse.clone(); let tab = self.ctx.tab_id.clone(); let site = self.ctx.site.clone(); let log = self.ctx.log.clone();
-                        tokio::spawn(async move { if let Err(re) = b.reload(&tab).await { log(format!("{site}: gateway reload（后台）失败：{re}")); } });
-                        if is_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
-                        return Err(e);
-                    }
+                if lane != Lane::User && self.claim_runtime_reload() {
+                    let (ctx, reload_op) = (self.ctx.clone(), op.clone());
+                    tokio::spawn(async move {
+                        if epoch != reconnect_generation(&ctx) { return; }
+                        let _ = PageReload::start(&ctx, &reload_op, "attempts_exhausted", " background=true").issue().await;
+                    });
+                    if poll { return Ok(self.stale_poll_value(&op)); }
                 }
                 return Err(e);
             }
@@ -453,11 +497,12 @@ impl MuseAdapter {
             // recovery revives it in ~1 s without a document reload (focus emulation; the 2026-12-26
             // 14:45 reload raced a running recovery, re-landed the page and cost the open its 22 s).
             // Order: join a recovery that is already running; else run one; reload only if that fails.
-            if self.health.lock().recovery_running {
+            let waiting = self.health.lock().recovery.waiter();
+            if let Some(waiter) = waiting {
                 (self.ctx.log)(format!("{}: muse gateway 未连接（Noise），等待进行中的恢复后重试 {}", self.ctx.site, op));
-                let t0 = std::time::Instant::now();
-                while self.health.lock().recovery_running && t0.elapsed() < std::time::Duration::from_secs(15) {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if waiter.wait(std::time::Duration::from_secs(15)).await != Some(true)
+                    || epoch != reconnect_generation(&self.ctx) {
+                    return Err(e);
                 }
                 if !is_write_op(&op) {
                     return match self.api_once_lane(req, budget_ms.max(15_000), heartbeat).await {
@@ -485,10 +530,7 @@ impl MuseAdapter {
                     // post-attach settle ping is left for the next explicit operation to reassess, and a
                     // recovery skipped on cooldown/failure backoff is no verdict at all: reloading on a skip
                     // would turn the 300 s failure backoff into a reload every 60 s (claim window).
-                    (self.ctx.log)(format!("{}: debugger 未恢复 gateway，reload 页面自愈后重试 {}", self.ctx.site, op));
-                    if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
-                        (self.ctx.log)(format!("{}: gateway reload 失败：{re}", self.ctx.site));
-                    } else {
+                    if PageReload::start(&self.ctx, &op, "gateway_debugger_failed", "").issue().await.is_ok() {
                         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                         if !is_write_op(&op) {
                             return match self.api_once_lane(req, budget_ms.max(15_000), heartbeat).await {
@@ -592,8 +634,7 @@ impl MuseAdapter {
             // never reached the gateway, so retrying even a write
             // cannot duplicate — unless the post-reload retry itself
             // times out, after which a write outcome is unknown.
-            (self.ctx.log)(format!("{}: gateway runtime 未创建，reload 页面自愈后重试", self.ctx.site));
-            if let Err(re) = self.ctx.browse.reload(&self.ctx.tab_id).await {
+            if let Err(re) = PageReload::start(&self.ctx, &op, "runtime_never_created", "").issue().await {
                 let recovery = spawn_recovery(
                     self.ctx.clone(), self.health.clone(), self.heal.clone(),
                     "runtime_never_created_after_reload", 1, &op, false, 0).await;
@@ -652,13 +693,8 @@ impl MuseAdapter {
     async fn heal_error_page(&self, req: Value, budget_ms: u64, op: &str, lane: Lane) -> Result<Value> {
         let site = self.ctx.site.clone();
         if let Some(guard) = self.heal.begin_error_page_reload() {
-            (self.ctx.log)(format!("{}: 页面停在浏览器错误页，reload 自愈后重试 {}", site, op));
             // The guard clears `busy` even if this future is dropped mid-reload.
-            if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 15_000).await {
-                (self.ctx.log)(format!("op=error_page_reload site={site} op={op} result=failed err={re}"));
-            } else {
-                (self.ctx.log)(format!("op=error_page_reload site={site} op={op} result=reloaded"));
-            }
+            let _ = PageReload::start(&self.ctx, op, "error_page", " background=false").reload_and_wait(15_000).await;
             drop(guard);
         } else if self.heal.error_page_busy() {
             // Another op is reloading this page right now (2026-12-25 night: a second reload 36 s in
@@ -704,7 +740,7 @@ impl MuseAdapter {
 
     fn breaker_open(&self) -> bool {
         let h = self.health.lock();
-        h.recovery_running
+        h.recovery.running()
             || h.breaker_until.is_some_and(|t| std::time::Instant::now() < t)
     }
 
@@ -799,10 +835,12 @@ impl MuseAdapter {
     /// The page's own gateway link right now: one ping (page script waits ≤800 ms for the snapshot, eval
     /// capped at 3 s), bypassing the site lock like the recovery probes do. None = the page did not answer
     /// a well-formed ping (dead, rebooting, runtime never created): the caller's ladder handles that.
-    async fn gateway_state_now(&self) -> Option<(bool, String)> {
+    async fn gateway_state_now(&self, deadline: std::time::Instant) -> Option<(bool, String)> {
+        let ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis().min(3_000) as u64;
+        if ms == 0 { return None; }
         let probe = self.ctx.pages.render_with("muse/api",
             &[("req", json!({"op": "ping", "waitMs": 800}).to_string())]).unwrap_or_default();
-        let v = self.ctx.browse.eval_timeout(&self.ctx.tab_id, &probe, 3_000).await.ok()?;
+        let v = self.ctx.browse.eval_timeout(&self.ctx.tab_id, &probe, ms).await.ok()?;
         let value = match v.as_str() {
             Some(s) => match serde_json::from_str::<Value>(s) { Ok(value) => value, Err(_) => return None },
             None => v,
@@ -817,9 +855,9 @@ impl MuseAdapter {
     /// the debugger is kept permanently attached, so every recovery was attach=reused, probe ok, settle
     /// failed, ~10 s, then the op failed anyway):
     /// - connected again (client came back): retry the op;
-    /// - still connecting: give the client up to ~4 s of its own retry, then decide again;
-    /// - given up (error) or unknown-but-down: reload the page now (one per claim window), wait for the
-    ///   document and the client (≤6 s), retry once.
+    /// - still connecting: give the client a short chance to finish its own retry;
+    /// - given up or still down: share one recovery deadline across ping, reload and
+    ///   gateway verification. Only retry a read after a positive connected ping.
     /// A write is never resent: the reload dropped whatever the page had queued, but the hub cannot prove
     /// it never drained — the user checks the thread and re-sends. None = nothing applied, the caller's
     /// ladder continues with the original error.
@@ -833,14 +871,23 @@ impl MuseAdapter {
         }
         let op = req["op"].as_str().unwrap_or("").to_string();
         let write = is_write_op(&op);
+        let epoch = reconnect_generation(&self.ctx);
+        let changed = || epoch != reconnect_generation(&self.ctx);
+        let changed_error = || anyhow::anyhow!("claim_changed: 恢复期间目标标签页已切换{}",
+            if write { "；写入结果未知，未自动重试。请先核对线程。" } else { "" });
+        let exhausted = msg.contains("reconnect attempts exhausted");
         // The page's state as the ping sees it; a ping can be starved by a background recovery holding the tab's
         // eval queue (2026-12-28 10:07: 3 s timeout behind a settle), so the op's own error carries the state too.
         let from_msg = |m: &str| -> Option<(bool, String)> {
-            if m.contains("connectionState=error") { Some((false, "error".into())) }
+            if exhausted || m.contains("connectionState=error") { Some((false, "error".into())) }
             else if m.contains("connectionState=connecting") || m.contains("before Noise connected") { Some((false, "connecting".into())) }
             else { None }
         };
-        let mut pinged = self.gateway_state_now().await;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(9);
+        let client_deadline = start + Duration::from_secs(2);
+        let mut pinged = if exhausted { None } else { self.gateway_state_now(client_deadline).await };
         let mut state = pinged.clone().or_else(|| from_msg(msg));
         let mut action = fast_path_action(state.as_ref().map(|(c, s)| (*c, s.as_str())));
         (self.ctx.log)(format!("op=fast_path site={} muse_op={} ping={} state={} action={}", self.ctx.site, op,
@@ -849,18 +896,18 @@ impl MuseAdapter {
             action.map(|a| format!("{a:?}")).unwrap_or_else(|| "ladder".into())));
         if action == Some(FastPath::WaitClient) {
             // The page's client is still retrying: do not reload under it, but the user is waiting.
-            let t0 = std::time::Instant::now();
-            while t0.elapsed() < std::time::Duration::from_secs(4) {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                pinged = self.gateway_state_now().await;
+            while Instant::now() + Duration::from_millis(500) < client_deadline {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                pinged = self.gateway_state_now(client_deadline).await;
                 state = pinged.clone().or_else(|| from_msg(msg));
                 action = fast_path_action(state.as_ref().map(|(c, s)| (*c, s.as_str())));
                 if action != Some(FastPath::WaitClient) { break; }
             }
         }
+        if changed() { return Some(Err(changed_error())); }
         match action {
             Some(FastPath::Retry) => {
-                if write { return None; }
+                if write { return Some(Err(anyhow::anyhow!("muse 网关已恢复。写入结果未知，未自动重试。请先核对线程。"))); }
                 (self.ctx.log)(format!("{}: muse gateway 已恢复，重试 {}", self.ctx.site, op));
                 return Some(self.retry_user_op(req, budget_ms, heartbeat, &op).await);
             }
@@ -876,33 +923,42 @@ impl MuseAdapter {
             (self.ctx.log)(format!("op=fast_path site={} muse_op={} result=reload_not_claimed nav_pending={}", self.ctx.site, op, self.nav.pending()));
             return None;
         }
-        if self.health.lock().recovery_running {
+        if self.health.lock().recovery.running() {
             // A background recovery is mid-flight; with the debugger attached it cannot help a given-up gateway, and
             // its probes on the reloading page just report failed (truthful). The user does not wait for it.
             (self.ctx.log)(format!("op=fast_path site={} muse_op={} note=recovery_in_flight_reloading_anyway", self.ctx.site, op));
         }
-        (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=start", self.ctx.site, op));
-        // reload_and_wait's readiness probe can be starved by a recovery still probing this tab (2026-12-28
-        // 11:13: "10s 内未就绪" while the gateway had been connected for 5 s); its verdict is a hint, the
-        // boot poll below is the real readiness test.
-        if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 10_000).await {
-            (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=reload_wait_timeout err={re}; polling the gateway anyway", self.ctx.site, op));
+        // A low-priority readyState poll used to queue behind recovery for 10 s,
+        // followed by a *second* 6 s wait. The structured gateway ping itself
+        // proves the document is running. A timed-out dispatch may still land.
+        let (reason, detail) = if exhausted { ("attempts_exhausted", " background=false") } else { ("user_gateway_down", "") };
+        let reload = PageReload::start(&self.ctx, &op, reason, detail);
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if let Err(e) = reload.issue_user(remaining.min(5_500)).await {
+            if !matches!(crate::browse::error_code(&e).as_deref(), Some("timeout" | "disconnected")) {
+                return Some(Err(if write { anyhow::anyhow!("{e}；写入结果未知，未自动重试。请先核对线程。") } else { e }));
+            }
         }
-        (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=ok", self.ctx.site, op));
-        let t1 = std::time::Instant::now();
         let mut up = false;
-        while t1.elapsed() < std::time::Duration::from_secs(6) {
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            if fast_path_action(self.gateway_state_now().await.as_ref().map(|(c, s)| (*c, s.as_str()))) == Some(FastPath::Retry) { up = true; break; }
+        while Instant::now() + Duration::from_millis(500) < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if changed() { return Some(Err(changed_error())); }
+            if matches!(self.gateway_state_now(deadline).await, Some((true, _))) { up = true; break; }
         }
+        if changed() { return Some(Err(changed_error())); }
+        (self.ctx.log)(format!("op=fast_path site={} muse_op={} result={} ms={}", self.ctx.site, op,
+            if up { "connected" } else { "unavailable" }, start.elapsed().as_millis()));
         if !up {
-            (self.ctx.log)(format!("{}: reload 后网关 6 s 内仍未连上，交回常规恢复阶梯（{}）", self.ctx.site, op));
-            return None;
+            return Some(Err(if write {
+                anyhow::anyhow!("muse 网关尚未恢复，写入结果未知，未自动重试。请先核对线程。")
+            } else {
+                anyhow::anyhow!("muse 网关尚未恢复，请稍后再试")
+            }));
         }
         // A freshly booted page with a verified connected gateway: the outage is over.
         { let mut h = self.health.lock(); h.unhealthy_since = None; h.disconnected_beats = 0; h.breaker_until = None; h.last_debugger_recovery_failure = None; }
         if write {
-            return Some(Err(anyhow::anyhow!("muse gateway 已重连（页面已重新加载）。为避免重复发送，本次写入未自动重试：请核对线程后重新发送。")));
+            return Some(Err(anyhow::anyhow!("muse gateway 已恢复。写入结果未知，未自动重试。请先核对线程。")));
         }
         (self.ctx.log)(format!("{}: muse gateway 重连后重试 {}", self.ctx.site, op));
         Some(self.retry_user_op(req, budget_ms, heartbeat, &op).await)
@@ -1149,53 +1205,34 @@ impl SiteAdapter for MuseAdapter {
     /// the kept attachment right away, in the background — but only while the tab is hidden (the extension
     /// checks tab.active: a visible tab keeps its runtime by itself and would only get the automation banner).
     async fn on_ext_reconnect(&self) {
+        // Registration precedes the first claim. Wait for an actual target so
+        // both callbacks elect against the same epoch, not just the same socket.
+        let Some(ext) = self.ctx.browse.ext() else { return };
+        let Some(browser) = self.ctx.browser.clone().or_else(|| ext.browser_for("muse")) else { return };
+        let Some(conn) = ext.conn(&browser) else { return };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        if ext.wait_claim(&conn, "muse", deadline).await.is_err() { return; }
+        let Some(generation) = conn.recovery_epoch("muse") else { return };
+        if reconnect_generation(&self.ctx) != Some(generation) { return; }
+        let flight = {
+            let mut h = self.health.lock();
+            if !h.select_claim(Some(generation)) { return; }
+            h.claim_reconnect_attach(generation, std::time::Instant::now())
+        };
+        let Some(mut flight) = flight else { return };
         let ctx = self.ctx.clone();
         let health = self.health.clone();
-        let tab = self.ctx.tab_id.clone();
         tokio::spawn(async move {
-            // register + claim both report the reconnection: one attach per handshake.
-            // 3 s covers register+claim of one handshake; an extension auto-reload re-handshakes ~4 s later
-            // with every attachment gone (the SW restarted) and must get its own attach.
-            if health.lock().last_reconnect_attach.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3)) {
-                (ctx.log)(format!("{}: 扩展重新连接；刚恢复过，不重复附着", ctx.site));
-                return;
-            }
-            health.lock().last_reconnect_attach = None;
-            let probe = |wait_ms: u64| ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": wait_ms}).to_string())]).unwrap_or_default();
-            let t0 = std::time::Instant::now();
-            // ext 0.4.42: reason ext_reconnect (10 s cooldown instead of 60 s) and skipIfActive — the extension
-            // checks tab.active itself (document.visibilityState is useless here: a kept attachment emulates
-            // "visible") and skips with stage=tab_active.
-            let result = ctx.browse.recover_runtime(&tab, "ext_reconnect", 1, &probe(4_000), &probe(8_000), MUSE_KEEP_ATTACHED_MS, true).await;
-            match result {
-                Ok(v) => {
-                    let candidate = v["recovered"].as_bool() == Some(true);
-                    let tab_active = v["stage"].as_str() == Some("tab_active");
-                    // Dedupe only what actually happened: a cooldown skip must not swallow the retry a second
-                    // handshake (extension auto-reload) brings 4 s later.
-                    if candidate || tab_active { health.lock().last_reconnect_attach = Some(std::time::Instant::now()); }
-                    // Same settle the ladder applies (2026-12-27 night): the extension's probe only says the runtime
-                    // object exists; only a structured connected=true ping after settling is a recovery, and the
-                    // breaker/failure backoff clear on that verdict alone. A settle failure here does not arm the
-                    // backoff: the next heartbeat runs the ladder with its own bookkeeping.
-                    let settled = if candidate { settle_after_attach(&ctx).await } else { None };
-                    let recovered = recovery_settled(candidate, settled);
-                    if candidate && !recovered {
-                        (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect stage=settle result=runtime_gone_again pings={}", ctx.site, SETTLE_PING_GAPS_MS.len()));
-                    }
-                    let stage = if recovered { "probe" } else if candidate { "settle" } else { v["stage"].as_str().unwrap_or("") };
-                    (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result={} stage={} attach={} detach={} keep={} settle={} ms={}",
-                        ctx.site, if recovered { "recovered" } else if v["skipped"].as_bool() == Some(true) { "skipped" } else { "failed" },
-                        stage, v["attach"].as_str().unwrap_or(""), v["detach"].as_str().unwrap_or(""), keep_label(&v),
-                        settled.map(|i| (i + 1).to_string()).unwrap_or_else(|| "-".into()), t0.elapsed().as_millis()));
-                    if recovered {
-                        let mut h = health.lock();
-                        h.timeout_streak = 0;
-                        h.breaker_until = None;
-                        h.last_debugger_recovery_failure = None;
-                    }
-                }
-                Err(e) => (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result=failed stage=request ms={} err={}", ctx.site, t0.elapsed().as_millis(), e)),
+            loop {
+                let generation = *flight.borrow_and_update();
+                // A replaced socket can still be waiting for its first claim. Drop that attempt
+                // (including any old settle) before starting on the latest live connection.
+                let recovered = tokio::select! {
+                    biased;
+                    changed = flight.changed() => { if changed.is_err() { return; } continue; }
+                    recovered = reconnect_or_join(&ctx, &health, generation) => recovered,
+                };
+                if health.lock().finish_reconnect_attach(generation, recovered, std::time::Instant::now()) { return; }
             }
         });
     }
@@ -1217,31 +1254,31 @@ impl SiteAdapter for MuseAdapter {
             // requests queued before Noise connected". One conventional reload per window, like
             // runtime-never-created; the next heartbeat re-checks.
             let now = std::time::Instant::now();
-            let (beats, unhealthy_for, failure_verified, tab_active) = {
+            let (beats, unhealthy_for, failure_verified, tab_active, busy) = {
                 let mut h = self.health.lock();
                 h.disconnected_beats = h.disconnected_beats.saturating_add(1);
                 let since = *h.unhealthy_since.get_or_insert(now);
-                (h.disconnected_beats, now.duration_since(since), h.last_debugger_recovery_failure.is_some(), h.last_tab_active)
+                (h.disconnected_beats, now.duration_since(since),
+                    h.last_debugger_recovery_failure.is_some_and(|t| t >= since), h.last_tab_active, h.recovery.running())
             };
-            if state != "connecting" {
-                (self.ctx.log)(format!("{}: muse gateway connectionState={}，debugger 恢复（后台）", self.ctx.site, state));
+            // A single heartbeat must not start both the ladder and a reload.
+            // Never use a failure from an earlier outage to justify this one.
+            let reload = if !busy && !self.nav.pending()
+                && exhaustion_reload_allowed(&state, unhealthy_for, failure_verified, tab_active) {
+                self.heal.begin_exhausted_reload()
+            } else { None };
+            if let Some(guard) = reload {
+                let ctx = self.ctx.clone();
+                let epoch = reconnect_generation(&ctx);
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    if epoch != reconnect_generation(&ctx) { return; }
+                    let detail = format!(" unhealthy_ms={}", unhealthy_for.as_millis());
+                    let _ = PageReload::start(&ctx, "heartbeat", "gateway_exhausted", &detail).issue().await;
+                });
+                self.health.lock().unhealthy_since = None;
+            } else if !busy && state != "connecting" {
                 self.spawn_debugger_recovery("runtime_never_created_after_reload", beats, "heartbeat");
-            }
-            // Gateway given up (permanent keep: the debugger is attached, a recovery cannot do more): one
-            // controlled background reload — only on a page nobody is looking at, after a verified-failed
-            // recovery, sustained error, and at most once per EXHAUSTED_RELOAD_EVERY.
-            if exhaustion_reload_allowed(&state, unhealthy_for, failure_verified, tab_active) {
-                if let Some(_guard) = self.heal.begin_exhausted_reload() {
-                    (self.ctx.log)(format!("op=page_reload site={} muse_op=heartbeat reason=gateway_exhausted result=start unhealthy_ms={}", self.ctx.site, unhealthy_for.as_millis()));
-                    let b = self.ctx.browse.clone(); let tab = self.ctx.tab_id.clone(); let site = self.ctx.site.clone(); let log = self.ctx.log.clone();
-                    let guard = _guard;
-                    tokio::spawn(async move {
-                        let _g = guard;
-                        if let Err(re) = b.reload(&tab).await { log(format!("op=page_reload site={site} muse_op=heartbeat reason=gateway_exhausted result=failed err={re}")); }
-                        else { log(format!("op=page_reload site={site} muse_op=heartbeat reason=gateway_exhausted result=ok")); }
-                    });
-                    self.health.lock().unhealthy_since = None;
-                }
             }
             bail!("muse gateway disconnected (connectionState={state})");
         }
@@ -1903,6 +1940,69 @@ fn recovery_settled(recovered: bool, settle: Option<usize>) -> bool {
     recovered && settle.is_some()
 }
 
+fn reconnect_generation(ctx: &AdapterContext) -> Option<u64> {
+    crate::heal::recovery_epoch(ctx, "muse")
+}
+
+// Join the heartbeat / post-navigation ladder instead of attaching and settling
+// in parallel. A previous socket's cancellation is not a verdict for this one.
+async fn reconnect_or_join(ctx: &AdapterContext, health: &Mutex<MuseHealth>, generation: u64) -> bool {
+    loop {
+        if reconnect_generation(ctx) != Some(generation) { return false; }
+        let election = {
+            let mut h = health.lock();
+            if !h.select_claim(Some(generation)) { return false; }
+            h.recovery.begin()
+        };
+        match election {
+            Ok(owner) => {
+                let ok = attach_after_reconnect(ctx, generation).await;
+                owner.finish(ok);
+                return ok;
+            }
+            Err(waiter) => {
+                let verdict = waiter.wait(std::time::Duration::from_secs(45)).await;
+                if let Some(ok) = verdict { return ok && reconnect_generation(ctx) == Some(generation); }
+                if health.lock().recovery.running() { return false; }
+            }
+        }
+    }
+}
+
+async fn attach_after_reconnect(ctx: &AdapterContext, generation: u64) -> bool {
+    if reconnect_generation(ctx) != Some(generation) { return false; }
+    let probe = |wait_ms: u64| ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": wait_ms}).to_string())]).unwrap_or_default();
+    let t0 = std::time::Instant::now();
+    // skipIfActive checks tab.active in the extension; a kept attachment emulates "visible".
+    let result = ctx.browse.recover_runtime(&ctx.tab_id, "ext_reconnect", 1, &probe(4_000), &probe(8_000), MUSE_KEEP_ATTACHED_MS, true).await;
+    let v = match result {
+        Ok(v) => v,
+        Err(e) => {
+            (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result=failed stage=request ms={} error_code={}",
+                ctx.site, t0.elapsed().as_millis(), crate::browse::error_code(&e).as_deref().unwrap_or("internal")));
+            return false;
+        }
+    };
+    // Only a structured connected=true ping verifies the candidate; a failure here does not arm backoff.
+    let candidate = v["recovered"].as_bool() == Some(true);
+    let settled = if candidate { settle_after_attach(ctx).await } else { None };
+    let pings = settled.map_or(if candidate { SETTLE_PING_GAPS_MS.len() } else { 0 }, |i| i + 1);
+    if reconnect_generation(ctx) != Some(generation) { return false; }
+    let recovered = recovery_settled(candidate, settled);
+    if candidate && !recovered {
+        (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect stage=settle result=runtime_gone_again pings={pings}", ctx.site));
+    }
+    let stage = if recovered { "probe" } else if candidate { "settle" } else { v["stage"].as_str().unwrap_or("") };
+    let attach = match v["attach"].as_str().unwrap_or("") {
+        "attached" => "created", "reused" => "reused", other => other,
+    };
+    (ctx.log)(format!("op=debugger_recovery site={} muse_op=ext_reconnect reason=ext_reconnect trigger_count=1 result={} stage={} attach={} detach={} keep={} settle={} ms={}",
+        ctx.site, if recovered { "recovered" } else if v["skipped"].as_bool() == Some(true) { "skipped" } else { "failed" },
+        stage, attach, v["detach"].as_str().unwrap_or(""), keep_label(&v),
+        settled.map(|i| (i + 1).to_string()).unwrap_or_else(|| "-".into()), t0.elapsed().as_millis()));
+    recovered
+}
+
 /// Sleep before each settle ping after a successful debugger probe (ms). Pings start at ~1.5 s and the last
 /// one is done by ~11 s, inside the 15 s join window: with the tab kept attached, muse's gateway took longer
 /// than a single 1.5 s ping to reconnect in every cycle observed on 2026-12-27 night.
@@ -1958,7 +2058,9 @@ fn fast_path_action(state: Option<(bool, &str)>) -> Option<FastPath> {
 }
 
 fn recovery_verdict_allows_reload(recovery: &Value) -> bool {
-    recovery["recovered"].as_bool() != Some(true) && !matches!(recovery["stage"].as_str(), Some("settle" | "cooldown"))
+    recovery["recovered"].as_bool() != Some(true) && recovery["skipped"].as_bool() != Some(true)
+        && !matches!(recovery["stage"].as_str(), Some("settle" | "cooldown"))
+        && !matches!(recovery["error"]["code"].as_str(), Some("debugger_paused" | "tab_active" | "claim_changed"))
 }
 
 /// Controlled reload after a gateway outage: the page's client reports "error" (has given up, not still
@@ -1999,24 +2101,29 @@ fn command_outcome(v: &Value, method: &str) -> &'static str {
 /// can fold it into the original error without losing it.
 async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth>>, heal: Arc<crate::heal::HealState>,
     reason: &str, trigger_count: u64, op: &str, landing: bool, landing_seq: u64) -> Value {
-    if health.lock().recovery_running {
-        // Another op is recovering this page right now (2026-12-26 09:45: the landing boot and an open
-        // converged on the same never-created page; the loser failed the open with "恢复中" while the
-        // winner revived the page 2 s later). Wait for it, then judge by the page.
-        (ctx.log)(format!("op=debugger_recovery site={} muse_op={} reason={} trigger_count={} result=waiting stage=already_running", ctx.site, op, reason, trigger_count));
-        let t0 = std::time::Instant::now();
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            if !health.lock().recovery_running || t0.elapsed() >= std::time::Duration::from_secs(45) { break; }
-        }
-        let probe_js = ctx.pages.render_with("muse/api", &[("req", json!({"op": "ping", "waitMs": 3_000}).to_string())]).unwrap_or_default();
-        let ok = ctx.browse.eval_timeout(&ctx.tab_id, &probe_js, 8_000).await.ok()
-            .as_ref().is_some_and(muse_ping_connected);
-        return json!({"recovered": ok, "stage": "joined", "reload": false,
-            "error": if ok { Value::Null } else { json!({"code": "recovery_running", "message": "another recovery just ran; page still not up"}) }});
+    let generation = reconnect_generation(&ctx);
+    if generation.is_none() && ctx.browse.ext().is_some() {
+        return json!({"recovered":false, "skipped":true, "stage":"unclaimed", "reload":false});
     }
+    let election = {
+        let mut h = health.lock();
+        if !h.select_claim(generation) {
+            return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+        }
+        h.recovery.begin()
+    };
+    let owner = match election {
+        Ok(owner) => owner,
+        Err(waiter) => {
+            (ctx.log)(format!("op=debugger_recovery site={} muse_op={} reason={} trigger_count={} result=waiting stage=already_running", ctx.site, op, reason, trigger_count));
+            return waiter.joined().await;
+        }
+    };
     {
         let mut h = health.lock();
+        if h.claim_epoch != generation.unwrap_or_default() {
+            return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+        }
         let now = std::time::Instant::now();
         // Post-landing boots have their own short gate: every full navigation of muse leaves the runtime
         // uncreated until the debugger ladder runs (2026-12-26), so the 60 s general cooldown must not
@@ -2033,15 +2140,11 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
             return json!({"recovered": false, "skipped": true, "stage": "cooldown",
                 "error": {"code": "recovery_cooldown", "message": "debugger recovery cooldown"}});
         }
-        h.recovery_running = true;
         if landing { h.last_landing_recovery = Some(now); h.last_landing_seq = landing_seq; } else { h.last_debugger_recovery = Some(now); }
         // Polls answer stale while recovery runs instead of stacking
         // evals behind the attach/reload.
         h.breaker_until = Some(now + std::time::Duration::from_secs(45));
     }
-    // Cleared on drop even if the awaiting op is cancelled (poll futures die at the hub's 4 s cap).
-    // (`_running_guard` — not `let _` — so it lives to the end of the function.)
-    let _running_guard = crate::heal::OnDrop::new({ let health = health.clone(); move || { health.lock().recovery_running = false; } });
     let t0 = std::time::Instant::now();
     let probe = |wait_ms: u64| {
         ctx.pages.render_with("muse/api",
@@ -2053,27 +2156,27 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
     // (runtime_never_created_after_reload) or when another freeze reload ran within the window.
     let mut v: Value;
     if reason != "runtime_never_created_after_reload" && heal.claim_freeze_reload() {
-        (ctx.log)(format!("op=page_reload site={} muse_op={} reason={} result=start", ctx.site, op, reason));
-        let reloaded = crate::heal::reload_and_wait(&ctx.browse, &ctx.tab_id, 15_000).await;
-        let probed = match &reloaded {
-            Ok(()) => ctx.browse.eval_timeout(&ctx.tab_id, &probe(8_000), 12_000).await.ok(),
-            Err(_) => None,
-        };
-        let ok = probed.as_ref().is_some_and(muse_ping_connected);
+        let reloaded = PageReload::start(&ctx, op, reason, &format!(" trigger_count={trigger_count}"))
+            .reload_and_probe(15_000, async {
+                ctx.browse.eval_timeout(&ctx.tab_id, &probe(8_000), 12_000).await.ok()
+                    .as_ref().is_some_and(muse_ping_connected)
+            }).await;
+        let ok = matches!(reloaded, Ok(true));
         v = json!({"recovered": ok, "stage": "reload", "attach": "not_needed", "commands": [], "probes": [{"ok": ok}],
             "reload": true, "detach": "not_needed", "tab": {},
             "error": if ok { Value::Null } else { json!({"code": "reload_not_enough", "message": format!("reload 后探针仍失败：{}", reloaded.err().map(|e| e.to_string()).unwrap_or_else(|| "ping 未返回".into()))}) }});
-        if ok { (ctx.log)(format!("op=page_reload site={} muse_op={} reason={} result=recovered ms={}", ctx.site, op, reason, t0.elapsed().as_millis())); }
-        else { (ctx.log)(format!("op=page_reload site={} muse_op={} reason={} result=failed ms={} err={}", ctx.site, op, reason, t0.elapsed().as_millis(), recovery_error_text(&v))); }
     } else {
         v = Value::Null;
     }
+    if generation != reconnect_generation(&ctx) {
+        return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+    }
     if v["recovered"].as_bool() != Some(true) {
-        // muse in a hidden tab tears its runtime down again the moment the debugger leaves (2026-12-26 12:10):
-        // stay attached with focus emulation on for 10 min after a recovery (any op re-arms the idle timer;
-        // the user opening the tab or a navigation detaches at once — extension 0.4.40).
+        // A hidden Muse tab can immediately lose its runtime again when detached.
+        // Keep the attachment until the claim ends or the user cancels it.
         let result = ctx.browse.recover_runtime(
-            &ctx.tab_id, reason, trigger_count, &probe(4_000), &probe(8_000), MUSE_KEEP_ATTACHED_MS, false).await;
+            &ctx.tab_id, reason, trigger_count, &probe(4_000), &probe(8_000), MUSE_KEEP_ATTACHED_MS,
+            matches!(op, "heartbeat" | "ping" | "activity" | "probe")).await;
         v = match result {
             Ok(v) => v,
             Err(e) => {
@@ -2096,7 +2199,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
         // "runtime not found"), and with the tab kept attached its gateway can still be "connecting" at 1.5 s
         // (2026-12-27 night: 3/3 cycles failed a single 1.5 s settle yet were connected by the next heartbeat).
         // A successful debugger probe is therefore only a candidate: patient structured pings decide.
-        // Joiners wait for recovery_running, so they settle too.
+        // Waiters share the verified verdict, never the preliminary attach result.
         let settled = settle_after_attach(&ctx).await;
         recovered = recovery_settled(recovered, settled);
         match settled {
@@ -2109,16 +2212,25 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
             }
         }
     }
+    // A replaced connection cannot publish into the successor's health state.
+    if generation != reconnect_generation(&ctx) {
+        return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+    }
     {
         let mut h = health.lock();
-        h.recovery_running = false;
+        if h.claim_epoch != generation.unwrap_or_default() {
+            return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+        }
         h.last_tab_active = v["tab"]["active"].as_bool();
         if recovered {
             h.timeout_streak = 0;
             h.last_debugger_recovery_failure = None;
             h.breaker_until = None;
         } else {
-            if !landing { h.last_debugger_recovery_failure = Some(std::time::Instant::now()); }
+            if !landing && v["skipped"] != true
+                && !matches!(v["error"]["code"].as_str(), Some("debugger_paused" | "tab_active" | "claim_changed")) {
+                h.last_debugger_recovery_failure = Some(std::time::Instant::now());
+            }
             if let Some(last) = if landing { h.last_landing_recovery } else { h.last_debugger_recovery } {
                 // Stay in breaker until the cooldown ends: no eval storm
                 // against a page recovery just failed to revive.
@@ -2126,6 +2238,7 @@ async fn run_debugger_recovery(ctx: AdapterContext, health: Arc<Mutex<MuseHealth
             }
         }
     }
+    owner.finish(recovered);
     // State propagation (April 2026-12-25 22:04): recovery cleared
     // this adapter's breaker, but Sessions still held snapshot
     // retry-throttle/backoff and the console still held the failed
@@ -2211,6 +2324,9 @@ fn bound_matches(bound: &Task, task: &Task) -> bool {
 }
 
 #[cfg(test)]
+mod page_reload_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn side(id: &str, name: &str) -> Task {
@@ -2236,6 +2352,70 @@ mod tests {
         assert!(!ping_success_clears_breaker("ping", &json!({"connected": false})));
         assert!(ping_success_clears_breaker("ping", &json!({"connected": true})));
         assert!(ping_success_clears_breaker("activity", &json!({})));
+    }
+
+    #[test]
+    fn successor_claim_isolated_from_old_flight_and_backoff() {
+        let mut h = MuseHealth::default();
+        assert!(h.select_claim(Some(7)));
+        let old = h.recovery.begin().ok().unwrap();
+        let now = std::time::Instant::now();
+        h.last_debugger_recovery_failure = Some(now);
+        h.last_runtime_reload = Some(now);
+        h.breaker_until = Some(now);
+        assert!(h.select_claim(Some(7)) && h.recovery.running());
+        assert!(h.select_claim(Some(8)));
+        let next = h.recovery.begin().ok().unwrap();
+        assert!(!h.select_claim(Some(7)));
+        old.finish(true);
+        assert!(h.recovery.running());
+        assert_eq!((h.last_debugger_recovery_failure, h.last_runtime_reload, h.breaker_until), (None, None, None));
+        next.finish(true);
+    }
+    #[test]
+    fn ext_reconnect_deduplicates_through_settle_then_from_success() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let end = start + Duration::from_secs(11);
+        let mut h = MuseHealth::default();
+        let flight = h.claim_reconnect_attach(7, start).unwrap();
+        assert!(h.claim_reconnect_attach(7, start + Duration::from_secs(1)).is_none());
+        assert!(h.claim_reconnect_attach(7, end).is_none());
+        assert!(!flight.has_changed().unwrap(), "duplicate must not restart settle");
+        assert!(h.finish_reconnect_attach(7, true, end));
+        assert!(h.claim_reconnect_attach(7, end + Duration::from_millis(2_999)).is_none());
+        assert!(h.claim_reconnect_attach(7, end + Duration::from_secs(3)).is_some());
+    }
+
+    #[test]
+    fn ext_reconnect_failure_and_dropped_worker_leave_no_cooldown() {
+        let now = std::time::Instant::now();
+        let mut h = MuseHealth { timeout_streak: 3, breaker_until: Some(now), last_debugger_recovery_failure: Some(now), ..Default::default() };
+        let _flight = h.claim_reconnect_attach(7, now).unwrap();
+        assert!(h.finish_reconnect_attach(7, recovery_settled(true, None), now));
+        let cancelled = h.claim_reconnect_attach(7, now).unwrap();
+        drop(cancelled); // same receiver drop on abort or unwind, even before first poll
+        let _retry = h.claim_reconnect_attach(7, now).unwrap();
+        assert!(h.finish_reconnect_attach(7, false, now)); // request failure or skip (including tab_active)
+        assert_eq!((h.timeout_streak, h.breaker_until, h.last_debugger_recovery_failure), (3, Some(now), Some(now)));
+        assert!(h.claim_reconnect_attach(7, now).is_some());
+    }
+
+    #[test]
+    fn ext_reconnect_hands_off_to_latest_connection_without_publishing_stale_success() {
+        let now = std::time::Instant::now();
+        let mut h = MuseHealth { timeout_streak: 3, breaker_until: Some(now), last_debugger_recovery_failure: Some(now), ..Default::default() };
+        let mut flight = h.claim_reconnect_attach(7, now).unwrap();
+        for generation in [8, 9, 8] { assert!(h.claim_reconnect_attach(generation, now).is_none()); }
+        assert!(flight.has_changed().unwrap());
+        assert!(!h.finish_reconnect_attach(7, true, now), "old result raced the handoff");
+        assert_eq!((h.timeout_streak, h.breaker_until, h.last_debugger_recovery_failure), (3, Some(now), Some(now)));
+        assert_eq!(*flight.borrow_and_update(), 9);
+        assert!(h.claim_reconnect_attach(9, now).is_none());
+        assert!(!flight.has_changed().unwrap());
+        assert!(h.finish_reconnect_attach(9, true, now));
+        assert_eq!((h.timeout_streak, h.breaker_until, h.last_debugger_recovery_failure), (0, None, None));
+        assert!(h.claim_reconnect_attach(10, now).is_some(), "new socket owns no attachments");
     }
 
     #[test]
@@ -2307,6 +2487,9 @@ mod tests {
         assert!(!recovery_verdict_allows_reload(&json!({"recovered": true, "stage": "probe"})));
         assert!(!recovery_verdict_allows_reload(&json!({"recovered": false, "skipped": true, "stage": "cooldown"})));
         assert!(!recovery_verdict_allows_reload(&json!({"recovered": false, "stage": "settle", "error": {"code": "runtime_gone_again"}})));
+        for code in ["debugger_paused", "tab_active", "claim_changed"] {
+            assert!(!recovery_verdict_allows_reload(&json!({"recovered":false,"stage":"request","error":{"code":code}})));
+        }
         // Real failures still take the explicit conventional-reload ladder.
         assert!(recovery_verdict_allows_reload(&json!({"recovered": false, "stage": "request", "attach": "failed"})));
         assert!(recovery_verdict_allows_reload(&json!({"recovered": false, "stage": "task"})));

@@ -8,6 +8,7 @@
 //! conversations/status, files presign -> S3 PUT -> finalize.
 use crate::adapter::{safe_file_name, AdapterContext, Base, Caps, Lane, NavSync, Probe, SiteAdapter};
 use crate::browse::{is_write_unknown, preserve_write_outcome, WriteError};
+use crate::heal::PageReload;
 use crate::types::*;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -50,12 +51,10 @@ pub struct HarkAdapter {
     health: Arc<Mutex<HarkHealth>>,
     /// Error-page / freeze reload rate limits (crate::heal).
     heal: Arc<crate::heal::HealState>,
-    /// Last poll op result (op, at, value): activity + signature polls both ask `status` ~2 s apart and
-    /// queued behind each other on a slow network (2026-12-25 night); a fresh result is shared.
-    poll_cache: Mutex<Option<(String, std::time::Instant, Value)>>,
 }
 #[derive(Default)]
 struct HarkHealth {
+    claim_epoch: u64,
     timeout_streak: u64,
     /// Consecutive fast (non-timeout) poll failures (2026-12-25 night, see muse::MuseHealth).
     fast_fail_streak: u64,
@@ -63,8 +62,18 @@ struct HarkHealth {
     last_success: Option<std::time::Instant>,
     breaker_until: Option<std::time::Instant>,
     last_recovery: Option<std::time::Instant>,
-    recovery_running: bool,
+    recovery: crate::heal::RecoverySlot,
     last_status: Option<Value>,
+    // Poll responses belong to this confirmed claim, including when a
+    // recovery worker observes the switch before the next poll.
+    poll_cache: Option<(String, std::time::Instant, Value)>,
+}
+impl HarkHealth {
+    fn select_claim(&mut self, epoch: u64) -> bool {
+        if epoch <= self.claim_epoch { return false; }
+        *self = Self { claim_epoch: epoch, ..Default::default() };
+        true
+    }
 }
 const HARK_RECOVERY_THRESHOLD: u64 = 3;
 const HARK_RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
@@ -164,7 +173,6 @@ impl HarkAdapter {
             hist_last_fetch: Mutex::new(None),
             health: Arc::new(Mutex::new(HarkHealth::default())),
             heal: Arc::new(crate::heal::HealState::new()),
-            poll_cache: Mutex::new(None),
         })
     }
     fn base(&self) -> Base<'_> { Base { ctx: &self.ctx, family: "hark" } }
@@ -181,23 +189,35 @@ impl HarkAdapter {
         let op = req["op"].as_str().unwrap_or("?").to_string();
         let heartbeat = lane == Lane::Heartbeat;
         let poll = is_hark_poll_op(&op) && lane == Lane::Poll;
+        let epoch = crate::heal::recovery_epoch(&self.ctx, "hark");
+        if let Some(n) = epoch { self.health.lock().select_claim(n); }
         if poll && self.breaker_open() {
             return Ok(self.stale_poll_value(&op));
         }
         if poll {
-            if let Some((cached_op, at, v)) = self.poll_cache.lock().as_ref() {
+            if let Some((cached_op, at, v)) = self.health.lock().poll_cache.as_ref() {
                 if cached_op == &op && at.elapsed() < std::time::Duration::from_millis(POLL_CACHE_MS) { return Ok(v.clone()); }
             }
         }
         let first = self.api_once_lane(req.clone(), budget_ms, heartbeat).await;
         let e = match first {
             Ok(v) => {
+                if epoch.is_some() && epoch != crate::heal::recovery_epoch(&self.ctx, "hark") {
+                    if is_hark_write_op(&op) { return Ok(v); } // acknowledged write; never replay
+                    bail!("claim_changed: 读取期间目标标签页已切换");
+                }
                 self.note_success(&op, &v);
-                if poll { *self.poll_cache.lock() = Some((op.clone(), std::time::Instant::now(), v.clone())); }
+                if poll {
+                    let mut h = self.health.lock();
+                    if h.claim_epoch == epoch.unwrap_or_default() {
+                        h.poll_cache = Some((op.clone(), std::time::Instant::now(), v.clone()));
+                    }
+                }
                 return Ok(v);
             }
             Err(e) => e,
         };
+        if epoch.is_some() && epoch != crate::heal::recovery_epoch(&self.ctx, "hark") { return Err(e); }
         let msg = e.to_string();
         // Browser error page (site unreachable): the op never reached the page's JS, so a reload + retry
         // is safe for every op, writes included. Rate-limited to one reload per window per site.
@@ -214,7 +234,7 @@ impl HarkAdapter {
             // Only a user op waits for the reload inline; polls/heartbeats start the single-flight
             // background heal and answer now (see muse::api_ms_lane).
             if lane != Lane::User {
-                self.heal.spawn_error_page_reload(self.ctx.browse.clone(), &self.ctx.tab_id, &self.ctx.site, self.ctx.log.clone());
+                self.heal.spawn_error_page_reload(&self.ctx, &op);
                 if is_hark_poll_op(&op) && lane == Lane::Poll { return Ok(self.stale_poll_value(&op)); }
                 return Err(e);
             }
@@ -277,13 +297,8 @@ impl HarkAdapter {
     async fn heal_error_page(&self, req: Value, budget_ms: u64, op: &str, lane: Lane) -> Result<Value> {
         let site = self.ctx.site.clone();
         if let Some(guard) = self.heal.begin_error_page_reload() {
-            (self.ctx.log)(format!("{}: 页面停在浏览器错误页，reload 自愈后重试 {}", site, op));
             // The guard clears `busy` even if this future is dropped mid-reload.
-            if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 15_000).await {
-                (self.ctx.log)(format!("op=error_page_reload site={site} op={op} result=failed err={re}"));
-            } else {
-                (self.ctx.log)(format!("op=error_page_reload site={site} op={op} result=reloaded"));
-            }
+            let _ = PageReload::start(&self.ctx, op, "error_page", " background=false").reload_and_wait(15_000).await;
             drop(guard);
         } else if self.heal.error_page_busy() {
             // Another op is reloading this page right now: wait for it, then retry.
@@ -311,7 +326,7 @@ impl HarkAdapter {
 
     fn breaker_open(&self) -> bool {
         let h = self.health.lock();
-        h.recovery_running || h.breaker_until.is_some_and(|t| std::time::Instant::now() < t)
+        h.recovery.running() || h.breaker_until.is_some_and(|t| std::time::Instant::now() < t)
     }
     fn stale_poll_value(&self, op: &str) -> Value {
         let h = self.health.lock();
@@ -932,36 +947,35 @@ async fn spawn_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, hea
 
 async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, heal: Arc<crate::heal::HealState>,
     trigger_count: u64, op: &str) -> Value {
-    if health.lock().recovery_running {
-        // See muse::run_debugger_recovery: wait for the running recovery, then judge by the page
-        // (2026-12-26 09:45: two callers converged on the same page; the loser failed the op while the
-        // winner revived it 2 s later).
-        let t0 = std::time::Instant::now();
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            if !health.lock().recovery_running || t0.elapsed() >= std::time::Duration::from_secs(45) { break; }
-        }
-        let probe_js = ctx.pages.render_with("hark/api", &[("req", json!({"op": "ping"}).to_string())]).unwrap_or_default();
-        let ok = ctx.browse.eval_timeout(&ctx.tab_id, &probe_js, 8_000).await.ok()
-            .and_then(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()).into())
-            .is_some_and(|s| !s.contains("\"error\""));
-        return json!({"recovered": ok, "stage": "joined", "reload": false,
-            "error": if ok { Value::Null } else { json!({"code": "recovery_running", "message": "another recovery just ran; page still not up"}) }});
+    let epoch = crate::heal::recovery_epoch(&ctx, "hark");
+    if epoch.is_none() && ctx.browse.ext().is_some() {
+        return json!({"recovered":false, "skipped":true, "stage":"unclaimed", "reload":false});
     }
+    let election = {
+        let mut h = health.lock();
+        h.select_claim(epoch.unwrap_or_default());
+        if h.claim_epoch != epoch.unwrap_or_default() {
+            return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+        }
+        h.recovery.begin()
+    };
+    let owner = match election {
+        Ok(owner) => owner,
+        Err(waiter) => return waiter.joined().await,
+    };
     {
         let mut h = health.lock();
+        if h.claim_epoch != epoch.unwrap_or_default() {
+            return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+        }
         let now = std::time::Instant::now();
         if h.last_recovery.is_some_and(|t| now.duration_since(t) < HARK_RECOVERY_COOLDOWN) {
             return json!({"recovered": false, "skipped": true, "stage": "cooldown",
                 "error": {"code": "recovery_cooldown", "message": "debugger recovery cooldown"}});
         }
-        h.recovery_running = true;
         h.last_recovery = Some(now);
         h.breaker_until = Some(now + std::time::Duration::from_secs(45));
     }
-    // Cleared on drop even if the awaiting op is cancelled (see muse::run_debugger_recovery).
-    // (`_running_guard` — not `let _` — so it lives to the end of the function.)
-    let _running_guard = crate::heal::OnDrop::new({ let health = health.clone(); move || { health.lock().recovery_running = false; } });
     let t0 = std::time::Instant::now();
     let probe = ctx.pages.render_with("hark/api",
         &[("req", json!({"op": "ping"}).to_string())]).unwrap_or_default();
@@ -969,29 +983,28 @@ async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, 
     // a frozen/throttled page, and is the only step an extension older than 0.4.37 can do for hark.
     let mut v: Value;
     if heal.claim_freeze_reload() {
-        (ctx.log)(format!("op=page_reload site={} hark_op={} trigger_count={} result=start", ctx.site, op, trigger_count));
-        let reloaded = crate::heal::reload_and_wait(&ctx.browse, &ctx.tab_id, 15_000).await;
-        let probed = match &reloaded {
-            Ok(()) => ctx.browse.eval_timeout(&ctx.tab_id, &probe, 10_000).await.ok(),
-            Err(_) => None,
-        };
-        let ok = probed.is_some_and(|p| {
-            let s = p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string());
-            let val: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
-            val.is_object() && val.get("error").is_none()
-        });
+        let reloaded = PageReload::start(&ctx, op, "eval_timeout_streak", &format!(" trigger_count={trigger_count}"))
+            .reload_and_probe(15_000, async {
+                ctx.browse.eval_timeout(&ctx.tab_id, &probe, 10_000).await.ok().is_some_and(|p| {
+                    let s = p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string());
+                    let val: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+                    val.is_object() && val.get("error").is_none()
+                })
+            }).await;
+        let ok = matches!(reloaded, Ok(true));
         v = json!({"recovered": ok, "stage": "reload", "attach": "not_needed", "commands": [], "probes": [{"ok": ok}],
             "reload": true, "detach": "not_needed", "tab": {},
             "error": if ok { Value::Null } else { json!({"code": "reload_not_enough", "message": format!("reload 后探针仍失败：{}", reloaded.err().map(|e| e.to_string()).unwrap_or_else(|| "ping 未返回".into()))}) }});
-        (ctx.log)(format!("op=page_reload site={} hark_op={} trigger_count={} result={} ms={}{}",
-            ctx.site, op, trigger_count, if ok { "recovered" } else { "failed" }, t0.elapsed().as_millis(),
-            if ok { String::new() } else { format!(" err={}", recovery_error_text(&v)) }));
     } else {
         v = Value::Null;
     }
+    if epoch != crate::heal::recovery_epoch(&ctx, "hark") {
+        return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+    }
     if v["recovered"].as_bool() != Some(true) {
         let result = ctx.browse.recover_runtime(
-            &ctx.tab_id, "eval_timeout_streak", trigger_count, &probe, &probe, 0, false).await;
+            &ctx.tab_id, "eval_timeout_streak", trigger_count, &probe, &probe, 0,
+            matches!(op, "ping" | "activity" | "status" | "probe")).await;
         v = match result {
             Ok(v) => v,
             Err(e) => {
@@ -1007,10 +1020,15 @@ async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, 
             }
         };
     };
+    if epoch != crate::heal::recovery_epoch(&ctx, "hark") {
+        return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+    }
     let recovered = v["recovered"].as_bool() == Some(true);
     {
         let mut h = health.lock();
-        h.recovery_running = false;
+        if h.claim_epoch != epoch.unwrap_or_default() {
+            return json!({"recovered":false, "skipped":true, "stage":"superseded", "reload":false});
+        }
         if recovered {
             h.timeout_streak = 0;
             h.breaker_until = None;
@@ -1018,6 +1036,7 @@ async fn run_hark_recovery(ctx: AdapterContext, health: Arc<Mutex<HarkHealth>>, 
             h.breaker_until = Some(last + HARK_RECOVERY_COOLDOWN);
         }
     }
+    owner.finish(recovered);
     if let Some(bus) = &ctx.bus {
         bus.page_event(&ctx.site,
             if recovered { "recovered" } else { "recovery_failed" }, None);
@@ -1081,6 +1100,20 @@ fn status_signature(id: Option<&str>, status: &str, unread: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn switching_hark_tabs_drops_old_recovery_and_poll_state() {
+        let mut h = HarkHealth::default();
+        assert!(h.select_claim(7));
+        let old = h.recovery.begin().ok().unwrap();
+        h.last_status = Some(json!({"ok":true}));
+        h.poll_cache = Some(("status".into(), std::time::Instant::now(), json!({"ok":true})));
+        h.last_recovery = Some(std::time::Instant::now());
+        assert!(!h.select_claim(7) && h.recovery.running());
+        assert!(h.select_claim(8));
+        old.finish(true);
+        assert!(!h.recovery.running() && h.last_status.is_none() && h.last_recovery.is_none());
+        assert!(h.poll_cache.is_none());
+    }
     fn proj(id: &str, name: &str) -> Task {
         Task { id: id.into(), name: name.into(), kind: TaskKind::Project, url: Some(format!("https://hark.com/project/{id}")) }
     }
