@@ -243,6 +243,11 @@ impl MuseAdapter {
         // a reload on top of it only collides (2026-12-26 08:31: reload + navigate raced, remote sync 21 s).
         let exhausted = msg.contains("reconnect attempts exhausted");
         if (msg.contains("before Noise connected") || msg.contains("connectionState=error") || msg.contains("gateway reconnecting") || exhausted) && !self.nav.pending() {
+            if lane == Lane::User && !exhausted {
+                // The user is waiting: act on the page's own gateway state now (2026-12-28) instead of a
+                // debugger recovery that cannot help a given-up gateway under a permanent attachment.
+                if let Some(r) = self.user_gateway_fast_path(&req, budget_ms, heartbeat).await { return r; }
+            }
             if exhausted {
                 // The page's gateway client has stopped trying: no attach can revive it, only a reload.
                 if self.claim_runtime_reload() {
@@ -252,6 +257,11 @@ impl MuseAdapter {
                             (self.ctx.log)(format!("{}: gateway reload 失败：{re}", self.ctx.site));
                         } else {
                             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                            if is_write_op(&op) {
+                                // The page was reloaded under a write: whatever it had queued is gone, and the hub cannot prove it
+                                // never drained — never resend, say so (friendlyError maps 未自动重试 to a re-send hint).
+                                bail!("muse gateway 已重连（页面已重新加载）。为避免重复发送，本次写入未自动重试：请核对线程后重新发送。");
+                            }
                             if !is_write_op(&op) {
                                 return match self.api_once_lane(req, budget_ms.max(20_000), heartbeat).await {
                                     Ok(v) => { self.note_success(&op, &v); Ok(v) }
@@ -611,6 +621,88 @@ impl MuseAdapter {
         h.last_runtime_reload = Some(now);
         true
     }
+    /// One retry of a user op after the gateway is back, with the same success bookkeeping as the ladder.
+    async fn retry_user_op(&self, req: &Value, budget_ms: u64, heartbeat: bool, op: &str) -> Result<Value> {
+        let v = self.api_once_lane(req.clone(), budget_ms.max(15_000), heartbeat).await?;
+        self.note_success(op, &v);
+        Ok(v)
+    }
+
+    /// The page's own gateway link right now: one ping (page script waits ≤800 ms for the snapshot, eval
+    /// capped at 3 s), bypassing the site lock like the recovery probes do. None = the page did not answer
+    /// a well-formed ping (dead, rebooting, runtime never created): the caller's ladder handles that.
+    async fn gateway_state_now(&self) -> Option<(bool, String)> {
+        let probe = self.ctx.pages.render_with("muse/api",
+            &[("req", json!({"op": "ping", "waitMs": 800}).to_string())]).unwrap_or_default();
+        let v = self.ctx.browse.eval_timeout(&self.ctx.tab_id, &probe, 3_000).await.ok()?;
+        let value = match v.as_str() {
+            Some(s) => match serde_json::from_str::<Value>(s) { Ok(value) => value, Err(_) => return None },
+            None => v,
+        };
+        let connected = value.get("connected").and_then(Value::as_bool)?;
+        let state = value.get("connectionState").and_then(Value::as_str).unwrap_or("").to_string();
+        Some((connected, state))
+    }
+
+    /// A user op found the gateway down (Noise / connectionState=error / reconnecting). Act on what the
+    /// page's own client reports instead of waiting for a debugger recovery that cannot help (2026-12-28:
+    /// the debugger is kept permanently attached, so every recovery was attach=reused, probe ok, settle
+    /// failed, ~10 s, then the op failed anyway):
+    /// - connected again (client came back): retry the op;
+    /// - still connecting: give the client up to ~4 s of its own retry, then decide again;
+    /// - given up (error) or unknown-but-down: reload the page now (one per claim window), wait for the
+    ///   document and the client (≤6 s), retry once.
+    /// A write is never resent: the reload dropped whatever the page had queued, but the hub cannot prove
+    /// it never drained — the user checks the thread and re-sends. None = nothing applied, the caller's
+    /// ladder continues with the original error.
+    async fn user_gateway_fast_path(&self, req: &Value, budget_ms: u64, heartbeat: bool) -> Option<Result<Value>> {
+        let op = req["op"].as_str().unwrap_or("").to_string();
+        let write = is_write_op(&op);
+        let mut action = fast_path_action(self.gateway_state_now().await.as_ref().map(|(c, s)| (*c, s.as_str())));
+        if action == Some(FastPath::WaitClient) {
+            // The page's client is still retrying: do not reload under it, but the user is waiting.
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_secs(4) {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                action = fast_path_action(self.gateway_state_now().await.as_ref().map(|(c, s)| (*c, s.as_str())));
+                if action != Some(FastPath::WaitClient) { break; }
+            }
+        }
+        match action {
+            Some(FastPath::Retry) => {
+                if write { return None; }
+                (self.ctx.log)(format!("{}: muse gateway 已恢复，重试 {}", self.ctx.site, op));
+                return Some(self.retry_user_op(req, budget_ms, heartbeat, &op).await);
+            }
+            Some(FastPath::Reload) => {}
+            _ => return None,
+        }
+        if self.nav.pending() || !self.claim_runtime_reload() { return None; }
+        (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=start", self.ctx.site, op));
+        if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 10_000).await {
+            (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=failed err={re}", self.ctx.site, op));
+            return None;
+        }
+        (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=ok", self.ctx.site, op));
+        let t1 = std::time::Instant::now();
+        let mut up = false;
+        while t1.elapsed() < std::time::Duration::from_secs(6) {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            if fast_path_action(self.gateway_state_now().await.as_ref().map(|(c, s)| (*c, s.as_str()))) == Some(FastPath::Retry) { up = true; break; }
+        }
+        if !up {
+            (self.ctx.log)(format!("{}: reload 后网关 6 s 内仍未连上，交回常规恢复阶梯（{}）", self.ctx.site, op));
+            return None;
+        }
+        // A freshly booted page with a verified connected gateway: the outage is over.
+        { let mut h = self.health.lock(); h.unhealthy_since = None; h.disconnected_beats = 0; h.breaker_until = None; h.last_debugger_recovery_failure = None; }
+        if write {
+            return Some(Err(anyhow::anyhow!("muse gateway 已重连（页面已重新加载）。为避免重复发送，本次写入未自动重试：请核对线程后重新发送。")));
+        }
+        (self.ctx.log)(format!("{}: muse gateway 重连后重试 {}", self.ctx.site, op));
+        Some(self.retry_user_op(req, budget_ms, heartbeat, &op).await)
+    }
+
     async fn api_once_lane(&self, req: Value, budget_ms: u64, heartbeat: bool) -> Result<Value> {
         let op = req["op"].as_str().unwrap_or("?").to_string();
         let js = self.base().page("api", &[("req", req.to_string())])?;
@@ -1527,6 +1619,21 @@ fn ping_success_clears_breaker(op: &str, ping: &Value) -> bool {
 /// The Noise-fallback reload runs only on a real "could not revive" verdict: a recovery that was
 /// skipped on cooldown/failure backoff, or whose post-attach settle ping failed, must not reload the
 /// page (a skip is no verdict; a settle failure is reassessed by the next explicit operation).
+/// What a user op does on finding the gateway down (user_gateway_fast_path): the page's own client state
+/// decides, not a debugger recovery — with the debugger kept permanently attached that cannot revive a
+/// gateway that has given up, and the user is waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastPath { Retry, WaitClient, Reload }
+
+fn fast_path_action(state: Option<(bool, &str)>) -> Option<FastPath> {
+    match state {
+        Some((true, _)) => Some(FastPath::Retry),
+        Some((false, "connecting")) => Some(FastPath::WaitClient),
+        Some((false, _)) => Some(FastPath::Reload),
+        None => None,
+    }
+}
+
 fn recovery_verdict_allows_reload(recovery: &Value) -> bool {
     recovery["recovered"].as_bool() != Some(true) && !matches!(recovery["stage"].as_str(), Some("settle" | "cooldown"))
 }
@@ -1857,6 +1964,17 @@ mod tests {
         assert!(heal.begin_exhausted_reload().is_none(), "busy while the first reload runs");
         drop(g);
         assert!(heal.begin_exhausted_reload().is_none(), "inside the window after the first");
+    }
+
+    #[test]
+    fn user_fast_path_follows_the_pages_own_gateway_state() {
+        use FastPath::*;
+        assert_eq!(fast_path_action(Some((true, "connected"))), Some(Retry));
+        assert_eq!(fast_path_action(Some((true, "error"))), Some(Retry), "connected wins over a stale state label");
+        assert_eq!(fast_path_action(Some((false, "connecting"))), Some(WaitClient), "the client is retrying: never reload under it");
+        assert_eq!(fast_path_action(Some((false, "error"))), Some(Reload), "given up");
+        assert_eq!(fast_path_action(Some((false, ""))), Some(Reload), "down with an unknown label is still down");
+        assert_eq!(fast_path_action(None), None, "no well-formed ping: the ladder's job, not a blind reload");
     }
 
     #[test]
