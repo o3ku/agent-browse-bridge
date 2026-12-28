@@ -494,12 +494,13 @@ ok(sess.includes('frequent_switching_never_crosses_content')
       appendChild(c) { this.children.push(c); return c; },
       append(...cs) { this.children.push(...cs); },
     });
+    const fetched = [];
     const render = (selected, att) => new Function('env',
       `with (env) { ${renderCode}\nreturn renderAttachment; }`)({
-      selected, downloadAllowed: H.downloadAllowed,
+      selected, downloadAllowed: H.downloadAllowed, idOfTask: H.idOfTask,
       fmtAttSize: (n) => (Number.isFinite(n) && n > 0) ? (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB') : '',
       document: { createElement: () => el() },
-      fetchAttachment() {}, openLightbox() {},
+      fetchAttachment(q) { fetched.push(q); }, openLightbox() {},
     })(att);
     const texts = (box) => box.children.map((c) => c.textContent || '');
     const museBox = render(A, { name: 'a.pdf', kind: 'file' });
@@ -508,6 +509,13 @@ ok(sess.includes('frequent_switching_never_crosses_content')
     const harkBox = render({ site: 'hark@node', name: 'Proj', id: 'ppp' }, { name: 'a.pdf', kind: 'file' });
     ok(texts(harkBox).some((t) => t.includes('下载')) && texts(harkBox).some((t) => t.includes('预览')),
       'download/preview entries present when download=true');
+    // A12: the attachment query (also the blob-cache key) carries the
+    // session id — same name + same file in two sessions must not collide.
+    const dlQuery = (box) => { box.children.find((c) => (c.textContent || '').includes('下载')).onclick(); return fetched[fetched.length - 1]; };
+    const q1 = dlQuery(render({ site: 'hark@node', name: 'Proj', id: 'ppp', url: 'https://hark.com/project/ppp' }, { name: 'a.pdf', kind: 'file' }));
+    const q2 = dlQuery(render({ site: 'hark@node', name: 'Proj', id: 'qqq', url: 'https://hark.com/project/qqq' }, { name: 'a.pdf', kind: 'file' }));
+    ok(q1.includes('&id=ppp') && q2.includes('&id=qqq') && q1 !== q2,
+      'attachment query/blob key carries session id, same-name sessions differ');
   }
 
   // Create entry: muse closed with explicit error, hark opens dialog.

@@ -43,8 +43,10 @@ pub struct MuseAdapter {
     heal: Arc<crate::heal::HealState>,
     /// Files landed in the composer through `upload_files` and not yet sent: the next send goes through the
     /// composer (real input, attachments included) instead of chat.stream, whose attachment params are
-    /// unobserved.
-    composer_files: Mutex<Vec<String>>,
+    /// unobserved. The batch is BOUND to the session it was uploaded for (Main by explicit marker) plus an
+    /// operation id (P0-4): a send addressed anywhere else fails closed instead of carrying the files into
+    /// the wrong thread, and only a confirmed send (or an entered-but-unknown one, see `send`) clears it.
+    staged_files: Mutex<StagedSlot>,
     /// sessions.list `updated_at_ms` per session id (refreshed on every list): the cheap change stamp
     /// that lets `read_transcript` answer an idle thread from `tx_cache` instead of a full chat.history.
     session_stamps: Arc<Mutex<std::collections::HashMap<String, i64>>>,
@@ -54,6 +56,131 @@ pub struct MuseAdapter {
     stamps_refreshing: Arc<std::sync::atomic::AtomicBool>,
     /// Last transcript per (session id, history limit) with the stamp it was fetched under.
     tx_cache: Mutex<std::collections::HashMap<(String, usize), (Vec<TranscriptMessage>, bool, i64)>>,
+}
+
+/// Explicit write/staging target: a side thread by id, or Main by marker
+/// (its real session_id is page-side only — the same distinction
+/// `write_scope` makes for chat.stream, now shared by staged attachments).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SessionTarget {
+    Main,
+    Session(String),
+}
+impl SessionTarget {
+    fn describe(&self) -> String {
+        match self {
+            SessionTarget::Main => "Main chat".to_string(),
+            SessionTarget::Session(id) => format!("会话 {id}"),
+        }
+    }
+}
+
+/// One batch of composer-staged files, bound to its upload target.
+/// `op_id` identifies the batch so a send only ever clears the batch it
+/// actually sent (never a newer one staged in the meantime).
+#[derive(Clone, Debug)]
+struct StagedFiles {
+    target: SessionTarget,
+    target_name: String,
+    op_id: u64,
+    files: Vec<String>,
+}
+#[derive(Default)]
+struct StagedSlot {
+    staged: Option<StagedFiles>,
+    next_op: u64,
+}
+
+/// How a composer send ended, for staged-batch disposition:
+/// - `Sent`: message confirmed in history — clear the batch.
+/// - `NotEntered`: failed before Enter was pressed (page/target check,
+///   fill, box verify) — nothing was submitted, keep the batch so the
+///   same target can retry.
+/// - `EnteredUnknown`: Enter was pressed (or its dispatch is itself
+///   unconfirmed) but no message surfaced — the attachments may already
+///   be sent, so the batch is cleared to stop a retry re-sending them;
+///   the caller error says so explicitly and tells the user to check
+///   the transcript and re-upload only if the message is absent. This
+///   is the one failure that clears, and it is never silent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StagedOutcome {
+    Sent,
+    NotEntered,
+    EnteredUnknown,
+}
+
+/// Apply `outcome` to the batch `op_id`; returns true when it was cleared.
+/// A batch staged after the send started (different op_id) is untouched.
+fn settle_staged(slot: &mut StagedSlot, op_id: u64, outcome: StagedOutcome) -> bool {
+    if outcome == StagedOutcome::NotEntered {
+        return false;
+    }
+    if slot.staged.as_ref().map(|s| s.op_id) == Some(op_id) {
+        slot.staged = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Fail closed before touching the page when a batch for another target
+/// is still staged: uploading now would mix two targets' files in one
+/// composer. The staged batch is retained, never silently dropped.
+fn check_stageable(slot: &StagedSlot, target: &SessionTarget) -> Result<()> {
+    if let Some(s) = &slot.staged {
+        if s.target != *target {
+            bail!(
+                "muse: 已有 {} 个附件暂存在「{}」（{}，op#{}）尚未发送，不能再往{}附加文件——请先切回「{}」把那条消息发出（附件随之清除），再重试本次上传；暂存附件未被丢弃",
+                s.files.len(), s.target_name, s.target.describe(), s.op_id, target.describe(), s.target_name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Record files that just landed in the target's composer. Same-target
+/// uploads extend the pending batch (one send carries them all, keeping
+/// the original op_id); a different target is rejected by
+/// `check_stageable` semantics even if it appeared mid-upload.
+fn record_staged(slot: &mut StagedSlot, target: SessionTarget, target_name: String, files: Vec<String>) -> Result<u64> {
+    check_stageable(slot, &target)?;
+    if let Some(s) = &mut slot.staged {
+        s.files.extend(files);
+        return Ok(s.op_id);
+    }
+    slot.next_op += 1;
+    let op_id = slot.next_op;
+    slot.staged = Some(StagedFiles { target, target_name, op_id, files });
+    Ok(op_id)
+}
+
+/// The batch a send to `current` may carry: none staged -> Ok(None)
+/// (plain chat.stream send); staged for `current` -> the batch; staged
+/// for anywhere else -> fail closed, batch retained. Sending the text
+/// without the files, or the files to the wrong thread, are both worse
+/// than refusing: the error names the staged target to switch back to.
+fn staged_for_send(slot: &StagedSlot, current: &SessionTarget) -> Result<Option<StagedFiles>> {
+    match &slot.staged {
+        None => Ok(None),
+        Some(s) if s.target == *current => Ok(Some(s.clone())),
+        Some(s) => bail!(
+            "muse: 有 {} 个附件暂存在「{}」（{}，op#{}），与本次发送目标{}不一致，已中止未发送（附件未丢弃、也没有发到错误会话）——请切回「{}」发送以带上附件，或先在「{}」把暂存消息发出后再发这里",
+            s.files.len(), s.target_name, s.target.describe(), s.op_id, current.describe(), s.target_name, s.target_name
+        ),
+    }
+}
+
+/// composer_send failure, split by whether Enter may have been pressed:
+/// `entered=false` is safe to retry with the staged batch intact;
+/// `entered=true` is outcome-unknown and must never auto-retry.
+struct ComposerFailure {
+    entered: bool,
+    error: anyhow::Error,
+}
+impl From<anyhow::Error> for ComposerFailure {
+    fn from(error: anyhow::Error) -> Self {
+        ComposerFailure { entered: false, error }
+    }
 }
 
 #[derive(Default)]
@@ -113,7 +240,7 @@ const GATEWAY_EXHAUSTED_AFTER: std::time::Duration = std::time::Duration::from_s
 
 impl MuseAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
-        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(60), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()), composer_files: Mutex::new(Vec::new()), session_stamps: Arc::new(Mutex::new(std::collections::HashMap::new())), stamps_at: Arc::new(Mutex::new(None)), stamps_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx_cache: Mutex::new(std::collections::HashMap::new()) })
+        Arc::new(MuseAdapter { ctx, pruned: std::sync::atomic::AtomicBool::new(false), current: Mutex::new(None), nav: NavSync::new(), history_limit: Mutex::new(60), last_history_count: Mutex::new(0), health: Arc::new(Mutex::new(MuseHealth::default())), heal: Arc::new(crate::heal::HealState::new()), staged_files: Mutex::new(StagedSlot::default()), session_stamps: Arc::new(Mutex::new(std::collections::HashMap::new())), stamps_at: Arc::new(Mutex::new(None)), stamps_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx_cache: Mutex::new(std::collections::HashMap::new()) })
     }
     fn base(&self) -> Base<'_> {
         Base { ctx: &self.ctx, family: "muse" }
@@ -128,9 +255,21 @@ impl MuseAdapter {
     /// Real-input send through the composer (attachments included). Typed without submitting, the box is
     /// verified, Enter is pressed on it; the sent message is then found in a fresh history by its text
     /// among user messages that were not there before. Returns the history-space id.
-    async fn composer_send(&self, text: &str) -> Result<Option<String>> {
+    ///
+    /// The composer belongs to whatever thread the PAGE shows, not to the
+    /// bound session (chat.stream is id-addressed; real input is not), so
+    /// the page itself must provably show `target` before typing and again
+    /// right before Enter — bound==staged alone cannot stop files landing
+    /// in a thread the user manually switched to. Every failure before
+    /// Enter is `entered=false` (retryable, staged batch retained); a
+    /// press error or a post-Enter timeout is `entered=true` (unknown).
+    async fn composer_send(&self, text: &str, target: &SessionTarget) -> std::result::Result<Option<String>, ComposerFailure> {
         let tab = self.ctx.tab_id.clone();
         let composer = "[data-hatch-composer-root] textarea, textarea[placeholder=\"Message\"]";
+        // A hub page-sync to the target may still be landing; a manual
+        // switch cancels it, so after settling the URL is the truth.
+        self.nav.settle(12_000).await;
+        self.require_page_target(target, "输入前").await?;
         let (before, _) = self.history_messages().await?;
         let before_ids: std::collections::HashSet<String> = before.iter().map(|m| m.id.clone()).collect();
         let fill = json!({ "tab": tab, "selector": composer, "value": text, "submit": false, "force": true });
@@ -146,9 +285,17 @@ impl MuseAdapter {
             if in_box.trim() == text.trim() { break; }
         }
         if in_box.trim() != text.trim() {
-            bail!("muse: 输入框内容与要发送的文本不一致（{} 字 vs {} 字），已中止未发送", in_box.chars().count(), text.chars().count());
+            return Err(anyhow::anyhow!("muse: 输入框内容与要发送的文本不一致（{} 字 vs {} 字），已中止未发送", in_box.chars().count(), text.chars().count()).into());
         }
-        self.ctx.browse.press(&tab, composer, "Enter").await?;
+        // Last check before Enter: the page may have been switched while
+        // filling. Text may sit in the other thread's box, but nothing
+        // was submitted anywhere.
+        self.require_page_target(target, "发送前").await
+            .map_err(|e| ComposerFailure { entered: false, error: anyhow::anyhow!("{}；已中止未按 Enter（文本可能留在当前页面会话的输入框里，请检查后切回目标会话重试）", e.error) })?;
+        // A press error cannot prove the key was never dispatched, so it
+        // counts as entered/unknown: no retry may re-send the attachments.
+        self.ctx.browse.press(&tab, composer, "Enter").await
+            .map_err(|e| ComposerFailure { entered: true, error: anyhow::anyhow!("muse: 按 Enter 失败且无法确认按键是否已发出（{e}）；不要重复发送，先刷新转录确认") })?;
         let wanted = text.trim().to_string();
         let t0 = std::time::Instant::now();
         loop {
@@ -160,9 +307,33 @@ impl MuseAdapter {
                 return Ok(Some(m.id.clone()));
             }
             if t0.elapsed() > std::time::Duration::from_secs(15) {
-                bail!("muse: 已按 Enter 但 15 s 内转录里没有出现这条用户消息（附件可能仍在上传）；不要重复发送，先刷新转录");
+                return Err(ComposerFailure { entered: true, error: anyhow::anyhow!("muse: 已按 Enter 但 15 s 内转录里没有出现这条用户消息（附件可能仍在上传）；不要重复发送，先刷新转录") });
             }
         }
+    }
+
+    /// Fail closed unless the page URL provably is `target`'s thread
+    /// (Main: muse.ai with no /thread/<id>, mirroring probe/write_scope).
+    async fn require_page_target(&self, target: &SessionTarget, when: &str) -> std::result::Result<(), ComposerFailure> {
+        let url = self.base().url().await
+            .map_err(|e| ComposerFailure { entered: false, error: anyhow::anyhow!("muse: {when}无法确认页面当前会话（{e}），已中止未发送") })?;
+        if page_shows_target(&url, target) {
+            Ok(())
+        } else {
+            Err(ComposerFailure { entered: false, error: anyhow::anyhow!("muse: {when}页面当前会话与附件目标{}不一致（页面 {url}），已中止未发送", target.describe()) })
+        }
+    }
+
+    async fn page_shows(&self, target: &SessionTarget) -> bool {
+        self.base().url().await.map(|u| page_shows_target(&u, target)).unwrap_or(false)
+    }
+
+    /// Current write target (bound task, else the page's own session) —
+    /// the same resolution `write_scope` applies to chat.stream sends.
+    async fn current_write_target(&self, op: &str) -> Result<SessionTarget> {
+        let bound = self.bound();
+        let page_url = if bound.is_none() { self.base().url().await.unwrap_or_default() } else { String::new() };
+        write_target(bound.as_ref(), &page_url, op)
     }
 
     async fn set_archived(&self, task: &Task, archive: bool) -> Result<()> {
@@ -892,6 +1063,16 @@ impl SiteAdapter for MuseAdapter {
         if self.nav.note_manual(url) {
             (self.ctx.log)(format!("{}: 手动导航到 {url}，取消待执行的 hub 页面同步", self.ctx.site));
         }
+        // Staged composer chips may not survive leaving the target thread
+        // (persistence across switches is unobserved and cannot be probed
+        // without guessing chip selectors): warn loudly, keep the record —
+        // the send-time target/page checks still fail closed, and the user
+        // can verify the chips are still in the box before sending.
+        if let Some(s) = &self.staged_files.lock().staged {
+            if !page_shows_target(url, &s.target) {
+                (self.ctx.log)(format!("{}: 警告：页面已离开「{}」，{} 个暂存附件（op#{}）的输入框 chips 可能已丢失；切回后发送前请确认附件仍在输入框里，不在则重新上传", self.ctx.site, s.target_name, s.files.len(), s.op_id));
+            }
+        }
         // The user's own full navigation (click/reload in the browser) leaves the runtime uncreated just
         // like a hub-issued one (2026-12-26 09:0x: SongBird thread opened by hand -> every hub op
         // "never-created" until a reload ladder ran): boot it proactively too.
@@ -1124,12 +1305,36 @@ impl SiteAdapter for MuseAdapter {
             bail!("muse: 请输入文字再发送（附件随文字一起发）");
         }
         // Files staged by upload_files go out through the composer (the page's own send carries them);
-        // chat.stream's attachment params are unobserved, so it stays text-only.
-        if !self.composer_files.lock().is_empty() {
-            let r = self.composer_send(text).await;
-            self.composer_files.lock().clear();
-            self.invalidate_tx_cache().await;
-            return r;
+        // chat.stream's attachment params are unobserved, so it stays text-only. The staged batch is bound
+        // to its upload target (P0-4): a send addressed elsewhere fails closed with the batch retained, and
+        // the batch is cleared only on a confirmed send — or, explicitly, on an entered-but-unknown one so
+        // a retry cannot duplicate the attachments (see StagedOutcome).
+        let staged = if self.staged_files.lock().staged.is_none() {
+            None
+        } else {
+            let current = self.current_write_target("send").await
+                .map_err(|e| anyhow::anyhow!("muse: 有附件暂存但无法确定本次发送目标，已中止未发送（附件未丢弃）：{e}"))?;
+            staged_for_send(&self.staged_files.lock(), &current)?
+        };
+        if let Some(batch) = staged {
+            return match self.composer_send(text, &batch.target).await {
+                Ok(id) => {
+                    settle_staged(&mut self.staged_files.lock(), batch.op_id, StagedOutcome::Sent);
+                    self.invalidate_tx_cache().await;
+                    Ok(id)
+                }
+                Err(f) if !f.entered => {
+                    settle_staged(&mut self.staged_files.lock(), batch.op_id, StagedOutcome::NotEntered);
+                    Err(anyhow::anyhow!("{}（{} 个附件仍暂存在「{}」op#{}，切回该会话即可重试发送；不要在其他会话重复上传同一批文件）",
+                        f.error, batch.files.len(), batch.target_name, batch.op_id))
+                }
+                Err(f) => {
+                    settle_staged(&mut self.staged_files.lock(), batch.op_id, StagedOutcome::EnteredUnknown);
+                    self.invalidate_tx_cache().await;
+                    Err(anyhow::anyhow!("{}（附件暂存 op#{} 已清除以防重试重复带附件发送；先刷新「{}」转录确认这条消息是否已发出，未发出再重新上传）",
+                        f.error, batch.op_id, batch.target_name))
+                }
+            };
         }
         let act = self.activity().await.unwrap_or_default();
         if let Some(b) = &act.blocked { bail!("muse: 无法发送——{b}"); }
@@ -1294,8 +1499,26 @@ impl SiteAdapter for MuseAdapter {
     /// The following send then goes through the composer (see `send`).
     async fn upload_files(&self, task: &Task, paths: &[String]) -> Result<()> {
         if paths.is_empty() { return Ok(()); }
+        // Bind first, touch the page second (P0-4): a side target without
+        // a thread id, or a still-staged batch for another target, fails
+        // closed before any file reaches a composer.
+        let target = target_of_task(task, "upload")?;
+        check_stageable(&self.staged_files.lock(), &target)?;
         self.ensure_ready().await?;
         if !self.shows_task(task).await.unwrap_or(false) { self.open_task_following(task, true).await?; }
+        // The files land in the PAGE's composer, so the page must provably
+        // show the target — bound alone does not prove it (manual switch
+        // cancels the async sync). One re-open + settle recovers a sync
+        // that merely had not landed; still elsewhere = no upload at all.
+        self.nav.settle(12_000).await;
+        if !self.page_shows(&target).await {
+            self.open_task_following(task, true).await?;
+            self.nav.settle(12_000).await;
+            if !self.page_shows(&target).await {
+                let url = self.base().url().await.unwrap_or_default();
+                bail!("muse: 页面当前会话与附件目标「{}」（{}）不一致（页面 {url}），已中止未附加任何文件", task.name, target.describe());
+            }
+        }
         // The composer must be on screen: wait for its textarea like create does.
         let q = "!!document.querySelector('[data-hatch-composer-root] textarea, textarea[placeholder=\"Message\"]')";
         let ready = self.base().wait_for(|| async { Ok(self.ctx.browse.eval_quick(&self.ctx.tab_id, q).await.map(|v| v == json!(true)).unwrap_or(false)) }, 10_000, true).await?;
@@ -1303,8 +1526,15 @@ impl SiteAdapter for MuseAdapter {
         let files: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
         let n = files.len();
         self.ctx.browse.upload(&self.ctx.tab_id, files.clone()).await?;
-        { self.composer_files.lock().extend(files); }
-        (self.ctx.log)(format!("{}: {} 个文件已放进输入框（composer），随下一条消息发送", self.ctx.site, n));
+        // Record only after the files landed; record_staged re-checks the
+        // target so a batch staged mid-upload for elsewhere is never mixed.
+        let (op_id, total) = {
+            let mut slot = self.staged_files.lock();
+            let op_id = record_staged(&mut slot, target, task.name.clone(), files)
+                .map_err(|e| anyhow::anyhow!("{e}（本次 {n} 个文件已放进页面输入框但未记入暂存，请到页面检查输入框附件后手动处理）"))?;
+            (op_id, slot.staged.as_ref().map(|s| s.files.len()).unwrap_or(0))
+        };
+        (self.ctx.log)(format!("{}: {} 个文件已放进「{}」输入框（composer，暂存 op#{} 共 {} 个），随该会话下一条消息发送", self.ctx.site, n, task.name, op_id, total));
         Ok(())
     }
 
@@ -1447,14 +1677,24 @@ impl SiteAdapter for MuseAdapter {
     /// `fs.raw {path:"workspace/…"}` → Blob 67 B text/markdown). The history's `variants.original` https
     /// URL is only reachable through the page's own egress, so the console gets the relayed bytes.
     async fn download_attachment(&self, task: &Task, attachment_name: &str) -> Result<DownloadedFile> {
+        // Bind the TARGET task first (A12): read_transcript reads the bound
+        // session, so downloading A's attachment while bound to B searched
+        // B's transcript and could return B's same-named file. Id-addressed
+        // like decide/older — bind without dragging the page. The request
+        // carries the explicit scope too (Main by marker); page api.js
+        // download currently ignores it and reads fs.raw by path, whose
+        // session scoping is unobserved — the path at least now provably
+        // comes from the target task's own history.
+        if !self.shows_task(task).await? { self.open_task_following(task, false).await?; }
         let tx = self.read_transcript().await?;
         let att = tx.messages.iter().flat_map(|m| m.attachments.iter())
             .find(|a| a.name == attachment_name)
             .ok_or_else(|| anyhow::anyhow!("muse api: attachment \"{attachment_name}\" is not in the transcript of {}", task.name))?;
         let path = att.path.clone()
             .ok_or_else(|| anyhow::anyhow!("muse api: attachment \"{attachment_name}\" has no sandbox path in history"))?;
-        let mut req = json!({ "op": "download", "path": path, "name": attachment_name });
-        if let Some(id) = self.addressed_session_id().await { req["sessionId"] = json!(id); }
+        let mut req = write_scope(Some(task), "", "download")?;
+        req["path"] = json!(path);
+        req["name"] = json!(attachment_name);
         let v = self.api_ms(req, 60_000).await?;
         let b64 = v["b64"].as_str().ok_or_else(|| anyhow::anyhow!("muse api: download returned no b64 (keys: {})", v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default()))?;
         let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
@@ -1535,21 +1775,47 @@ fn normalize_open(task: &Task) -> Result<Task> {
     Ok(Task { id: id.clone(), name: task.name.clone(), kind: TaskKind::Side, url: Some(format!("https://muse.ai/thread/{id}")) })
 }
 
+/// Explicit target of a task: Main by marker, a side thread by id.
+/// A side task without a thread id has no provable target — fail closed
+/// instead of letting it resolve to whatever the page shows.
+fn target_of_task(task: &Task, op: &str) -> Result<SessionTarget> {
+    if task.kind == TaskKind::Main {
+        return Ok(SessionTarget::Main);
+    }
+    task_identity(task).map(SessionTarget::Session).ok_or_else(|| anyhow::anyhow!(
+        "muse: 任务「{}」没有 thread id，无法{}", task.name, op))
+}
+
+/// Write target for the bound task, else the page's own session (the
+/// unbound fallback `write_scope` has always applied to sends).
+fn write_target(bound: Option<&Task>, page_url: &str, op: &str) -> Result<SessionTarget> {
+    match bound {
+        Some(task) => target_of_task(task, op),
+        None => match url_identity(page_url) {
+            Some(id) => Ok(SessionTarget::Session(id)),
+            None if crate::util::url_host(page_url).as_deref() == Some("muse.ai") => Ok(SessionTarget::Main),
+            None => bail!("muse: 无法确定写入目标（{}），已中止", op),
+        },
+    }
+}
+
 /// Build an explicit write scope. Main is a marker (the page resolves its
 /// real session id); side targets must have a concrete id.
 fn write_scope(bound: Option<&Task>, page_url: &str, op: &str) -> Result<Value> {
-    match bound {
-        Some(task) if task.kind == TaskKind::Main => Ok(json!({ "op": op, "main": true })),
-        Some(task) => {
-            let id = task_identity(task).ok_or_else(|| anyhow::anyhow!(
-                "muse: 任务「{}」没有 thread id，无法{}", task.name, op))?;
-            Ok(json!({ "op": op, "sessionId": id }))
-        }
-        None => match url_identity(page_url) {
-            Some(id) => Ok(json!({ "op": op, "sessionId": id })),
-            None if crate::util::url_host(page_url).as_deref() == Some("muse.ai") => Ok(json!({ "op": op, "main": true })),
-            None => bail!("muse: 无法确定写入目标（{}），已中止", op),
-        }
+    Ok(match write_target(bound, page_url, op)? {
+        SessionTarget::Main => json!({ "op": op, "main": true }),
+        SessionTarget::Session(id) => json!({ "op": op, "sessionId": id }),
+    })
+}
+
+/// Does the page URL provably show `target`? Side: /thread/<id> equal.
+/// Main: muse.ai with no thread id (probe/write_scope convention — a
+/// /thread/new or another thread is not Main). Anything else: no.
+fn page_shows_target(url: &str, target: &SessionTarget) -> bool {
+    match target {
+        SessionTarget::Session(id) => url_identity(url).as_deref() == Some(id.as_str()),
+        SessionTarget::Main => url_identity(url).is_none()
+            && crate::util::url_host(url).as_deref() == Some("muse.ai"),
     }
 }
 
@@ -2080,6 +2346,69 @@ mod tests {
         assert!(write_scope(None, "https://example.com/", "send").is_err());
     }
 
+    #[test]
+    fn staged_files_bind_to_target_and_fail_closed_elsewhere() {
+        // P0-4: files staged for A must never ride a send to B (or Main),
+        // and refusing must retain them, not drop them.
+        let a = SessionTarget::Session("thread-a".into());
+        let b = SessionTarget::Session("thread-b".into());
+        let mut slot = StagedSlot::default();
+        assert!(staged_for_send(&slot, &b).unwrap().is_none(), "nothing staged: plain send");
+        let op = record_staged(&mut slot, a.clone(), "A".into(), vec!["/tmp/x.png".into()]).unwrap();
+        // Same-target upload extends the same batch/op.
+        let op2 = record_staged(&mut slot, a.clone(), "A".into(), vec!["/tmp/y.png".into()]).unwrap();
+        assert_eq!(op, op2);
+        assert_eq!(slot.staged.as_ref().unwrap().files.len(), 2);
+        // Send to B / Main: refused, batch retained.
+        assert!(staged_for_send(&slot, &b).is_err());
+        assert!(staged_for_send(&slot, &SessionTarget::Main).is_err());
+        assert!(slot.staged.is_some(), "mismatch retains the batch");
+        // Upload for B while A is staged: refused before mixing composers.
+        assert!(check_stageable(&slot, &b).is_err());
+        assert!(record_staged(&mut slot, b.clone(), "B".into(), vec!["/tmp/z.png".into()]).is_err());
+        assert_eq!(slot.staged.as_ref().unwrap().files.len(), 2, "refused upload adds nothing");
+        // Send to A carries exactly this batch.
+        let batch = staged_for_send(&slot, &a).unwrap().unwrap();
+        assert_eq!(batch.op_id, op);
+        // Pre-Enter failure retains for retry; confirmed send clears.
+        assert!(!settle_staged(&mut slot, op, StagedOutcome::NotEntered));
+        assert!(slot.staged.is_some());
+        assert!(settle_staged(&mut slot, op, StagedOutcome::Sent));
+        assert!(slot.staged.is_none());
+        // Main is its own explicit target, distinct from any side thread.
+        let op_main = record_staged(&mut slot, SessionTarget::Main, "Main chat".into(), vec!["/tmp/m.png".into()]).unwrap();
+        assert!(op_main > op, "op ids are monotonic per batch");
+        assert!(staged_for_send(&slot, &a).is_err());
+        assert!(staged_for_send(&slot, &SessionTarget::Main).unwrap().is_some());
+        // Entered-but-unknown clears (no duplicate-attachment retry), but
+        // only the batch that was sent — a newer op is untouched.
+        assert!(!settle_staged(&mut slot, op, StagedOutcome::EnteredUnknown));
+        assert!(slot.staged.is_some(), "stale op id clears nothing");
+        assert!(settle_staged(&mut slot, op_main, StagedOutcome::EnteredUnknown));
+        assert!(slot.staged.is_none());
+    }
+    #[test]
+    fn staged_target_resolution_and_page_proof() {
+        let main = Task { id: "main".into(), name: "Main chat".into(), kind: TaskKind::Main, url: Some(HOME.into()) };
+        assert_eq!(target_of_task(&main, "upload").unwrap(), SessionTarget::Main);
+        assert_eq!(target_of_task(&side("thread-1", "T"), "upload").unwrap(), SessionTarget::Session("thread-1".into()));
+        let no_id = Task { id: "T".into(), name: "T".into(), kind: TaskKind::Side, url: None };
+        assert!(target_of_task(&no_id, "upload").is_err(), "side target without id fails closed");
+        // Bound wins over the page; unbound falls back to the page session.
+        assert_eq!(write_target(Some(&main), "https://muse.ai/thread/other", "send").unwrap(), SessionTarget::Main);
+        assert_eq!(write_target(None, "https://muse.ai/thread/page-id", "send").unwrap(), SessionTarget::Session("page-id".into()));
+        assert_eq!(write_target(None, HOME, "send").unwrap(), SessionTarget::Main);
+        assert!(write_target(None, "https://example.com/", "send").is_err());
+        // Page proof for the composer: exact thread, Main only off-thread.
+        let a = SessionTarget::Session("thread-a".into());
+        assert!(page_shows_target("https://muse.ai/thread/thread-a", &a));
+        assert!(!page_shows_target("https://muse.ai/thread/thread-b", &a));
+        assert!(!page_shows_target(HOME, &a));
+        assert!(page_shows_target(HOME, &SessionTarget::Main));
+        assert!(!page_shows_target("https://muse.ai/thread/thread-a", &SessionTarget::Main));
+        assert!(!page_shows_target("https://muse.ai/thread/new", &SessionTarget::Main));
+        assert!(!page_shows_target("https://example.com/", &SessionTarget::Main));
+    }
     #[test]
     fn never_created_marker_gates_reload_retry() {
         // April 2026-12-25 14:42: INIT config object, activeRuntime

@@ -2256,6 +2256,9 @@
   // Attachments: plain links open directly; files/cards are fetched through the hub (page-authenticated) as preview/download.
   // muse images/files carry a sandbox `path`: their https href only resolves inside the page's own egress, so
   // the bytes come through /api/attachment and live as blob URLs for the console session (keyed by query).
+  // The query carries the session id (A12): name alone collides across same-named/renamed sessions, both in
+  // this blob cache and in the hub's name-based resolve; id is the primary key there too. Main gets the
+  // explicit 'main' marker in the key (hub resolve ignores it and falls back to name/url, as before).
   const attBlobUrls = new Map();
   function attachmentBlobUrl(q) {
     if (!attBlobUrls.has(q)) {
@@ -2270,7 +2273,11 @@
     const s = document.createElement('span'); s.className = 'att';
     const icon = a.kind === 'image' ? '🖼 ' : '📄 ';
     const viaHub = a.kind !== 'link' && !!selected && downloadAllowed(selected.site);
-    const q = selected ? ('?site=' + encodeURIComponent(selected.site) + '&name=' + encodeURIComponent(selected.name) + '&file=' + encodeURIComponent(a.name)) : '';
+    const attSessionId = selected ? (idOfTask(selected) || (selected.kind === 'main' || selected.name === 'Main chat' ? 'main' : '')) : '';
+    const q = selected ? ('?site=' + encodeURIComponent(selected.site) + '&name=' + encodeURIComponent(selected.name)
+      + (attSessionId ? '&id=' + encodeURIComponent(attSessionId) : '')
+      + (selected.url ? '&url=' + encodeURIComponent(selected.url) : '')
+      + '&file=' + encodeURIComponent(a.name)) : '';
     const label = a.kind === 'image' && (a.href || a.path) ? '' : (a.label || a.name);
     const size = fmtAttSize(a.size);
     if (a.kind === 'image' && a.path && viaHub) {

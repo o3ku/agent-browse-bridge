@@ -23,11 +23,12 @@ pub struct HarkAdapter {
     current: Mutex<Option<Task>>,
     /// Attachments uploaded via the API, consumed by the next send.
     pending: Mutex<Vec<Value>>,
-    /// Older-history cursor from the last history page (load_older).
-    older: Mutex<Option<(String, i64)>>,
-    has_more: Mutex<bool>,
-    /// Messages accumulated across load_older pages, oldest first.
-    accumulated: Mutex<Vec<TranscriptMessage>>,
+    /// Older-history paging state, bound to ONE conversation (A12): the
+    /// cursor load_older continues from, whether more exists, and the
+    /// messages accumulated across pages (oldest first). Keyed by
+    /// conversation so a late read/load_older for A can never roll back
+    /// or pollute B's paging after a switch.
+    older: Mutex<Option<OlderState>>,
     /// Async page-sync state: generation (newer open / manual
     /// navigation cancels older), coalescing, pending target.
     nav: Arc<NavSync>,
@@ -79,6 +80,75 @@ struct HistCache {
     cursor: Option<(String, i64)>,
 }
 
+/// Paging state for one conversation (see `HarkAdapter::older`).
+struct OlderState {
+    conv: String,
+    cursor: Option<(String, i64)>,
+    has_more: bool,
+    accumulated: Vec<TranscriptMessage>,
+}
+
+/// Fold a fresh first-page read of `conv` into the paging state; returns
+/// (accumulated older messages to prepend, effective has_more_older).
+/// - State belongs to another conversation (switch raced this read):
+///   touch nothing, prepend nothing — B's accumulated must never merge
+///   into A's transcript or vice versa.
+/// - No state yet: start one from this page.
+/// - Same conversation, already paged (accumulated non-empty): keep the
+///   ADVANCED cursor/has_more. A console poll read landing after
+///   load_older used to write the first-page cursor back, so the next
+///   load_older refetched the same page, grew nothing, and paging
+///   stalled (concurrent cursor rollback).
+/// - Same conversation, not yet paged: refresh cursor/has_more.
+fn older_apply_read(
+    state: &mut Option<OlderState>,
+    conv: &str,
+    cursor: Option<(String, i64)>,
+    has_more: bool,
+) -> (Vec<TranscriptMessage>, bool) {
+    if let Some(s) = state.as_mut() {
+        if s.conv != conv {
+            return (Vec::new(), has_more);
+        }
+        if !s.accumulated.is_empty() {
+            return (s.accumulated.clone(), s.has_more);
+        }
+        s.cursor = cursor;
+        s.has_more = has_more;
+        return (Vec::new(), has_more);
+    }
+    *state = Some(OlderState { conv: conv.to_string(), cursor, has_more, accumulated: Vec::new() });
+    (Vec::new(), has_more)
+}
+
+/// Apply one load_older page fetched with `used_cursor` for `conv`.
+/// Applies only if the state is still that conversation AND still at
+/// that cursor: a switch, a reset, or a concurrent load_older that
+/// already advanced past it makes this page stale — discard it instead
+/// of rolling the cursor back or prepending another conversation's
+/// messages. Returns whether it applied.
+fn older_apply_page(
+    state: &mut Option<OlderState>,
+    conv: &str,
+    used_cursor: &(String, i64),
+    msgs: Vec<TranscriptMessage>,
+    next: Option<(String, i64)>,
+    has_more: bool,
+) -> bool {
+    let Some(s) = state.as_mut() else { return false };
+    if s.conv != conv || s.cursor.as_ref() != Some(used_cursor) {
+        return false;
+    }
+    s.cursor = next;
+    s.has_more = has_more;
+    let mut older: Vec<TranscriptMessage> = msgs.into_iter()
+        .filter(|m| !s.accumulated.iter().any(|x| x.id == m.id))
+        .collect();
+    older.append(&mut s.accumulated);
+    s.accumulated = older;
+    true
+}
+
 impl HarkAdapter {
     pub fn new(ctx: AdapterContext) -> Arc<dyn SiteAdapter> {
         Arc::new(HarkAdapter {
@@ -86,8 +156,6 @@ impl HarkAdapter {
             current: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
             older: Mutex::new(None),
-            has_more: Mutex::new(false),
-            accumulated: Mutex::new(Vec::new()),
             nav: NavSync::new(),
             hist_cache: Mutex::new(std::collections::HashMap::new()),
             hist_backoff_until: Mutex::new(None),
@@ -585,8 +653,6 @@ impl SiteAdapter for HarkAdapter {
         let url = if resolved.kind == TaskKind::Main { CHAT.to_string() } else { format!("https://hark.com/project/{}", resolved.id) };
         *self.current.lock() = Some(resolved);
         *self.older.lock() = None;
-        *self.has_more.lock() = false;
-        self.accumulated.lock().clear();
         self.pending.lock().clear();
         if follow { self.sync_page_async(url); }
         Ok(())
@@ -647,29 +713,37 @@ impl SiteAdapter for HarkAdapter {
     async fn read_transcript(&self) -> Result<Transcript> {
         let id = self.current_id()?;
         let (msgs, has_more, cursor, _) = self.history_page(&id, None).await?;
-        *self.older.lock() = cursor;
-        *self.has_more.lock() = has_more;
-        let mut all = self.accumulated.lock().clone();
+        // Keyed by conversation + no cursor rollback once paged (A12):
+        // this read may land after a switch or after load_older advanced.
+        let (mut all, effective_has_more) = older_apply_read(&mut self.older.lock(), &id, cursor, has_more);
         for m in msgs {
             if !all.iter().any(|x| x.id == m.id) { all.push(m); }
         }
-        Ok(Transcript { messages: all, has_more_older: has_more })
+        Ok(Transcript { messages: all, has_more_older: effective_has_more })
     }
 
     async fn load_older(&self) -> Result<bool> {
-        if !*self.has_more.lock() { return Ok(false); }
-        let cursor = self.older.lock().clone();
-        let Some(cursor) = cursor else { return Ok(false) };
         let id = self.current_id()?;
+        let cursor = {
+            let state = self.older.lock();
+            match state.as_ref() {
+                // Paging state must belong to the bound conversation; a
+                // stale state from before a switch pages nothing.
+                Some(s) if s.conv == id && s.has_more => s.cursor.clone(),
+                _ => None,
+            }
+        };
+        let Some(cursor) = cursor else { return Ok(false) };
         let (msgs, has_more, next, _) = self.history_page(&id, Some(&cursor)).await?;
-        *self.older.lock() = next;
-        *self.has_more.lock() = has_more;
-        if msgs.is_empty() { return Ok(false); }
-        let mut acc = self.accumulated.lock();
-        let mut older: Vec<TranscriptMessage> = msgs.into_iter().filter(|m| !acc.iter().any(|x| x.id == m.id)).collect();
-        older.append(&mut acc);
-        *acc = older;
-        Ok(true)
+        if msgs.is_empty() {
+            // Exhausted page: still advance under the same guard, so a
+            // stale empty page cannot clear another conversation's state.
+            older_apply_page(&mut self.older.lock(), &id, &cursor, Vec::new(), next, has_more);
+            return Ok(false);
+        }
+        // Discard (report no growth) if a switch/concurrent page moved
+        // the state while this fetch was in flight.
+        Ok(older_apply_page(&mut self.older.lock(), &id, &cursor, msgs, next, has_more))
     }
 
     async fn shows_task(&self, task: &Task) -> Result<bool> {
@@ -751,6 +825,12 @@ impl SiteAdapter for HarkAdapter {
         let id = v["conversationId"].as_str().ok_or_else(|| anyhow!("hark api create: no conversationId"))?.to_string();
         let task = Task { id: id.clone(), name: title, kind: TaskKind::Project, url: Some(format!("https://hark.com/project/{id}")) };
         *self.current.lock() = Some(task.clone());
+        // New conversation: no paging state and no pending attachments may
+        // carry over from the previously bound one (open_task clears both;
+        // create binds directly, so it must too — else the first send
+        // below could carry the old conversation's uploaded files).
+        *self.older.lock() = None;
+        self.pending.lock().clear();
         if !first_text.trim().is_empty() {
             self.send(first_text.trim()).await?; // sent id unused: create returns the task
         }
@@ -1044,6 +1124,44 @@ mod tests {
         assert!(is_hark_write_op("send") && is_hark_write_op("delete"));
         assert!(!is_hark_write_op("history") && !is_hark_write_op("list"),
             "reads may retry after recovery; writes never auto-resend");
+    }
+    #[test]
+    fn older_cursor_never_rolls_back_or_crosses_conversations() {
+        // A12: console poll read after load_older must not write the
+        // first-page cursor back; a late page for A must not touch B.
+        let msg = |id: &str| TranscriptMessage { id: id.into(), ..Default::default() };
+        let cur = |id: &str, ts: i64| Some((id.to_string(), ts));
+        let mut state: Option<OlderState> = None;
+        // First read of A seeds paging at the first-page cursor.
+        let (acc, more) = older_apply_read(&mut state, "conv-a", cur("m10", 10), true);
+        assert!(acc.is_empty() && more);
+        // load_older advances to the older cursor and accumulates.
+        assert!(older_apply_page(&mut state, "conv-a", &("m10".into(), 10), vec![msg("m5")], cur("m5", 5), true));
+        // Poll read of A (fresh first page, cursor m10 again): no rollback.
+        let (acc, more) = older_apply_read(&mut state, "conv-a", cur("m10", 10), true);
+        assert_eq!(acc.len(), 1);
+        assert!(more);
+        assert_eq!(state.as_ref().unwrap().cursor, cur("m5", 5), "advanced cursor kept");
+        // The same page applied twice (concurrent load_older): second is stale.
+        assert!(!older_apply_page(&mut state, "conv-a", &("m10".into(), 10), vec![msg("m5")], cur("m5", 5), true));
+        // Switch to B (open resets, B's read seeds), then A's late page and
+        // A's late read land: neither touches B's state or transcript.
+        state = None;
+        let (acc, _) = older_apply_read(&mut state, "conv-b", cur("b9", 9), true);
+        assert!(acc.is_empty());
+        assert!(!older_apply_page(&mut state, "conv-a", &("m5".into(), 5), vec![msg("m1")], cur("m1", 1), false));
+        let (acc, _) = older_apply_read(&mut state, "conv-a", cur("m10", 10), true);
+        assert!(acc.is_empty(), "B's accumulated never merges into A");
+        let s = state.as_ref().unwrap();
+        assert_eq!(s.conv, "conv-b");
+        assert_eq!(s.cursor, cur("b9", 9));
+        assert!(s.accumulated.is_empty());
+        // Exhaustion: final page flips has_more and later reads keep it
+        // (accumulated non-empty), so the console stops offering older.
+        assert!(older_apply_page(&mut state, "conv-b", &("b9".into(), 9), vec![msg("b1")], None, false));
+        let (acc, more) = older_apply_read(&mut state, "conv-b", cur("b9", 9), true);
+        assert_eq!(acc.len(), 1);
+        assert!(!more, "exhausted stays exhausted despite fresh first page");
     }
     #[test]
     fn status_signature_moves_on_busy_and_unread() {
