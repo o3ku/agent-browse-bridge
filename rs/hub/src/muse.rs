@@ -656,6 +656,13 @@ impl MuseAdapter {
     /// it never drained — the user checks the thread and re-sends. None = nothing applied, the caller's
     /// ladder continues with the original error.
     async fn user_gateway_fast_path(&self, req: &Value, budget_ms: u64, heartbeat: bool, msg: &str) -> Option<Result<Value>> {
+        // Right after a hub (re)start the reconnect recovery owns the site (its probes fill the tab's eval queue
+        // and its verdict comes first); a hub-internal startup list refresh is Lane::User too and must not jump it
+        // with a reload (2026-12-28 10:44: fast-path reload raced ext_reconnect during a network outage).
+        if self.in_reconnect_grace() {
+            (self.ctx.log)(format!("op=fast_path site={} muse_op={} result=skipped reason=reconnect_grace", self.ctx.site, req["op"].as_str().unwrap_or("")));
+            return None;
+        }
         let op = req["op"].as_str().unwrap_or("").to_string();
         let write = is_write_op(&op);
         // The page's state as the ping sees it; a ping can be starved by a background recovery holding the tab's
