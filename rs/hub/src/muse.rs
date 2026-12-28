@@ -714,9 +714,11 @@ impl MuseAdapter {
             (self.ctx.log)(format!("op=fast_path site={} muse_op={} note=recovery_in_flight_reloading_anyway", self.ctx.site, op));
         }
         (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=start", self.ctx.site, op));
+        // reload_and_wait's readiness probe can be starved by a recovery still probing this tab (2026-12-28
+        // 11:13: "10s 内未就绪" while the gateway had been connected for 5 s); its verdict is a hint, the
+        // boot poll below is the real readiness test.
         if let Err(re) = crate::heal::reload_and_wait(&self.ctx.browse, &self.ctx.tab_id, 10_000).await {
-            (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=failed err={re}", self.ctx.site, op));
-            return None;
+            (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=reload_wait_timeout err={re}; polling the gateway anyway", self.ctx.site, op));
         }
         (self.ctx.log)(format!("op=page_reload site={} muse_op={} reason=user_gateway_down result=ok", self.ctx.site, op));
         let t1 = std::time::Instant::now();
