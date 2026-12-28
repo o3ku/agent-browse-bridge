@@ -690,6 +690,11 @@ impl MuseAdapter {
                 return Some(self.retry_user_op(req, budget_ms, heartbeat, &op).await);
             }
             Some(FastPath::Reload) => {}
+            Some(FastPath::WaitClient) => {
+                // Still connecting after the wait: the client's connecting phases ran 1-2 min today while a fresh
+                // client boots in ~1.5-4 s after a reload. The user is waiting.
+                (self.ctx.log)(format!("op=fast_path site={} muse_op={} note=still_connecting_after_wait reloading", self.ctx.site, op));
+            }
             _ => return None,
         }
         if self.nav.pending() || !self.claim_runtime_reload() {

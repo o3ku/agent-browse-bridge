@@ -382,10 +382,15 @@
   const IDEMPOTENT = /^(sessions\.list|sessions\.get|chat\.history)$/;
   const callOnce = async (name, params, timeoutMs) => {
     const snap = await waitSnapshot();
-    // A snapshot that is already in "error" has given up (2026-12-28): the request would only queue until the timeout.
-    if (str(snap.connectionState) === 'error') {
+    // State decides the wait (2026-12-28): "error" has given up - fail at once, the hub reloads on the marker;
+    // "connecting" gets one short attempt - the hub waits for the client briefly or reloads. Checked here, after
+    // waitSnapshot(), because during an error<->connecting flap the runtime object is replaced and a snapshot
+    // read before this throws transiently (10:25/10:38: the pre-check was skipped and the op waited 15 s).
+    const st = str(snap.connectionState);
+    if (st === 'error') {
       throw new Error(`muse api: ${name} failed fast (connectionState=error isConnected=${String(snap.isConnected)}; gateway gave up, hub reload required)`);
     }
+    if (st === 'connecting') timeoutMs = Math.min(timeoutMs, 3000);
     tapEvents(snap);
     // expectedGatewayTargetKey: the page passes it; mirror when known.
     const opts = {};
@@ -396,26 +401,15 @@
       `muse api: ${name} timed out after ${timeoutMs}ms ` +
       `(connectionState=${str(snap.connectionState) || '?'} isConnected=${String(snap.isConnected)}; gateway reconnecting?)`));
   };
-  // Fail fast on a gateway that has given up (2026-12-28): the request would sit in the page's queue for the
-  // full timeout, twice with the idempotent retry, only to fail; the hub's user fast path reloads the page on this
-  // marker (connectionState=error). Still "connecting": one short attempt, no retry - the hub waits for the client
-  // or reloads. No snapshot: the normal path (waitSnapshot) decides.
+  // A gave-up or still-connecting gateway never gets the idempotent retry: it would only wait again.
   const call = async (name, params) => {
     const timeoutMs = req.callTimeoutMs || 6000;
     try {
-      const s = snapshotNow();
-      const st = str(s && s.connectionState);
-      if (st === 'error') {
-        throw new Error(`muse api: ${name} failed fast (connectionState=error isConnected=${String(s.isConnected)}; gateway gave up, hub reload required)`);
-      }
-      if (st === 'connecting') return await callOnce(name, params, Math.min(timeoutMs, 3000));
-    } catch (e) {
-      if (/failed fast/.test(String(e && e.message || e))) throw e;
-    }
-    try {
       return await callOnce(name, params, timeoutMs);
     } catch (e) {
-      if (!IDEMPOTENT.test(name) || !/timed out/.test(String(e && e.message || e))) throw e;
+      const m = String(e && e.message || e);
+      if (/failed fast/.test(m) || /connectionState=connecting/.test(m)) throw e;
+      if (!IDEMPOTENT.test(name) || !/timed out/.test(m)) throw e;
       // Fresh snapshot + wake: the hung promise belonged to a dead
       // connection generation.
       try { const s = snapshotNow(); if (typeof s.ensureLiveConnection === 'function') s.ensureLiveConnection(); } catch { /* retry surfaces it */ }
