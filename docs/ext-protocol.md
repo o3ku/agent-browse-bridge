@@ -121,8 +121,9 @@
 |---|---|---|---|---|
 | `eval` | `{site, expression}` | `{value}` | 120 s | 视脚本而定，hub 按调用点判定 |
 | `navigate` | `{site, url}` | `{url}`（提交后的 URL） | 30 s | 是 |
-| `reload` | `{site}` | `{url}` | 30 s | 是 |
+| `reload` | `{site, expectedTabId?, skipIfActive?}`（Hub 填 `expectedTabId`：执行时 claim 已换到别的 tab 则回 `claim_changed`，不会刷新到新标签页；0.4.48 起 Hub 自动刷新传 `skipIfActive:true`，执行前重新核对 tab.active） | `{url}` | 30 s | 是 |
 | `recover_runtime` | `{site:"muse"|"hark", reason, triggerCount, probeExpression, probeAfterReloadExpression, keepAttachedMs?, skipIfActive?}` | 结构化恢复结果（见语义细节；`keepAttachedMs>0` 且恢复成功时 `detach:"kept_attached"`；`keepAttachedMs >= 2147483647`（0.4.46，hub 常量 `KEEP_PERMANENT_MS`）= 永久保持：直到 claim 结束/标签页关闭/用户取消横幅或 DevTools 接管/Hub 断开 2 分钟（`KEEP_HUB_GONE_MS`），结果多出 `keepPermanent:true`；旧扩展按 30 分钟窗口处理；`skipIfActive:true`（0.4.42）遇到 `tab.active` 直接 `{skipped:true, stage:"tab_active"}`，不附着、不占冷却；0.4.46 起用户聚焦 claim 标签页不再 detach） | 45 s | 否（单飞+60 s 冷却防风暴，不自动重发） |
+| `claim_changed` | 请求排队或执行期间，站点的 claim 换到了另一个标签页 | 本次不作用于新标签页；Hub 丢弃旧结果，读取可由调用方重新发起，写入不自动重放 | false |
 | `snapshot` | `{site, maxItems?: 200, within?: <selector>}` | `{outline}`（AX outline + ref，格式见 §4.1） | 60 s | 是 |
 | `click` | `{site, ref? \| selector?}` | `{via?: "dom"}` | 60 s | **否** |
 | `press` | `{site, ref? \| selector?, key}` | `{}` | 30 s | **否** |
@@ -132,7 +133,7 @@
 | `upload_chunk` | `{site, uploadId, fileIndex, offset, data: <base64>}` | `{received}` | 30 s | 是（已覆盖分片重发为 no-op） |
 | `upload_commit` | `{site, uploadId}` | `{}` | 120 s | **否** |
 | `upload_abort` | `{site, uploadId}` | `{}` | 5 s | 是 |
-| `status` | `{}` | `{browserId, extVersion, tabs, attachedSites: ["muse"], evalVia: {muse: "direct" \| "nonce"}}` | 5 s | 是 |
+| `status` | `{}` | `{browserId, extVersion, tabs, attachedSites: ["muse"], pausedDebuggerTabs?: [{tabId, site}], evalVia: {muse: "direct" \| "nonce"}}` | 5 s | 是 |
 | `open` | `{site, url, active?: bool, fresh?: bool, restoreWindow?: bool}` | `{tabId}` | 15 s | 是 |
 | `close` | `{site}` | `{}` | 5 s | 是 |
 | `close_tab` | `{tabId}`（仅 muse/hark host） | `{}` | 5 s | 是 |
@@ -176,7 +177,7 @@
 | `pong` | `{}` | 回 hub 的 `ping`（§7），必须回 |
 | `pair_ack` | `{requestId}` | 配对挂起连接上：`pair_result` 的令牌已落盘（§2.1），hub 以此为送达判据 |
 | `page` | `{site, kind}`，`kind ∈ {"transcript"（消息行/指纹变化）, "activity"（活动芯片/状态变化）, "navigated"（文档级导航提交或 SPA 路径变化，SW 对与 `tab navigated` 重叠部分去重）}` | 观察器指纹变化；hub 转发 `bus.page_event(<站点键>, kind)` → SSE / fed-events。只报「变了」，不带页面内容 |
-| `tabs` | `{tabs: [{tabId, url, title, active, lastAccessed, marked}]}` | 候选清单（仅 muse.ai / hark.com 域名）；`marked` = 是否在 `abTabs`。hello 后必发；变化触发只认 `changeInfo.url` / `status === "complete"` / `onCreated` / `onRemoved` / `onActivated`，合并后 500 ms 尾沿发送，内容相同不发 |
+| `tabs` | `{tabs: [{tabId, url, title, active, lastAccessed, marked, debuggerPaused?}]}` | 候选清单（仅 muse.ai / hark.com 域名）；`marked` = 是否在 `abTabs`。hello 后必发；URL、加载、创建/关闭/激活、暂停与恢复变更合并后 500 ms 尾沿发送，内容相同不发 |
 | `tab` | `{site, tabId, change: "closed" \| "navigated", url}` | claim 的 tab 发生**任何**文档级导航（含 hub 发起的 `navigate`/`reload`、用户点链接）→ `navigated`（`url` 必填）；关闭 → `closed`（`url` 为该 tab 最后记录的 URL）；claim 被换页/导航站外/`close`/`close_tab`/`open fresh` 结束 claim 时同样发 `closed`。hub 收到 `navigated` 时同时发 `bus.page_event(<站点键>, "navigated")`。`site` 为族名 |
 | `attach` | `{site, attached: bool, reason?}` | debugger attach/detach 状态变化；`reason ∈ idle_detach \| devtools \| canceled_by_user \| tab_gone \| release \| recovery_done`。`site` 为族名 |
 
@@ -189,7 +190,9 @@ hub → 扩展的事件有 `ping`（§7）与配对决定 `pair_result` / `pair_
 - **按需 attach**：只有 `snapshot`、`click`（ref 与 selector 都是）、`press`、`fill`、`upload` 需要；`eval`/`navigate`/`reload`/事件观察永不 attach。唯一例外 `recover_runtime`：muse/hark 睡眠最后一级恢复短暂 attach（§4），恢复结束立即 detach，不常驻、不替代日常 eval、不抢焦点，单飞+60 s 冷却。
 - **空闲超时 detach**：空闲 = 该 tab **没有任何请求**（含 eval）持续 `policy.debuggerIdleDetachMs`（初定 8 s，区间 5–10 s）；任何请求重置计时。**扩展侧计时**，hub 只下发策略。一次发送流程内的多次操作（含其间 eval 轮询）共用同一次 attach，不反复闪现提示条。
 - **ref 有效期**：ref 只在**同一次 attach 且未发生导航**期间有效；失效/未知 ref 回 `error.code = "stale_ref"`（扩展不重试；hub 侧沿用「新 outline 重取一次」逻辑）。
+- 0.4.48 起，浏览器报告用户取消（`canceled_by_user`，不包括扩展主动 detach 的回声）后，按 tab 暂停调试附着，阻止同 tab 的新 claim、调试恢复、自动唤醒和刷新。已有 claim 不等于恢复授权。暂停 tab 列表保存在 `storage.session`，可跨 service worker 回收和 Hub 重连；关 tab 时清理，不承诺跨扩展重载、更新或浏览器重启。只有用户在扩展选项页点「恢复调试附着」才能在该会话内解除，不提供 Hub 解锁 RPC。已有 claim 的普通脚本读取不要求 debugger，不等于断开整个站点。
 - attach 失败（如用户正用 DevTools 调试该 tab）回 `error.code = "debugger_busy"`，`message` 提示「关闭 DevTools 后重试」，hub 明确报错不重试；`eval` 路径不受影响。**已知限制**：DevTools 开在 claim 页期间 `fill`/`press`/`snapshot` 全失败，send/decide 不可用，安装文档注明（JS 兜底 fill/press 作阶段 3 可选项，muse 是否接受合成 Enter 未经实测）。
+- 扩展自己的 detach 可能没有 `onDetach` 回声（目标本就 detached）。之后的 `canceled_by_user` 事件若能对上一个待消费的回声，而该 tab 已有新的附着会话，扩展先用只读 CDP 命令核实该会话是否仍附着：仍附着 = 确为迟到回声，忽略；命令失败或 1.5 s 无响应 = 按用户取消处理（暂停 + 清理会话）。核实期间该 tab 视为暂停，不重附、不刷新。
 - attach/detach 每次变化发 `attach` 事件，控制台诊断可见。
 
 ## 7. 保活、断线与重连
@@ -230,6 +233,8 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 | `not_claimed` | 该（浏览器, 站点）无 claim | 重新分配 claim 后重试（幂等前提下） | tab_hung=false，走重新 claim |
 | `tab_gone` | claim 的 tab 已关闭/导航 | 更新 claim；幂等可重试，非幂等结果未知（§7） | tab_hung=false，走重新 claim |
 | `debugger_busy` | DevTools 占用等导致 attach 失败 | 明确报错（message 提示关闭 DevTools），不重试 | false |
+| `debugger_paused` | 用户已取消调试附着 | 不自动重附或刷新，提示用户在扩展选项页恢复 | false |
+| `tab_active` / `claim_changed` | 自动刷新时页面处于前台、活动状态不明或目标改变 | 跳过，不将其当作页面卡死 | false |
 | `stale_ref` | ref 已失效/未知（detach 或导航后） | 新 outline 重取一次 | false |
 | `not_actionable` | 遮挡/不可见/不可编辑；message **必含** `hidden` 或 `covered` | 按调用点语义处理（如 hark 重开抽屉） | false |
 | `eval_error` | 页面脚本抛错 | 按调用点语义处理，不自动重试 | false |
@@ -272,3 +277,4 @@ ExtensionDriver 按 `code` 直接置标志、不走 message 字符串匹配。�
 - v3 修订（2026-12-26，hub v0.3.147 / 扩展 0.4.38）：`recover_runtime` 的扩展侧 60 s 冷却在 claim 页**文档级导航**（`tab navigated`）时清除——新文档是新的 runtime 局面，hub 的落地启动（每次全页导航后 muse runtime 都未创建）不能被上一次的冷却挡住；在途恢复不清（单飞不变），同文档 pushState 不清。
 - v3 修订（2026-12-26，hub v0.3.151 / 扩展 0.4.39）：新增 hub → 扩展方法 `reload_extension`——hub 自更新把更新的 `extension/` 同步到安装目录后，握手时发现连接的扩展版本低于自带 manifest 就请求它 `chrome.runtime.reload()`（等同扩展页「重新加载」：固定 key 保 id、配对令牌在 chrome.storage 不丢），每个 hub 进程对每个浏览器只发一次；旧扩展回 unknown_method 则日志提示手动刷新。无需新权限。
 - v3 修订（2026-12-26，hub v0.3.153 / 扩展 0.4.40）：`recover_runtime` 新增可选 `keepAttachedMs`——muse 在隐藏标签页里会在 debugger 离开的瞬间把 runtime 再拆掉（实测：恢复成功 → detach → 4 s 后又 never-created），所以 hub 要求恢复成功后**不 detach**、focus emulation 保持，空闲 detach 取 max(策略 8 s, 窗口)（hub 传 10 min，扩展上限 30 min）；用户切到该标签页（`tabs.onActivated`，页面可见后自己能保住 runtime）、导航、`release` 都立即 detach。这是 §6「debugger 不长占」的有界例外：期间浏览器显示「正由自动测试软件控制」横幅。旧扩展忽略该字段。
+- v3 修订（2026-12-28，扩展 0.4.48）：`reload` 新增可选 `expectedTabId`，`recover_runtime` 同样接受并在 attach 前核对；Hub 对两者附带纪元并在发送前/收到回复后各核对一次，期间 claim 变化回 `claim_changed`。旧扩展忽略该字段。

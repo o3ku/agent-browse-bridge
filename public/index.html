@@ -2585,9 +2585,11 @@
   // Hub/page errors as something a person can act on. The raw text stays in the log pane (诊断 → 日志);
   // the toast says what happened and whether anything is needed from the user.
   const FRIENDLY = [
+    [/debugger_paused/, '已暂停调试附着。请在 Agent Bridge 扩展选项页点击「恢复调试附着」'],
+    [/tab_active/, '当前标签页正在使用，已跳过自动刷新'],
     [/页面正在恢复|重新加载\/启动中|正在恢复|recovering/i, '页面正在恢复，几秒后自动重试，不用操作'],
     [/interrupted by navigation|target closed|正在切换/i, '页面刚切换过，正在自动重试'],
-    [/未自动重试/, '发送未完成：页面已重新加载并重连。请核对线程后重新发送'],
+    [/未自动重试/, '发送结果未确认，未自动重试。请先核对线程，确认未发送后再试'],
     [/Noise|gateway|reconnect attempts exhausted|WebSocket reconnecting|网关/i, 'muse 页面与网关的连接断了，正在自动恢复（通常几秒）'],
     [/not_connected|专用扩展未连接|扩展未连接/i, '浏览器扩展未连接：确认扩展已加载并已配对（设置 → 专用扩展）'],
     [/attention required|cloudflare/i, '站点拦截了当前网络出口（Cloudflare）：在浏览器里打开该站点确认，或换代理节点后再试'],
